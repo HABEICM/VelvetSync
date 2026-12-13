@@ -95,7 +95,7 @@ export const useSettingsStore = create<SettingsState>()(
       setLastServerUrl: (u) => set({ lastServerUrl: u }),
     }),
     {
-      name: "velvetsync_settings_v1",
+      name: "velvetsync_settings_v2",
       partialize: (state) => ({
         peerVolumes: state.peerVolumes,
         peerMuted: state.peerMuted,

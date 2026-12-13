@@ -112,9 +112,15 @@ pub async fn check_for_updates() -> Result<UpdateInfo, String> {
 
     let download_url = release
         .assets
-        .into_iter()
-        .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-        .map(|a| a.browser_download_url);
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"))
+        .or_else(|| {
+            release
+                .assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        })
+        .map(|a| a.browser_download_url.clone());
 
     let release_page_url = release
         .html_url
@@ -170,16 +176,31 @@ pub async fn install_update(download_url: String) -> Result<(), String> {
     }
 
     let temp_dir = std::env::temp_dir();
-    let staged_exe = temp_dir.join("VelvetSync_update.exe");
-    std::fs::write(&staged_exe, &bytes)
+    let is_zip = trimmed.to_ascii_lowercase().ends_with(".zip");
+    let staged_file = temp_dir.join(if is_zip {
+        "VelvetSync_update.zip"
+    } else {
+        "VelvetSync_update.exe"
+    });
+    std::fs::write(&staged_file, &bytes)
         .map_err(|e| format!("Не удалось сохранить файл обновления: {e}"))?;
 
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("Не удалось определить путь к текущему exe: {e}"))?;
+    let install_dir = current_exe
+        .parent()
+        .ok_or_else(|| "Не удалось определить папку установки".to_string())?;
 
     let script_path = temp_dir.join("velvetsync_apply_update.cmd");
-    let staged_str = staged_exe.to_string_lossy();
+    let staged_str = staged_file.to_string_lossy();
     let current_str = current_exe.to_string_lossy();
+    let dir_str = install_dir.to_string_lossy();
+
+    let apply_cmd = if is_zip {
+        format!("tar -xf \"{staged_str}\" -C \"{dir_str}\" >nul 2>&1")
+    } else {
+        format!("copy /Y \"{staged_str}\" \"{current_str}\" >nul 2>&1")
+    };
 
     let batch_content = format!(
         "@echo off\r\n\
@@ -187,7 +208,7 @@ pub async fn install_update(download_url: String) -> Result<(), String> {
          ping 127.0.0.1 -n 3 >nul\r\n\
          set RETRIES=0\r\n\
          :copy_loop\r\n\
-         copy /Y \"{staged_str}\" \"{current_str}\" >nul 2>&1\r\n\
+         {apply_cmd}\r\n\
          if %ERRORLEVEL% NEQ 0 (\r\n\
            set /a RETRIES+=1\r\n\
            if %RETRIES% LSS 6 (\r\n\
