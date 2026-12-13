@@ -1019,3 +1019,98 @@ async fn profile_friends_and_dm_endpoints() {
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn soundboard_broadcast_and_audio_stream_validation() {
+    let mut server = start_embedded_server(0)
+        .await
+        .expect("start embedded server");
+    let ws_url = format!("ws://127.0.0.1:{}/ws", server.port);
+    let base = format!("http://127.0.0.1:{}", server.port);
+
+    let (mut client_a, _) = connect_async(&ws_url).await.expect("connect A");
+    send_client(
+        &mut client_a,
+        &ClientMessage::JoinRoom {
+            room_id: "SOUNDBOARD-ROOM".to_string(),
+            nickname: "Alice".to_string(),
+            avatar_color: "#f43f5e".to_string(),
+            avatar_url: None,
+            status_text: None,
+            mode: RoomMode::Music,
+            is_public: false,
+        },
+    )
+    .await;
+    let peer_a_id = match recv_server(&mut client_a).await {
+        ServerMessage::RoomState { self_peer_id, .. } => self_peer_id,
+        other => panic!("Expected RoomState for A, got {other:?}"),
+    };
+
+    let (mut client_b, _) = connect_async(&ws_url).await.expect("connect B");
+    send_client(
+        &mut client_b,
+        &ClientMessage::JoinRoom {
+            room_id: "SOUNDBOARD-ROOM".to_string(),
+            nickname: "Bob".to_string(),
+            avatar_color: "#3b82f6".to_string(),
+            avatar_url: None,
+            status_text: None,
+            mode: RoomMode::Music,
+            is_public: false,
+        },
+    )
+    .await;
+    let _ = recv_server(&mut client_b).await; // RoomState
+    let _ = recv_server(&mut client_a).await; // PeerJoined(Bob)
+
+    // Invalid empty & overly long sound_ids are silently ignored
+    send_client(
+        &mut client_a,
+        &ClientMessage::PlaySoundboard {
+            sound_id: "   ".to_string(),
+        },
+    )
+    .await;
+    send_client(
+        &mut client_a,
+        &ClientMessage::PlaySoundboard {
+            sound_id: "x".repeat(33),
+        },
+    )
+    .await;
+
+    // Valid sound_id broadcasts to ALL peers in the room
+    send_client(
+        &mut client_a,
+        &ClientMessage::PlaySoundboard {
+            sound_id: "airhorn".to_string(),
+        },
+    )
+    .await;
+    for client in [&mut client_a, &mut client_b] {
+        match recv_server(client).await {
+            ServerMessage::SoundboardPlayed {
+                peer_id,
+                nickname,
+                sound_id,
+            } => {
+                assert_eq!(peer_id, peer_a_id);
+                assert_eq!(nickname, "Alice");
+                assert_eq!(sound_id, "airhorn");
+            }
+            other => panic!("Expected SoundboardPlayed, got {other:?}"),
+        }
+    }
+
+    // /api/audio-stream rejects empty query with 400
+    let http = reqwest::Client::new();
+    let empty_resp = http
+        .get(format!("{base}/api/audio-stream?q="))
+        .send()
+        .await
+        .expect("audio-stream empty request");
+    assert_eq!(empty_resp.status().as_u16(), 400);
+
+    server.shutdown();
+}

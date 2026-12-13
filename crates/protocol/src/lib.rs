@@ -177,6 +177,9 @@ pub enum ClientMessage {
     SendReaction {
         emoji: String,
     },
+    PlaySoundboard {
+        sound_id: String,
+    },
     VoiceState {
         muted: bool,
         deafened: bool,
@@ -286,6 +289,11 @@ pub enum ServerMessage {
         nickname: String,
         emoji: String,
     },
+    SoundboardPlayed {
+        peer_id: String,
+        nickname: String,
+        sound_id: String,
+    },
     RtcSignal {
         from_peer_id: String,
         signal_type: RtcSignalType,
@@ -376,6 +384,9 @@ mod tests {
             },
             ClientMessage::SendReaction {
                 emoji: "🔥".to_string(),
+            },
+            ClientMessage::PlaySoundboard {
+                sound_id: "airhorn".to_string(),
             },
             ClientMessage::VoiceState {
                 muted: true,
@@ -544,6 +555,14 @@ mod tests {
                     peer_id: "peer-1".to_string(),
                     nickname: "Alice".to_string(),
                     emoji: "❤️".to_string(),
+                },
+            ),
+            (
+                "soundboard_played",
+                ServerMessage::SoundboardPlayed {
+                    peer_id: "peer-1".to_string(),
+                    nickname: "Alice".to_string(),
+                    sound_id: "airhorn".to_string(),
                 },
             ),
             (

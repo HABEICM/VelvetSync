@@ -13,6 +13,7 @@ import {
   MonitorUp,
   Phone,
   PhoneOff,
+  Radio,
   RefreshCw,
   SlidersHorizontal,
   Volume2,
@@ -47,6 +48,17 @@ export const BottomDock: React.FC<BottomDockProps> = ({
   const soundEffectsEnabled = useSettingsStore((s) => s.soundEffectsEnabled);
   const setSoundEffectsEnabled = useSettingsStore(
     (s) => s.setSoundEffectsEnabled
+  );
+  const pushToTalkEnabled = useSettingsStore(
+    (s) =>
+      Boolean(
+        (s as typeof s & { pushToTalkEnabled?: boolean }).pushToTalkEnabled
+      )
+  );
+  const setPushToTalkEnabled = useSettingsStore(
+    (s) =>
+      (s as typeof s & { setPushToTalkEnabled?: (b: boolean) => void })
+        .setPushToTalkEnabled
   );
 
   const [audioMenuOpen, setAudioMenuOpen] = useState(false);
@@ -319,6 +331,36 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                     </option>
                   ))}
                 </select>
+              </div>
+
+              {/* Push-to-Talk Toggle */}
+              <div className="pt-2 border-t border-white/[0.08] space-y-2">
+                <button
+                  type="button"
+                  onClick={() => setPushToTalkEnabled?.(!pushToTalkEnabled)}
+                  className="w-full flex items-center justify-between gap-2 text-left"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Radio className="w-3.5 h-3.5 accent-text shrink-0" />
+                    <span className="text-xs text-zinc-200 leading-tight">
+                      Режим рации (Push-to-Talk, клавиша V)
+                    </span>
+                  </div>
+                  <div
+                    className={`w-9 h-5 rounded-full p-0.5 transition-colors shrink-0 ${
+                      pushToTalkEnabled ? "bg-[#22C55E]" : "bg-white/15"
+                    }`}
+                  >
+                    <div
+                      className={`w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                        pushToTalkEnabled ? "translate-x-4" : "translate-x-0"
+                      }`}
+                    />
+                  </div>
+                </button>
+                <div className="text-[10px] text-zinc-500 font-mono">
+                  Ctrl+M — микрофон · Ctrl+D — звук
+                </div>
               </div>
 
               {/* UI Sound Effects Toggle */}

@@ -1,6 +1,10 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import type { PersonalRatingItem, ThemePreset } from "../types/protocol";
+import type {
+  BookmarkItem,
+  PersonalRatingItem,
+  ThemePreset,
+} from "../types/protocol";
 
 export interface SettingsState {
   peerVolumes: Record<string, number>;
@@ -16,6 +20,9 @@ export interface SettingsState {
   lastServerUrl: string;
   themePreset: ThemePreset;
   personalRatings: PersonalRatingItem[];
+  pushToTalkEnabled: boolean;
+  pushToTalkKey: string;
+  bookmarks: BookmarkItem[];
 
   setPeerVolume: (key: string, vol: number) => void;
   togglePeerMute: (key: string) => void;
@@ -31,6 +38,10 @@ export interface SettingsState {
   setLastServerUrl: (u: string) => void;
   setThemePreset: (t: ThemePreset) => void;
   savePersonalRating: (item: PersonalRatingItem) => void;
+  setPushToTalkEnabled: (b: boolean) => void;
+  setPushToTalkKey: (k: string) => void;
+  addBookmark: (item: Omit<BookmarkItem, "id" | "addedAt">) => void;
+  removeBookmark: (id: string) => void;
 }
 
 const clamp = (value: number, min: number, max: number): number =>
@@ -52,6 +63,9 @@ export const useSettingsStore = create<SettingsState>()(
       lastServerUrl: "wss://velvetsync-server.onrender.com/ws",
       themePreset: "cinema-coral",
       personalRatings: [],
+      pushToTalkEnabled: false,
+      pushToTalkKey: "KeyV",
+      bookmarks: [],
 
       setPeerVolume: (key, vol) =>
         set((state) => ({
@@ -117,6 +131,35 @@ export const useSettingsStore = create<SettingsState>()(
             personalRatings: [normalized, ...filtered].slice(0, 200),
           };
         }),
+
+      setPushToTalkEnabled: (b) => set({ pushToTalkEnabled: b }),
+
+      setPushToTalkKey: (k) =>
+        set({ pushToTalkKey: k.trim() || "KeyV" }),
+
+      addBookmark: (item) =>
+        set((state) => {
+          const normalizedUrl = item.url.trim();
+          if (!normalizedUrl) return state;
+          const nextItem: BookmarkItem = {
+            id: `bm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+            title: item.title.trim() || normalizedUrl,
+            url: normalizedUrl,
+            kind: item.kind,
+            addedAt: Date.now(),
+          };
+          const filtered = state.bookmarks.filter(
+            (b) => b.url !== normalizedUrl
+          );
+          return {
+            bookmarks: [nextItem, ...filtered].slice(0, 200),
+          };
+        }),
+
+      removeBookmark: (id) =>
+        set((state) => ({
+          bookmarks: state.bookmarks.filter((b) => b.id !== id),
+        })),
     }),
     {
       name: "velvetsync_settings_v2",
@@ -134,6 +177,9 @@ export const useSettingsStore = create<SettingsState>()(
         lastServerUrl: state.lastServerUrl,
         themePreset: state.themePreset,
         personalRatings: state.personalRatings,
+        pushToTalkEnabled: state.pushToTalkEnabled,
+        pushToTalkKey: state.pushToTalkKey,
+        bookmarks: state.bookmarks,
       }),
     }
   )

@@ -210,6 +210,14 @@ pub fn is_cinema_browser_site(url: &str) -> bool {
 }
 
 const CLOUD_PLAYLIST_API: &str = "https://velvetsync-server.onrender.com/api/playlist";
+const CLOUD_AUDIO_STREAM_API: &str = "https://velvetsync-server.onrender.com/api/audio-stream";
+
+pub fn build_cloud_audio_stream_url(query_or_url: &str) -> String {
+    format!(
+        "{CLOUD_AUDIO_STREAM_API}?q={}",
+        percent_encode(query_or_url)
+    )
+}
 
 fn is_vk_host(host: &str) -> bool {
     host == "vk.com"
@@ -355,11 +363,24 @@ pub async fn resolve_track_stream(target: String) -> Result<MediaItem, String> {
         return Err("Empty track target".to_string());
     }
 
-    let items = resolve_via_yt_dlp(clean_target, true).await?;
-    items
-        .into_iter()
-        .next()
-        .ok_or_else(|| "Не удалось получить аудиопоток трека".to_string())
+    if let Ok(items) = resolve_via_yt_dlp(clean_target, true).await {
+        if let Some(item) = items.into_iter().next() {
+            return Ok(item);
+        }
+    }
+
+    Ok(MediaItem {
+        id: Uuid::new_v4().to_string(),
+        url: build_cloud_audio_stream_url(clean_target),
+        original_url: clean_target.to_string(),
+        title: clean_target.trim_start_matches("ytsearch1:").to_string(),
+        artist: None,
+        thumbnail: None,
+        duration_sec: None,
+        source_type: MediaSourceType::Direct,
+        qualities: Vec::new(),
+        needs_proxy: false,
+    })
 }
 
 pub async fn resolve_media(url: String, mode: String) -> Result<ResolvedMediaResult, String> {
@@ -373,13 +394,28 @@ pub async fn resolve_media(url: String, mode: String) -> Result<ResolvedMediaRes
     // Plain-text music search (e.g., "Miyagi Minor" or "Кино Группа крови")
     if is_music && !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
         let search_query = format!("ytsearch1:{trimmed}");
-        let items = resolve_via_yt_dlp(&search_query, true).await?;
-        if items.is_empty() {
-            return Err("По запросу не найдено аудиодорожек".to_string());
+        if let Ok(items) = resolve_via_yt_dlp(&search_query, true).await {
+            if !items.is_empty() {
+                return Ok(ResolvedMediaResult {
+                    items,
+                    resolved_via: "music-search".to_string(),
+                });
+            }
         }
         return Ok(ResolvedMediaResult {
-            items,
-            resolved_via: "music-search".to_string(),
+            items: vec![MediaItem {
+                id: Uuid::new_v4().to_string(),
+                url: build_cloud_audio_stream_url(&search_query),
+                original_url: trimmed.clone(),
+                title: trimmed,
+                artist: None,
+                thumbnail: None,
+                duration_sec: None,
+                source_type: MediaSourceType::Direct,
+                qualities: Vec::new(),
+                needs_proxy: false,
+            }],
+            resolved_via: "cloud-audio-stream".to_string(),
         });
     }
 
@@ -470,6 +506,36 @@ pub async fn resolve_media(url: String, mode: String) -> Result<ResolvedMediaRes
         }
         Ok(_) => {}
         Err(_) => {}
+    }
+
+    // 3a. Cloud audio stream fallback in music mode (bypasses local ISP DNS blocks)
+    if is_music {
+        let video_id = extract_youtube_video_id(&trimmed);
+        let title = if let Some(ref vid) = video_id {
+            fetch_youtube_oembed_title(&trimmed)
+                .await
+                .unwrap_or_else(|| format!("YouTube ({vid})"))
+        } else {
+            title_from_url(&trimmed)
+        };
+        let thumbnail = video_id
+            .as_deref()
+            .map(|vid| format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"));
+        return Ok(ResolvedMediaResult {
+            items: vec![MediaItem {
+                id: Uuid::new_v4().to_string(),
+                url: build_cloud_audio_stream_url(&trimmed),
+                original_url: trimmed,
+                title,
+                artist: None,
+                thumbnail,
+                duration_sec: None,
+                source_type: MediaSourceType::Direct,
+                qualities: Vec::new(),
+                needs_proxy: false,
+            }],
+            resolved_via: "cloud-audio-stream".to_string(),
+        });
     }
 
     // 3b. Guaranteed YouTube nocookie embed fallback if yt-dlp fails or is unavailable
@@ -599,27 +665,41 @@ async fn resolve_music_platform_link(url: &str) -> Result<ResolvedMediaResult, S
         _ => format!("ytsearch1:{search_title}"),
     };
 
-    let mut items = resolve_via_yt_dlp(&search_query, true).await?;
-    for item in &mut items {
-        item.original_url = url.to_string();
-        if item.title.is_empty() {
-            item.title = search_title.clone();
+    if let Ok(mut items) = resolve_via_yt_dlp(&search_query, true).await {
+        for item in &mut items {
+            item.original_url = url.to_string();
+            if item.title.is_empty() {
+                item.title = search_title.clone();
+            }
+            if item.artist.is_none() {
+                item.artist = artist.clone();
+            }
+            if item.thumbnail.is_none() {
+                item.thumbnail = thumbnail.clone();
+            }
         }
-        if item.artist.is_none() {
-            item.artist = artist.clone();
+        if !items.is_empty() {
+            return Ok(ResolvedMediaResult {
+                items,
+                resolved_via: "music-search".to_string(),
+            });
         }
-        if item.thumbnail.is_none() {
-            item.thumbnail = thumbnail.clone();
-        }
-    }
-
-    if items.is_empty() {
-        return Err("No audio stream found via yt-dlp search".to_string());
     }
 
     Ok(ResolvedMediaResult {
-        items,
-        resolved_via: "music-search".to_string(),
+        items: vec![MediaItem {
+            id: Uuid::new_v4().to_string(),
+            url: build_cloud_audio_stream_url(&search_query),
+            original_url: url.to_string(),
+            title: search_title,
+            artist,
+            thumbnail,
+            duration_sec: None,
+            source_type: MediaSourceType::Direct,
+            qualities: Vec::new(),
+            needs_proxy: false,
+        }],
+        resolved_via: "cloud-audio-stream".to_string(),
     })
 }
 
@@ -1517,5 +1597,17 @@ mod tests {
         assert_eq!(tracks[0].url, "lazy:ytsearch1:Blinding Lights The Weeknd");
         assert!((tracks[0].duration_sec.unwrap() - 200.04).abs() < 0.01);
         assert_eq!(tracks[1].title, "Starboy");
+    }
+
+    #[test]
+    fn builds_cloud_audio_stream_url() {
+        assert_eq!(
+            build_cloud_audio_stream_url("ytsearch1:D'Angello & Francis Blade"),
+            "https://velvetsync-server.onrender.com/api/audio-stream?q=ytsearch1%3AD%27Angello%20%26%20Francis%20Blade"
+        );
+        assert_eq!(
+            build_cloud_audio_stream_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            "https://velvetsync-server.onrender.com/api/audio-stream?q=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ"
+        );
     }
 }

@@ -405,6 +405,17 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const setSelectedMicId = useSettingsStore((s) => s.setSelectedMicId);
   const selectedSpeakerId = useSettingsStore((s) => s.selectedSpeakerId);
   const setSelectedSpeakerId = useSettingsStore((s) => s.setSelectedSpeakerId);
+  const pushToTalkEnabled = useSettingsStore(
+    (s) =>
+      Boolean(
+        (s as typeof s & { pushToTalkEnabled?: boolean }).pushToTalkEnabled
+      )
+  );
+  const setPushToTalkEnabled = useSettingsStore(
+    (s) =>
+      (s as typeof s & { setPushToTalkEnabled?: (b: boolean) => void })
+        .setPushToTalkEnabled
+  );
 
   const { connect } = useRoomSocket();
 
@@ -1257,7 +1268,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 <div>
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium accent-pill mb-2.5">
                     <Sparkles className="w-3 h-3" />
-                    <span>VelvetSync v0.8.0 · Cinema Pro Edition</span>
+                    <span>VelvetSync v0.9.0 · Cinema Pro Edition</span>
                   </div>
                   <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
                     Привет, {session.user.display_name}!
@@ -2328,6 +2339,41 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   <p className="text-[11px] text-red-300">{micTestError}</p>
                 )}
               </div>
+
+              {/* Push-to-Talk Toggle & Voice Hotkeys Hint */}
+              <div className="rounded-2xl p-3.5 bg-[#0F1219] border border-white/[0.07] space-y-2">
+                <button
+                  type="button"
+                  onClick={() => setPushToTalkEnabled?.(!pushToTalkEnabled)}
+                  className="w-full flex items-center justify-between gap-3 text-left"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Radio className="w-4 h-4 accent-text shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-zinc-100">
+                        Режим рации (Push-to-Talk, клавиша V)
+                      </div>
+                      <div className="text-[11px] text-zinc-400">
+                        Микрофон передаёт голос только пока вы удерживаете клавишу V
+                      </div>
+                    </div>
+                  </div>
+                  <div
+                    className={`w-10 h-5 rounded-full p-0.5 transition-colors shrink-0 ${
+                      pushToTalkEnabled ? "bg-[#22C55E]" : "bg-white/15"
+                    }`}
+                  >
+                    <div
+                      className={`w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                        pushToTalkEnabled ? "translate-x-5" : "translate-x-0"
+                      }`}
+                    />
+                  </div>
+                </button>
+                <div className="text-[10px] text-zinc-500 font-mono pl-6.5">
+                  Ctrl+M — микрофон · Ctrl+D — звук
+                </div>
+              </div>
             </div>
 
             {/* Theme Selector Card */}
@@ -2602,7 +2648,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   <div className="text-sm font-semibold text-white flex items-center gap-2">
                     <span>Обновления приложения</span>
                     <span className="px-2 py-0.5 rounded-lg text-[11px] font-mono bg-[#0F1219] border border-white/[0.08] text-zinc-300">
-                      v{updateInfo?.current_version || "0.8.0"}
+                      v{updateInfo?.current_version || "0.9.0"}
                     </span>
                   </div>
                   <div className="text-xs text-zinc-400 mt-0.5">

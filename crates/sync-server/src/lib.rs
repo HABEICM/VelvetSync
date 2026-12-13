@@ -44,6 +44,9 @@ const AUTH_RATE_LIMIT_WINDOW_MS: u64 = 60_000;
 const AUTH_RATE_LIMIT_MAX_ATTEMPTS: usize = 10;
 const PASSWORD_HASH_ROUNDS: usize = 10_000;
 const DEFAULT_AUTH_SECRET: &str = "velvetsync-stable-session-key-v1";
+const AUDIO_CACHE_TTL_MS: u64 = 30 * 60 * 1000;
+const MAX_AUDIO_CACHE_ENTRIES: usize = 512;
+const MAX_SOUNDBOARD_ID_CHARS: usize = 32;
 const DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,6 +297,8 @@ struct AppState {
     auth: Arc<RwLock<AuthStore>>,
     http_client: reqwest::Client,
     playlist_client: reqwest::Client,
+    audio_client: reqwest::Client,
+    audio_cache: Arc<RwLock<HashMap<String, (String, u64)>>>,
 }
 
 struct PeerHandle {
@@ -417,11 +422,20 @@ pub async fn start_embedded_server(port: u16) -> Result<EmbeddedServerHandle, St
         .build()
         .map_err(|e| format!("Failed to build playlist HTTP client: {e}"))?;
 
+    let audio_client = reqwest::Client::builder()
+        .user_agent(DESKTOP_USER_AGENT)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|e| format!("Failed to build audio HTTP client: {e}"))?;
+
     let state = AppState {
         rooms: Arc::new(RwLock::new(HashMap::new())),
         auth: Arc::new(RwLock::new(AuthStore::load())),
         http_client,
         playlist_client,
+        audio_client,
+        audio_cache: Arc::new(RwLock::new(HashMap::new())),
     };
 
     let app = Router::new()
@@ -433,6 +447,7 @@ pub async fn start_embedded_server(port: u16) -> Result<EmbeddedServerHandle, St
         .route("/api/auth/me", get(me_handler))
         .route("/api/auth/profile", post(update_profile_handler))
         .route("/api/playlist", get(playlist_handler))
+        .route("/api/audio-stream", get(audio_stream_handler))
         .route("/api/friends", get(friends_overview_handler))
         .route("/api/friends/request", post(friend_request_handler))
         .route("/api/friends/accept", post(friend_accept_handler))
@@ -1047,6 +1062,33 @@ async fn handle_client_message(
                         peer_id: peer_id.to_string(),
                         nickname,
                         emoji: trimmed.to_string(),
+                    },
+                    None,
+                );
+            }
+        }
+        ClientMessage::PlaySoundboard { sound_id } => {
+            let trimmed = sound_id.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > MAX_SOUNDBOARD_ID_CHARS {
+                return;
+            }
+            let Some(room_id) = current_room_id.as_deref() else {
+                return;
+            };
+
+            let rooms = state.rooms.read().await;
+            if let Some(room) = rooms.get(room_id) {
+                let nickname = room
+                    .peers
+                    .get(peer_id)
+                    .map(|p| p.info.nickname.clone())
+                    .unwrap_or_else(|| "Guest".to_string());
+
+                room.broadcast(
+                    &ServerMessage::SoundboardPlayed {
+                        peer_id: peer_id.to_string(),
+                        nickname,
+                        sound_id: trimmed.to_string(),
                     },
                     None,
                 );
@@ -2701,6 +2743,158 @@ async fn delete_dm_handler(
     (StatusCode::OK, Json(serde_json::json!({ "deleted": true }))).into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct AudioStreamQuery {
+    q: String,
+}
+
+fn normalize_audio_stream_target(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let clean = trimmed.strip_prefix("lazy:").unwrap_or(trimmed).trim();
+    if clean.is_empty() || clean.chars().count() > 512 {
+        return None;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ytsearch")
+    {
+        Some(clean.to_string())
+    } else {
+        Some(format!("ytsearch1:{clean}"))
+    }
+}
+
+async fn resolve_upstream_audio_url(target: &str) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new("yt-dlp");
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.arg("--no-playlist")
+        .arg("--no-warnings")
+        .arg("--no-check-certificate")
+        .arg("-f")
+        .arg("bestaudio[ext=m4a]/bestaudio/best")
+        .arg("-g")
+        .arg(target);
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| "yt-dlp timed out after 15s".to_string())?
+        .map_err(|e| format!("Failed to execute yt-dlp: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("yt-dlp failed: {}", stderr.trim()));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("http://") || line.starts_with("https://"))
+        .map(str::to_string)
+        .ok_or_else(|| "yt-dlp did not return a playable audio URL".to_string())
+}
+
+async fn audio_stream_handler(
+    State(state): State<AppState>,
+    Query(params): Query<AudioStreamQuery>,
+    req_headers: HeaderMap,
+) -> Response {
+    let Some(target) = normalize_audio_stream_target(&params.q) else {
+        return json_error(StatusCode::BAD_REQUEST, "Параметр q обязателен (до 512 символов)");
+    };
+
+    let now = now_ms();
+    let cached_url = {
+        let cache = state.audio_cache.read().await;
+        cache.get(&target).and_then(|(url, cached_at)| {
+            if now.saturating_sub(*cached_at) < AUDIO_CACHE_TTL_MS {
+                Some(url.clone())
+            } else {
+                None
+            }
+        })
+    };
+
+    let upstream_url = match cached_url {
+        Some(url) => url,
+        None => match resolve_upstream_audio_url(&target).await {
+            Ok(resolved) => {
+                let mut cache = state.audio_cache.write().await;
+                if cache.len() >= MAX_AUDIO_CACHE_ENTRIES {
+                    cache.retain(|_, (_, ts)| now.saturating_sub(*ts) < AUDIO_CACHE_TTL_MS);
+                }
+                cache.insert(target.clone(), (resolved.clone(), now));
+                resolved
+            }
+            Err(err) => {
+                warn!("Cloud audio-stream yt-dlp resolution failed for {target}: {err}");
+                return (StatusCode::BAD_GATEWAY, err).into_response();
+            }
+        },
+    };
+
+    let parsed_url = match Url::parse(&upstream_url) {
+        Ok(u) if u.scheme() == "http" || u.scheme() == "https" => u,
+        _ => {
+            return (StatusCode::BAD_GATEWAY, "Invalid upstream audio URL").into_response();
+        }
+    };
+
+    if let Err(reason) = validate_proxy_target(&parsed_url).await {
+        return (StatusCode::FORBIDDEN, reason).into_response();
+    }
+
+    let mut upstream_req = state.audio_client.get(parsed_url);
+    if let Some(range) = req_headers.get(header::RANGE) {
+        upstream_req = upstream_req.header(header::RANGE, range);
+    }
+
+    let upstream_resp = match upstream_req.send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("Upstream audio request failed: {err}"),
+            )
+                .into_response();
+        }
+    };
+
+    let status = upstream_resp.status();
+    if status == StatusCode::FORBIDDEN || status == StatusCode::GONE {
+        let mut cache = state.audio_cache.write().await;
+        cache.remove(&target);
+    }
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
+        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+        .header(header::ACCEPT_RANGES, "bytes");
+
+    if let Some(ct) = upstream_resp.headers().get(header::CONTENT_TYPE) {
+        builder = builder.header(header::CONTENT_TYPE, ct);
+    } else {
+        builder = builder.header(header::CONTENT_TYPE, "audio/mp4");
+    }
+
+    for header_name in [header::CONTENT_LENGTH, header::CONTENT_RANGE] {
+        if let Some(val) = upstream_resp.headers().get(&header_name) {
+            builder = builder.header(header_name, val);
+        }
+    }
+
+    let stream = upstream_resp.bytes_stream();
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn rooms_handler(State(state): State<AppState>) -> Json<Vec<ActiveRoomSummary>> {
     let rooms = state.rooms.read().await;
     let mut list: Vec<ActiveRoomSummary> = rooms
@@ -2865,6 +3059,27 @@ mod unit_tests {
         assert_eq!(
             resolve_authenticated_user(&store, &token).as_deref(),
             Some("alice_01")
+        );
+    }
+
+    #[test]
+    fn normalizes_audio_stream_targets() {
+        assert_eq!(normalize_audio_stream_target("   "), None);
+        assert_eq!(
+            normalize_audio_stream_target("D'Angello & Francis Blade"),
+            Some("ytsearch1:D'Angello & Francis Blade".to_string())
+        );
+        assert_eq!(
+            normalize_audio_stream_target("lazy:ytsearch1:Miyagi Minor"),
+            Some("ytsearch1:Miyagi Minor".to_string())
+        );
+        assert_eq!(
+            normalize_audio_stream_target("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string())
+        );
+        assert_eq!(
+            normalize_audio_stream_target("ytsearch1:Кино Группа крови"),
+            Some("ytsearch1:Кино Группа крови".to_string())
         );
     }
 }

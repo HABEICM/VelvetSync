@@ -1,6 +1,6 @@
 ; VelvetSync Windows Installer (Inno Setup)
 #define MyAppName "VelvetSync"
-#define MyAppVersion "0.8.0"
+#define MyAppVersion "0.9.0"
 #define MyAppPublisher "HABEICM"
 #define MyAppURL "https://habeicm.rf.gd/portfolio/#velvetsync"
 #define MyAppExeName "VelvetSync.exe"
@@ -36,7 +36,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Создать ярлык на Рабочем столе"; GroupDescription: "Дополнительные значки:"; Flags: checkedonce
 
 [Files]
-Source: "..\release\VelvetSync_v0.8.0.exe"; DestDir: "{app}"; DestName: "VelvetSync.exe"; Flags: ignoreversion
+Source: "..\release\VelvetSync_v0.9.0.exe"; DestDir: "{app}"; DestName: "VelvetSync.exe"; Flags: ignoreversion
 Source: "..\release\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\release\yt-dlp.exe"; DestDir: "{app}"; Flags: ignoreversion
 

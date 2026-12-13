@@ -67,6 +67,7 @@ interface PeerConnectionEntry {
   micSender: RTCRtpSender | null;
   screenSenders: RTCRtpSender[];
   remoteVoice: RemoteVoicePipeline | null;
+  remoteScreenStream: MediaStream | null;
   remoteScreenStreamId: string | null;
 }
 
@@ -205,6 +206,9 @@ function applyRemoteVoiceOutput(
     // Boosted playback (101%..200%) via Web Audio GainNode
     pipeline.audioEl.muted = true;
     pipeline.audioEl.volume = 0;
+    if (pipeline.audioEl.paused) {
+      pipeline.audioEl.play().catch(() => {});
+    }
     if (!pipeline.gainConnected && ctx) {
       try {
         pipeline.gainNode.connect(ctx.destination);
@@ -276,6 +280,8 @@ export function useWebRTC(): UseWebRTCReturn {
   const deafened = useSettingsStore((s) => s.deafened);
   const selectedMicId = useSettingsStore((s) => s.selectedMicId);
   const selectedSpeakerId = useSettingsStore((s) => s.selectedSpeakerId);
+  const pushToTalkEnabled = useSettingsStore((s) => s.pushToTalkEnabled);
+  const pushToTalkKey = useSettingsStore((s) => s.pushToTalkKey);
 
   const [voiceActive, setVoiceActive] = useState(false);
   const [voiceTransport, setVoiceTransport] = useState<VoiceTransport>("idle");
@@ -434,19 +440,22 @@ export function useWebRTC(): UseWebRTCReturn {
   }, []);
 
   const updateAllRemoteGains = useCallback(() => {
-    const ctx = audioCtxRef.current;
+    let ctx = audioCtxRef.current;
     if (ctx && ctx.state === "suspended") {
       ctx.resume().catch(() => {});
     }
     for (const [peerId, entry] of peersMapRef.current.entries()) {
       if (!entry.remoteVoice) continue;
       const targetGain = computeGainForPeer(peerId);
+      if (targetGain > 1.0 && !ctx) {
+        ctx = ensureAudioContext();
+      }
       applyRemoteVoiceOutput(entry.remoteVoice, targetGain, ctx);
     }
     for (const [peerId, relayPeer] of relayPeersRef.current.entries()) {
       relayPeer.gainNode.gain.value = computeGainForPeer(peerId);
     }
-  }, [computeGainForPeer]);
+  }, [computeGainForPeer, ensureAudioContext]);
 
   // Reactively update all remote peer gain nodes when volume/mute/deafen/peers change
   useEffect(() => {
@@ -631,6 +640,8 @@ export function useWebRTC(): UseWebRTCReturn {
 
       teardownRemoteVoice(entry);
       teardownRelayPeer(peerId);
+      entry.remoteScreenStream = null;
+      entry.remoteScreenStreamId = null;
       try {
         entry.pc.onicecandidate = null;
         entry.pc.ontrack = null;
@@ -681,6 +692,7 @@ export function useWebRTC(): UseWebRTCReturn {
         micSender: null,
         screenSenders: [],
         remoteVoice: null,
+        remoteScreenStream: null,
         remoteScreenStreamId: null,
       };
 
@@ -746,26 +758,62 @@ export function useWebRTC(): UseWebRTCReturn {
         const track = event.track;
         const stream = event.streams[0] ?? new MediaStream([track]);
 
-        if (track.kind === "video") {
-          // Video track always belongs to a screen share stream.
-          // If this stream's audio arrived earlier and was attached to voice, detach it from voice.
-          if (entry.remoteVoice && entry.remoteVoice.streamId === stream.id) {
-            teardownRemoteVoice(entry);
+        const addTrackUnique = (
+          target: MediaStream,
+          incoming: MediaStreamTrack
+        ) => {
+          if (!target.getTracks().some((t) => t.id === incoming.id)) {
+            target.addTrack(incoming);
           }
-          entry.remoteScreenStreamId = stream.id;
+        };
 
+        const emitScreenStream = () => {
+          if (!entry.remoteScreenStream) return;
+          const freshStream = new MediaStream(
+            entry.remoteScreenStream.getTracks()
+          );
           setRemoteScreenStreams((prev) => ({
             ...prev,
             [remotePeerId]: {
               peerId: remotePeerId,
               nickname: getPeerNickname(remotePeerId),
-              stream,
+              stream: freshStream,
             },
           }));
+        };
+
+        if (track.kind === "video") {
+          // Video track always belongs to a screen share stream.
+          // If this stream's audio arrived earlier and was attached to voice,
+          // move its audio tracks into remoteScreenStream and tear down remoteVoice.
+          const movedAudioTracks: MediaStreamTrack[] = [];
+          if (entry.remoteVoice && entry.remoteVoice.streamId === stream.id) {
+            movedAudioTracks.push(...entry.remoteVoice.stream.getAudioTracks());
+            teardownRemoteVoice(entry);
+          }
+
+          if (
+            !entry.remoteScreenStream ||
+            entry.remoteScreenStreamId !== stream.id
+          ) {
+            entry.remoteScreenStream = new MediaStream();
+          }
+          entry.remoteScreenStreamId = stream.id;
+
+          addTrackUnique(entry.remoteScreenStream, track);
+          for (const audioTrack of stream.getAudioTracks()) {
+            addTrackUnique(entry.remoteScreenStream, audioTrack);
+          }
+          for (const audioTrack of movedAudioTracks) {
+            addTrackUnique(entry.remoteScreenStream, audioTrack);
+          }
+
+          emitScreenStream();
 
           const handleScreenEnded = () => {
             if (entry.remoteScreenStreamId === stream.id) {
               entry.remoteScreenStreamId = null;
+              entry.remoteScreenStream = null;
             }
             removeRemoteScreenStream(remotePeerId);
           };
@@ -785,18 +833,33 @@ export function useWebRTC(): UseWebRTCReturn {
             entry.remoteScreenStreamId === stream.id;
 
           if (isScreenAudio) {
-            // Update remoteScreenStreams so UI picks up the stream with audio track
-            setRemoteScreenStreams((prev) => {
-              const current = prev[remotePeerId];
-              if (!current) return prev;
-              return {
-                ...prev,
-                [remotePeerId]: {
-                  ...current,
-                  stream,
-                },
-              };
-            });
+            if (
+              !entry.remoteScreenStream ||
+              (entry.remoteScreenStreamId &&
+                entry.remoteScreenStreamId !== stream.id)
+            ) {
+              entry.remoteScreenStream = new MediaStream();
+            }
+            entry.remoteScreenStreamId = stream.id;
+
+            addTrackUnique(entry.remoteScreenStream, track);
+            for (const videoTrack of stream.getVideoTracks()) {
+              addTrackUnique(entry.remoteScreenStream, videoTrack);
+            }
+
+            emitScreenStream();
+
+            track.onended = () => {
+              if (!entry.remoteScreenStream) return;
+              try {
+                entry.remoteScreenStream.removeTrack(track);
+              } catch {
+                // Ignore
+              }
+              if (entry.remoteScreenStream.getVideoTracks().length > 0) {
+                emitScreenStream();
+              }
+            };
             return;
           }
 
@@ -1293,7 +1356,11 @@ export function useWebRTC(): UseWebRTCReturn {
         throw new Error("Микрофон не найден");
       }
 
-      audioTrack.enabled = !settings.micMuted && !settings.deafened;
+      if (settings.pushToTalkEnabled && !settings.micMuted) {
+        settings.setMicMuted(true);
+      }
+      const startMuted = settings.pushToTalkEnabled || settings.micMuted;
+      audioTrack.enabled = !startMuted && !settings.deafened;
       localMicStreamRef.current = stream;
       voiceActiveRef.current = true;
       voiceStartedAtRef.current = Date.now();
@@ -1440,6 +1507,104 @@ export function useWebRTC(): UseWebRTCReturn {
     settings.setDeafened(!settings.deafened);
   }, []);
 
+  // Keep mic muted by default whenever Push-to-Talk is enabled while voice is active
+  useEffect(() => {
+    if (pushToTalkEnabled && voiceActive) {
+      const settings = useSettingsStore.getState();
+      if (!settings.micMuted) {
+        settings.setMicMuted(true);
+      }
+    }
+  }, [pushToTalkEnabled, voiceActive]);
+
+  // Global hotkeys (Ctrl+M mic mute, Ctrl+D deafen) & Push-to-Talk key hold
+  useEffect(() => {
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target.isContentEditable
+      );
+    };
+
+    const isModifierKeyCode = (code: string): boolean =>
+      code.startsWith("Control") ||
+      code.startsWith("Alt") ||
+      code.startsWith("Meta") ||
+      code.startsWith("Shift");
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isEditableTarget(event.target)) return;
+
+      // Global shortcuts: Ctrl+M (mic mute), Ctrl+D (deafen)
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        !event.repeat
+      ) {
+        if (event.code === "KeyM") {
+          event.preventDefault();
+          toggleMic();
+          return;
+        }
+        if (event.code === "KeyD") {
+          event.preventDefault();
+          toggleDeafen();
+          return;
+        }
+      }
+
+      // Push-to-Talk: unmute while holding pushToTalkKey
+      if (
+        pushToTalkEnabled &&
+        voiceActiveRef.current &&
+        event.code === pushToTalkKey &&
+        !event.repeat
+      ) {
+        if (
+          !isModifierKeyCode(pushToTalkKey) &&
+          (event.ctrlKey || event.altKey || event.metaKey)
+        ) {
+          return;
+        }
+        const settings = useSettingsStore.getState();
+        if (settings.micMuted) {
+          settings.setMicMuted(false);
+        }
+      }
+    };
+
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (!pushToTalkEnabled || !voiceActiveRef.current) return;
+      if (event.code !== pushToTalkKey) return;
+      const settings = useSettingsStore.getState();
+      if (!settings.micMuted) {
+        settings.setMicMuted(true);
+      }
+    };
+
+    const onWindowBlur = () => {
+      if (!pushToTalkEnabled || !voiceActiveRef.current) return;
+      const settings = useSettingsStore.getState();
+      if (!settings.micMuted) {
+        settings.setMicMuted(true);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onWindowBlur);
+    };
+  }, [pushToTalkEnabled, pushToTalkKey, toggleMic, toggleDeafen]);
+
   const stopScreenShare = useCallback(() => {
     const stream = localScreenStreamRef.current;
     if (stream) {
@@ -1477,7 +1642,7 @@ export function useWebRTC(): UseWebRTCReturn {
       }
 
       try {
-        const displayStream = await navigator.mediaDevices.getDisplayMedia({
+        const displayConstraints = {
           video: {
             width: { ideal: options.width },
             height: { ideal: options.height },
@@ -1488,14 +1653,29 @@ export function useWebRTC(): UseWebRTCReturn {
                 echoCancellation: false,
                 noiseSuppression: false,
                 autoGainControl: false,
+                suppressLocalAudioPlayback: false,
               }
             : false,
-        });
+          systemAudio: options.includeAudio ? "include" : "exclude",
+          surfaceSwitching: "include",
+        } as DisplayMediaStreamOptions;
+
+        const displayStream =
+          await navigator.mediaDevices.getDisplayMedia(displayConstraints);
 
         const videoTrack = displayStream.getVideoTracks()[0];
         if (!videoTrack) {
           displayStream.getTracks().forEach((t) => t.stop());
           throw new Error("Видеопоток экрана недоступен");
+        }
+
+        if (options.includeAudio && displayStream.getAudioTracks().length === 0) {
+          useRoomStore
+            .getState()
+            .pushToast(
+              "Звук экрана не захвачен: выберите «Весь экран» и поставьте галочку «Поделиться системным звуком»",
+              "warning"
+            );
         }
 
         if ("contentHint" in videoTrack) {

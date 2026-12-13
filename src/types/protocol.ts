@@ -180,6 +180,10 @@ export type ClientMessage =
       type: "vote_poll";
       poll_id: string;
       option_index: number;
+    }
+  | {
+      type: "play_soundboard";
+      sound_id: string;
     };
 
 export type ServerMessage =
@@ -292,6 +296,12 @@ export type ServerMessage =
       poll: RoomPoll;
     }
   | {
+      type: "soundboard_played";
+      peer_id: string;
+      nickname: string;
+      sound_id: string;
+    }
+  | {
       type: "error";
       message: string;
     };
@@ -355,4 +365,20 @@ export interface PersonalRatingItem {
   score: number;
   comment?: string;
   ratedAt: number;
+}
+
+export type SoundboardId =
+  | "badumtss"
+  | "applause"
+  | "fanfare"
+  | "drama"
+  | "airhorn"
+  | "crickets";
+
+export interface BookmarkItem {
+  id: string;
+  title: string;
+  url: string;
+  kind: "video" | "music";
+  addedAt: number;
 }

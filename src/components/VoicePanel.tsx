@@ -31,11 +31,26 @@ export const VoicePanel: React.FC = () => {
 
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
 
-  const openMenuForPeer = (e: React.MouseEvent, peer: PeerInfo) => {
+  const openMenuForPeer = (
+    e: React.MouseEvent,
+    peer: PeerInfo,
+    fromButton = false
+  ) => {
     e.preventDefault();
     e.stopPropagation();
     if (peer.peer_id === selfPeerId) return;
-    setMenu({ peer, x: e.clientX, y: e.clientY });
+    if (fromButton && menu?.peer.peer_id === peer.peer_id) {
+      setMenu(null);
+      return;
+    }
+    let posX = e.clientX;
+    let posY = e.clientY;
+    if (fromButton && (!posX || !posY)) {
+      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+      posX = rect.left;
+      posY = rect.bottom + 6;
+    }
+    setMenu({ peer, x: posX, y: posY });
   };
 
   const activePeer = menu
@@ -177,8 +192,13 @@ export const VoicePanel: React.FC = () => {
                 {!isSelf && (
                   <button
                     type="button"
-                    onClick={(e) => openMenuForPeer(e, peer)}
-                    className="p-1 rounded-lg text-zinc-400 opacity-65 group-hover:opacity-100 hover:text-white hover:bg-white/10 transition-all"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => openMenuForPeer(e, peer, true)}
+                    className={`p-1 rounded-lg transition-all ${
+                      menu?.peer.peer_id === peer.peer_id
+                        ? "text-white bg-white/15 opacity-100"
+                        : "text-zinc-400 opacity-75 group-hover:opacity-100 hover:text-white hover:bg-white/10"
+                    }`}
                     title="Настроить громкость"
                     aria-label={`Громкость ${peer.nickname}`}
                   >

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Hls from "hls.js";
 import {
+  Bookmark,
   CheckCircle2,
   ExternalLink,
   Film,
@@ -17,6 +18,7 @@ import {
   RotateCw,
   Settings2,
   Star,
+  Trash2,
   Volume2,
   VolumeX,
   X,
@@ -161,6 +163,22 @@ function extractYoutubeVideoId(url: string): string | null {
 
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 const QUICK_REACTIONS = ["🔥", "😂", "😱", "💀", "❤️", "🍿", "👑", "👏"];
+const SOUNDBOARD_ITEMS = [
+  { id: "badumtss", emoji: "🥁", label: "Ба-дум-тсс" },
+  { id: "applause", emoji: "👏", label: "Аплодисменты" },
+  { id: "fanfare", emoji: "🎺", label: "Фанфары" },
+  { id: "drama", emoji: "😱", label: "Драма" },
+  { id: "airhorn", emoji: "📢", label: "Горн" },
+  { id: "crickets", emoji: "🦗", label: "Сверчки" },
+] as const;
+
+interface BookmarkEntry {
+  id: string;
+  title: string;
+  url: string;
+  kind: "video" | "music";
+  addedAt?: number;
+}
 const PAUSE_PRESETS = [
   "🍿 Отошёл за попкорном",
   "☕ Пошёл за чаем",
@@ -213,17 +231,49 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const selectedSpeakerId = useSettingsStore((s) => s.selectedSpeakerId);
   const deafened = useSettingsStore((s) => s.deafened);
   const savePersonalRating = useSettingsStore((s) => s.savePersonalRating);
+  const bookmarks = useSettingsStore(
+    (s) =>
+      (s as typeof s & { bookmarks?: BookmarkEntry[] }).bookmarks ?? []
+  );
+  const addBookmark = useSettingsStore(
+    (s) =>
+      (
+        s as typeof s & {
+          addBookmark?: (entry: {
+            title: string;
+            url: string;
+            kind: "video" | "music";
+          }) => void;
+        }
+      ).addBookmark
+  );
+  const removeBookmark = useSettingsStore(
+    (s) =>
+      (s as typeof s & { removeBookmark?: (id: string) => void }).removeBookmark
+  );
 
+  const socket = useRoomSocket();
   const {
     sendMediaLoad,
     sendMediaControl,
     sendReaction,
     sendMediaReady,
     sendRateMedia,
-  } = useRoomSocket();
+  } = socket;
+  const sendSoundboard = (
+    socket as typeof socket & {
+      sendSoundboard?: (soundId: string) => boolean;
+    }
+  ).sendSoundboard;
 
   const [urlInput, setUrlInput] = useState("");
   const [resolving, setResolving] = useState(false);
+
+  // Bookmarks & Soundboard popovers
+  const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const [soundboardOpen, setSoundboardOpen] = useState(false);
+  const bookmarksRef = useRef<HTMLDivElement>(null);
+  const soundboardRef = useRef<HTMLDivElement>(null);
 
   // Rating popover state
   const [ratingOpen, setRatingOpen] = useState(false);
@@ -267,6 +317,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   }, [webrtc.remoteScreenStreams, webrtc.localScreenStream]);
 
   const [activeScreenId, setActiveScreenId] = useState<string | null>(null);
+  const [screenAudioBlocked, setScreenAudioBlocked] = useState(false);
+  const prevRemoteScreenIdsRef = useRef<Set<string>>(new Set());
   const [screenZoom, setScreenZoom] = useState(1);
   const [screenPan, setScreenPan] = useState<{ x: number; y: number }>({
     x: 0,
@@ -386,10 +438,25 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   };
 
   useEffect(() => {
+    const currentRemoteIds = new Set(
+      availableScreens.filter((s) => !s.isLocal).map((s) => s.id)
+    );
+    const newlyStartedRemote = availableScreens.find(
+      (s) => !s.isLocal && !prevRemoteScreenIdsRef.current.has(s.id)
+    );
+    prevRemoteScreenIdsRef.current = currentRemoteIds;
+
     if (availableScreens.length === 0) {
       setActiveScreenId(null);
       return;
     }
+
+    // Auto-switch remote viewers to activeScreen whenever a remote peer starts sharing
+    if (newlyStartedRemote) {
+      setActiveScreenId(newlyStartedRemote.id);
+      return;
+    }
+
     if (
       activeScreenId &&
       !availableScreens.some((s) => s.id === activeScreenId)
@@ -406,8 +473,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   useEffect(() => {
     const el = screenVideoRef.current;
-    if (!el || !activeScreen) return;
-    el.srcObject = activeScreen.stream;
+    if (!el || !activeScreen) {
+      setScreenAudioBlocked(false);
+      return;
+    }
+    if (el.srcObject !== activeScreen.stream) {
+      el.srcObject = activeScreen.stream;
+    }
     el.muted = activeScreen.isLocal || deafened;
     el.volume = activeScreen.isLocal || deafened ? 0 : screenShareVolume / 100;
     if (selectedSpeakerId) {
@@ -415,8 +487,66 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         .setSinkId?.(selectedSpeakerId)
         .catch(() => {});
     }
-    el.play().catch(() => {});
+    el.play()
+      .then(() => {
+        setScreenAudioBlocked(false);
+      })
+      .catch(() => {
+        if (!activeScreen.isLocal) {
+          el.muted = true;
+          el.play().catch(() => {});
+          setScreenAudioBlocked(true);
+        }
+      });
   }, [activeScreen, screenShareVolume, deafened, selectedSpeakerId]);
+
+  const handleUnlockScreenAudio = useCallback(() => {
+    const el = screenVideoRef.current;
+    if (!el || !activeScreen || activeScreen.isLocal) return;
+    el.muted = deafened;
+    el.volume = deafened ? 0 : screenShareVolume / 100;
+    el.play()
+      .then(() => {
+        setScreenAudioBlocked(false);
+        pushToast("Звук стрима включён", "success");
+      })
+      .catch(() => {
+        setScreenAudioBlocked(true);
+      });
+  }, [activeScreen, deafened, screenShareVolume, pushToast]);
+
+  // Close bookmarks / soundboard popovers on outside click or Escape
+  useEffect(() => {
+    if (!bookmarksOpen && !soundboardOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (
+        bookmarksOpen &&
+        bookmarksRef.current &&
+        !bookmarksRef.current.contains(e.target as Node)
+      ) {
+        setBookmarksOpen(false);
+      }
+      if (
+        soundboardOpen &&
+        soundboardRef.current &&
+        !soundboardRef.current.contains(e.target as Node)
+      ) {
+        setSoundboardOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setBookmarksOpen(false);
+        setSoundboardOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [bookmarksOpen, soundboardOpen]);
 
   // Video & YouTube player refs
   const containerRef = useRef<HTMLDivElement>(null);
@@ -654,7 +784,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   // Mount / resize / cleanup native inline Cinema WebView inside embedSlotRef
   useEffect(() => {
-    if (!showInlineCinema || !inlineCinemaUrl || hasOpenModal || ratingOpen) {
+    if (
+      !showInlineCinema ||
+      !inlineCinemaUrl ||
+      hasOpenModal ||
+      ratingOpen ||
+      bookmarksOpen ||
+      soundboardOpen
+    ) {
       void closeCinemaWebview().catch(() => {});
       return;
     }
@@ -720,6 +857,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     inlineCinemaUrl,
     hasOpenModal,
     ratingOpen,
+    bookmarksOpen,
+    soundboardOpen,
     inlineReloadNonce,
     pushToast,
   ]);
@@ -968,9 +1107,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }, 3000);
   }, []);
 
-  const handleLoadUrl = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = urlInput.trim();
+  const loadVideoUrl = async (rawUrl: string) => {
+    const trimmed = rawUrl.trim();
     if (!trimmed) return;
 
     setResolving(true);
@@ -991,6 +1129,98 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       setResolving(false);
     }
   };
+
+  const handleLoadUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await loadVideoUrl(urlInput);
+  };
+
+  const videoBookmarks = useMemo(
+    () => bookmarks.filter((b) => b.kind === "video"),
+    [bookmarks]
+  );
+
+  const currentBookmarkUrl =
+    urlInput.trim() || manualInlineUrl || item?.original_url || "";
+  const isCurrentBookmarked = Boolean(
+    currentBookmarkUrl &&
+      videoBookmarks.some((b) => b.url === currentBookmarkUrl)
+  );
+
+  const handleSaveVideoBookmark = () => {
+    if (!currentBookmarkUrl) {
+      pushToast("Сначала откройте видео или вставьте ссылку", "warning");
+      return;
+    }
+    const title =
+      (item && item.original_url === currentBookmarkUrl && item.title) ||
+      currentBookmarkUrl.replace(/^https?:\/\/(www\.)?/i, "").slice(0, 60);
+    addBookmark?.({
+      title,
+      url: currentBookmarkUrl,
+      kind: "video",
+    });
+    pushToast("Добавлено в закладки ⭐", "success");
+  };
+
+  const handleTriggerSoundboard = (soundId: string) => {
+    sendSoundboard?.(soundId);
+    setSoundboardOpen(false);
+  };
+
+  const renderSoundboardButton = (popoverPositionClass = "bottom-full right-0 mb-2") => (
+    <div className="relative" ref={soundboardRef}>
+      <button
+        type="button"
+        onClick={() => {
+          setRatingOpen(false);
+          setOpenMenu(null);
+          setSoundboardOpen((v) => !v);
+        }}
+        className={`w-7 h-7 rounded-lg flex items-center justify-center text-sm transition-all border ${
+          soundboardOpen
+            ? "accent-pill-active"
+            : "bg-white/[0.06] border-white/10 hover:bg-white/15 active:scale-90"
+        }`}
+        title="Саундборд комнаты (звуки для всех)"
+        aria-label="Саундборд"
+      >
+        🎺
+      </button>
+
+      {soundboardOpen && (
+        <div
+          className={`absolute ${popoverPositionClass} w-64 glass-panel glow-border rounded-2xl p-2.5 z-50 animate-modal-in space-y-2`}
+        >
+          <div className="flex items-center justify-between px-1 pb-1.5 border-b border-white/[0.08]">
+            <span className="text-[11px] font-semibold text-white">
+              🎺 Саундборд комнаты
+            </span>
+            <button
+              type="button"
+              onClick={() => setSoundboardOpen(false)}
+              className="p-0.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            {SOUNDBOARD_ITEMS.map((snd) => (
+              <button
+                key={snd.id}
+                type="button"
+                onClick={() => handleTriggerSoundboard(snd.id)}
+                className="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.12] border border-white/[0.08] hover:border-[var(--accent-border)] text-[11px] font-medium text-zinc-100 transition-all active:scale-95 text-left"
+              >
+                <span className="text-sm shrink-0">{snd.emoji}</span>
+                <span className="truncate">{snd.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
 
   const handleOpenInlineCinema = (targetUrl: string) => {
     if (!targetUrl) return;
@@ -1305,7 +1535,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       {/* Top Sleek URL Bar */}
       <form
         onSubmit={handleLoadUrl}
-        className="glass-panel rounded-2xl p-2 flex items-center gap-2"
+        className="relative z-30 glass-panel rounded-2xl p-2 flex items-center gap-2"
       >
         <div className="relative flex-1">
           <Link2 className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1317,6 +1547,113 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             className="glass-input pl-10 pr-3 py-2 text-xs sm:text-sm rounded-xl"
           />
         </div>
+
+        {/* Save Bookmark Button */}
+        <button
+          type="button"
+          onClick={handleSaveVideoBookmark}
+          disabled={!currentBookmarkUrl}
+          className={`glass-btn px-2.5 py-2 text-xs rounded-xl shrink-0 transition-all disabled:opacity-40 disabled:pointer-events-none ${
+            isCurrentBookmarked
+              ? "bg-[#F5A623]/20 border-[#F5A623]/45 text-[#F5A623]"
+              : "text-zinc-300 hover:text-[#F5A623]"
+          }`}
+          title={
+            isCurrentBookmarked
+              ? "Уже в закладках (нажмите, чтобы обновить)"
+              : "Сохранить текущее видео/сайт в закладки"
+          }
+          aria-label="Добавить в закладки"
+        >
+          <Star
+            className={`w-4 h-4 ${
+              isCurrentBookmarked ? "fill-[#F5A623] text-[#F5A623]" : ""
+            }`}
+          />
+        </button>
+
+        {/* Bookmarks Popover Button */}
+        <div className="relative shrink-0" ref={bookmarksRef}>
+          <button
+            type="button"
+            onClick={() => setBookmarksOpen((v) => !v)}
+            className={`glass-btn px-2.5 py-2 text-xs rounded-xl ${
+              bookmarksOpen ? "accent-pill-active" : "text-zinc-200"
+            }`}
+            title="Сохранённые закладки видео и сериалов"
+          >
+            <Bookmark className="w-3.5 h-3.5 text-[#F5A623]" />
+            <span className="hidden xl:inline">Закладки</span>
+            {videoBookmarks.length > 0 && (
+              <span className="px-1.5 py-0.5 rounded-md text-[10px] font-mono bg-white/10 text-zinc-200 leading-none">
+                {videoBookmarks.length}
+              </span>
+            )}
+          </button>
+
+          {bookmarksOpen && (
+            <div className="absolute top-full right-0 mt-2 w-80 glass-panel glow-border rounded-2xl p-3 z-50 animate-modal-in space-y-2">
+              <div className="flex items-center justify-between pb-2 border-b border-white/[0.08]">
+                <span className="text-xs font-semibold text-white">
+                  📚 Закладки ({videoBookmarks.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setBookmarksOpen(false)}
+                  className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {videoBookmarks.length === 0 ? (
+                <div className="py-5 text-center text-xs text-zinc-400">
+                  <p>Закладок пока нет</p>
+                  <p className="text-[10px] text-zinc-500 mt-1">
+                    Нажмите ⭐ рядом со строкой ссылки, чтобы сохранить фильм или сериал
+                  </p>
+                </div>
+              ) : (
+                <div className="max-h-64 overflow-y-auto space-y-1.5 pr-0.5">
+                  {videoBookmarks.map((b) => (
+                    <div
+                      key={b.id}
+                      onClick={() => {
+                        setBookmarksOpen(false);
+                        setUrlInput(b.url);
+                        void loadVideoUrl(b.url);
+                      }}
+                      className="group flex items-center justify-between gap-2 p-2 rounded-xl bg-[#0F1219] hover:bg-white/[0.08] border border-white/[0.07] hover:border-[var(--accent-border)] cursor-pointer transition-all"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-semibold text-zinc-100 truncate">
+                          {b.title}
+                        </div>
+                        <div className="text-[10px] text-zinc-500 truncate font-mono">
+                          {b.url}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          removeBookmark?.(b.id);
+                          pushToast("Закладка удалена", "info");
+                        }}
+                        className="p-1.5 rounded-lg text-zinc-500 hover:text-[#FF6B6B] hover:bg-[#FF4D4D]/15 transition-colors shrink-0"
+                        title="Удалить закладку"
+                        aria-label="Удалить закладку"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
         {browserTargetUrl && (
           <button
             type="button"
@@ -1420,6 +1757,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             <span>Демонстрация экрана · {activeScreen.label}</span>
           </div>
 
+          {/* Floating Screen Share Audio Unlock Button */}
+          {!activeScreen.isLocal && !deafened && screenAudioBlocked && (
+            <button
+              type="button"
+              onClick={handleUnlockScreenAudio}
+              className="absolute top-4 right-4 z-30 inline-flex items-center gap-2 px-4 py-2 rounded-full bg-gradient-to-r from-[#FF4D4D] to-[#FF6B4A] hover:brightness-110 text-white text-xs font-semibold shadow-xl shadow-[#FF4D4D]/35 border border-white/20 animate-bounce transition-all"
+              title="Нажмите, чтобы разблокировать звук демонстрации экрана"
+            >
+              <span>🔊 Включить звук стрима</span>
+            </button>
+          )}
+
           <div className="absolute bottom-4 left-4 right-4 glass-panel rounded-2xl px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap opacity-95 group-hover:opacity-100 transition-opacity">
             <div className="flex items-center gap-2.5">
               {!activeScreen.isLocal ? (
@@ -1440,6 +1789,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   <span className="text-[11px] font-mono text-zinc-400 w-8">
                     {deafened ? "0%" : `${screenShareVolume}%`}
                   </span>
+                  {!deafened && (
+                    <button
+                      type="button"
+                      onClick={handleUnlockScreenAudio}
+                      className="px-2.5 py-1 rounded-xl bg-white/[0.07] hover:bg-white/[0.14] border border-white/10 text-[11px] font-medium text-zinc-200 hover:text-white transition-colors"
+                      title="Перезапустить звук стрима (если не слышно)"
+                    >
+                      🔊 Включить звук стрима
+                    </button>
+                  )}
                 </>
               ) : (
                 <span className="text-xs text-zinc-400">
@@ -1497,6 +1856,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     {emoji}
                   </button>
                 ))}
+                {renderSoundboardButton("bottom-full right-0 mb-2")}
               </div>
 
               <button
@@ -1555,11 +1915,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               <button
                 type="button"
                 onClick={onOpenScreenShare}
-                className="velvet-btn px-2.5 py-1.5 text-xs rounded-xl"
-                title="Показать окно друзьям со звуком"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-xl bg-gradient-to-r from-[#FF4D4D] to-[#FF6B4A] hover:brightness-110 text-white shadow-lg shadow-[#FF4D4D]/25 border border-white/15 transition-all active:scale-95"
+                title="Показать этот фильм друзьям напрямую со звуком — вы управляете паузой, сериями и громкостью"
               >
-                <MonitorUp className="w-3.5 h-3.5" />
-                <span className="hidden md:inline">Экран друзьям</span>
+                <span>📺 Показать этот фильм друзьям (Стрим со звуком)</span>
               </button>
 
               <button
@@ -1592,7 +1951,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               <div className="flex flex-col items-center gap-2 text-zinc-500 text-xs select-none pointer-events-none">
                 <Loader2 className="w-5 h-5 animate-spin accent-text" />
                 <span>
-                  {hasOpenModal || ratingOpen
+                  {hasOpenModal || ratingOpen || bookmarksOpen || soundboardOpen
                     ? "Встроенный кино-браузер временно скрыт..."
                     : "Загрузка встроенного кино-браузера..."}
                 </span>
@@ -1719,6 +2078,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   {emoji}
                 </button>
               ))}
+              {renderSoundboardButton("bottom-full right-0 mb-2")}
             </div>
           </div>
         </div>
@@ -1728,7 +2088,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           ref={containerRef}
           onMouseMove={revealControls}
           onMouseLeave={() => {
-            if (media.is_playing && !ratingOpen) {
+            if (media.is_playing && !ratingOpen && !soundboardOpen) {
               setControlsVisible(false);
               setOpenMenu(null);
             }
@@ -1816,7 +2176,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           {/* Bottom Custom Overlay Controls */}
           <div
             className={`absolute bottom-3 left-3 right-3 glass-panel rounded-2xl px-4 py-3 transition-all duration-200 z-30 ${
-              controlsVisible || !media.is_playing || ratingOpen
+              controlsVisible || !media.is_playing || ratingOpen || soundboardOpen
                 ? "opacity-100 translate-y-0"
                 : "opacity-0 translate-y-2 pointer-events-none"
             }`}
@@ -1940,7 +2300,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 </div>
               </div>
 
-              {/* Compact Live Reactions Bar */}
+              {/* Compact Live Reactions Bar + Soundboard */}
               <div className="hidden xl:flex items-center gap-0.5 px-2 py-0.5 rounded-xl bg-black/35 border border-white/[0.06]">
                 {QUICK_REACTIONS.map((emoji) => (
                   <button
@@ -1953,6 +2313,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     {emoji}
                   </button>
                 ))}
+                {renderSoundboardButton("bottom-full right-0 mb-2")}
               </div>
 
               <div className="flex items-center gap-1.5 relative">

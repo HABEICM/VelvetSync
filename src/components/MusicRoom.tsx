@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Hls from "hls.js";
 import {
+  Bookmark,
   Disc3,
   ListMusic,
   Loader2,
@@ -14,9 +15,11 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
+  Star,
   Trash2,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import {
   computeExpectedPosition,
@@ -25,6 +28,7 @@ import {
 import { useSettingsStore } from "../store/settingsStore";
 import { useRoomSocket } from "../hooks/useRoomSocket";
 import { resolveMedia, resolveTrackStream } from "../hooks/useTauriApi";
+import { wsToHttpOrigin } from "./AuthScreen";
 
 const musicBgUrl = new URL("../assets/music-bg.png", import.meta.url).href;
 const QUICK_REACTIONS = ["🔥", "😂", "❤️", "🍿", "👑", "👏"];
@@ -34,6 +38,30 @@ type RepeatMode = "off" | "all" | "one";
 type SinkableMediaElement = HTMLMediaElement & {
   setSinkId?: (id: string) => Promise<void>;
 };
+
+interface BookmarkEntry {
+  id: string;
+  title: string;
+  url: string;
+  kind: "video" | "music";
+  addedAt?: number;
+}
+
+function buildCloudAudioQuery(item: {
+  title: string;
+  artist?: string | null;
+  original_url?: string;
+  url?: string;
+}): string {
+  const artistTitle = `${item.artist ? `${item.artist} ` : ""}${item.title}`.trim();
+  if (artistTitle) return artistTitle;
+  if (item.original_url) return item.original_url;
+  return item.url || "";
+}
+
+function buildCloudAudioStreamUrl(serverUrl: string, q: string): string {
+  return `${wsToHttpOrigin(serverUrl)}/api/audio-stream?q=${encodeURIComponent(q)}`;
+}
 
 function formatTime(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return "0:00";
@@ -67,6 +95,25 @@ export const MusicRoom: React.FC = () => {
   const setMasterMediaVolume = useSettingsStore((s) => s.setMasterMediaVolume);
   const selectedSpeakerId = useSettingsStore((s) => s.selectedSpeakerId);
   const deafened = useSettingsStore((s) => s.deafened);
+  const bookmarks = useSettingsStore(
+    (s) => (s as typeof s & { bookmarks?: BookmarkEntry[] }).bookmarks ?? []
+  );
+  const addBookmark = useSettingsStore(
+    (s) =>
+      (
+        s as typeof s & {
+          addBookmark?: (entry: {
+            title: string;
+            url: string;
+            kind: "video" | "music";
+          }) => void;
+        }
+      ).addBookmark
+  );
+  const removeBookmark = useSettingsStore(
+    (s) =>
+      (s as typeof s & { removeBookmark?: (id: string) => void }).removeBookmark
+  );
 
   const {
     sendMediaLoad,
@@ -81,6 +128,8 @@ export const MusicRoom: React.FC = () => {
   const [resolvingQuery, setResolvingQuery] = useState(false);
   const [resolvingStream, setResolvingStream] = useState(false);
   const [resolvedDirectUrl, setResolvedDirectUrl] = useState<string>("");
+  const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const bookmarksRef = useRef<HTMLDivElement>(null);
 
   const [shuffle, setShuffle] = useState(false);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>("off");
@@ -98,6 +147,28 @@ export const MusicRoom: React.FC = () => {
   const resolvedCacheRef = useRef<Map<string, string>>(new Map());
   const resolvedUrlsRef = useRef<Map<string, string>>(new Map());
   const retriedTrackIdsRef = useRef<Set<string>>(new Set());
+  const cloudFallbackTrackIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (!bookmarksOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (
+        bookmarksRef.current &&
+        !bookmarksRef.current.contains(e.target as Node)
+      ) {
+        setBookmarksOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setBookmarksOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [bookmarksOpen]);
 
   const item = media.current;
   const queue = media.queue;
@@ -143,10 +214,15 @@ export const MusicRoom: React.FC = () => {
         resolvedUrlsRef.current.set(item.id, streamUrl);
         setResolvedDirectUrl(streamUrl);
       })
-      .catch((err) => {
+      .catch(() => {
         if (cancelled) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        pushToast(`Не удалось загрузить трек: ${msg}`, "error");
+        // Fallback to European Render cloud audio streamer (works reliably without VPN)
+        const cloudQuery = buildCloudAudioQuery(item);
+        const cloudUrl = buildCloudAudioStreamUrl(serverUrl, cloudQuery);
+        cloudFallbackTrackIdsRef.current.add(item.id);
+        resolvedCacheRef.current.set(item.url, cloudUrl);
+        resolvedUrlsRef.current.set(item.id, cloudUrl);
+        setResolvedDirectUrl(cloudUrl);
       })
       .finally(() => {
         if (!cancelled) setResolvingStream(false);
@@ -155,7 +231,7 @@ export const MusicRoom: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [item?.id, item?.url, pushToast]);
+  }, [item?.id, item?.url, item?.title, item?.artist, item?.original_url, serverUrl]);
 
   const effectiveUrl = useMemo(() => {
     if (!resolvedDirectUrl || !item) return "";
@@ -331,9 +407,8 @@ export const MusicRoom: React.FC = () => {
     return () => cancelAnimationFrame(rafId);
   }, []);
 
-  const handleAddTrack = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = query.trim();
+  const addMusicFromQuery = async (rawQuery: string) => {
+    const trimmed = rawQuery.trim();
     if (!trimmed) return;
 
     setResolvingQuery(true);
@@ -344,7 +419,7 @@ export const MusicRoom: React.FC = () => {
         return;
       }
 
-      const wasEmpty = !media.current;
+      const wasEmpty = !useRoomStore.getState().media.current;
       sendQueueAdd(res.items);
 
       if (wasEmpty) {
@@ -364,6 +439,40 @@ export const MusicRoom: React.FC = () => {
     } finally {
       setResolvingQuery(false);
     }
+  };
+
+  const handleAddTrack = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await addMusicFromQuery(query);
+  };
+
+  const musicBookmarks = useMemo(
+    () => bookmarks.filter((b) => b.kind === "music"),
+    [bookmarks]
+  );
+
+  const currentBookmarkTarget = query.trim() || item?.original_url || "";
+  const isCurrentMusicBookmarked = Boolean(
+    currentBookmarkTarget &&
+      musicBookmarks.some((b) => b.url === currentBookmarkTarget)
+  );
+
+  const handleSaveMusicBookmark = () => {
+    if (!currentBookmarkTarget) {
+      pushToast("Вставьте ссылку на плейлист или включите трек", "warning");
+      return;
+    }
+    const title =
+      (item && item.original_url === currentBookmarkTarget
+        ? `${item.artist ? `${item.artist} — ` : ""}${item.title}`
+        : currentBookmarkTarget.replace(/^https?:\/\/(www\.)?/i, "").slice(0, 60)) ||
+      "Плейлист";
+    addBookmark?.({
+      title,
+      url: currentBookmarkTarget,
+      kind: "music",
+    });
+    pushToast("Плейлист сохранён в закладки ⭐", "success");
   };
 
   const handleTogglePlay = () => {
@@ -465,12 +574,56 @@ export const MusicRoom: React.FC = () => {
       : "0%";
   const volPct = `${localMuted || deafened ? 0 : masterMediaVolume}%`;
 
+  const applyFallbackAudioUrl = (trackId: string, nextUrl: string) => {
+    resolvedUrlsRef.current.set(trackId, nextUrl);
+    const currentState = useRoomStore.getState();
+    if (currentState.media.current?.id !== trackId) return;
+    setResolvedDirectUrl(nextUrl);
+    const audio = audioRef.current;
+    if (audio) {
+      const expected = computeExpectedPosition(
+        currentState.media,
+        currentState.clockOffsetMs
+      );
+      audio.src = nextUrl;
+      audio.load();
+      const onReady = () => {
+        suppressSyncUntilRef.current = Date.now() + 400;
+        if (Number.isFinite(expected) && expected > 0) {
+          try {
+            audio.currentTime = expected;
+          } catch {
+            // Ignore seek before metadata
+          }
+        }
+        if (useRoomStore.getState().media.is_playing) {
+          audio.play().catch(() => {});
+        }
+      };
+      audio.addEventListener("loadedmetadata", onReady, { once: true });
+    }
+  };
+
   const handleAudioError = () => {
     if (!item || !effectiveUrl) return;
-    if (retriedTrackIdsRef.current.has(item.id)) return;
-    retriedTrackIdsRef.current.add(item.id);
-
     const trackId = item.id;
+    const cloudQuery = buildCloudAudioQuery(item);
+    const cloudUrl = buildCloudAudioStreamUrl(serverUrl, cloudQuery);
+
+    // If local resolve already retried (or failed), fall back directly to European Render cloud streamer
+    if (retriedTrackIdsRef.current.has(trackId)) {
+      if (
+        !cloudFallbackTrackIdsRef.current.has(trackId) &&
+        !effectiveUrl.includes("/api/audio-stream")
+      ) {
+        cloudFallbackTrackIdsRef.current.add(trackId);
+        applyFallbackAudioUrl(trackId, cloudUrl);
+      }
+      return;
+    }
+
+    retriedTrackIdsRef.current.add(trackId);
+
     const fallbackQuery =
       item.original_url ||
       `ytsearch1:${item.artist ? `${item.artist} ` : ""}${item.title}`;
@@ -478,37 +631,18 @@ export const MusicRoom: React.FC = () => {
     setResolvingStream(true);
     void resolveTrackStream(fallbackQuery)
       .then((resolved) => {
-        if (!resolved?.url) return;
-        resolvedUrlsRef.current.set(trackId, resolved.url);
-        const currentState = useRoomStore.getState();
-        if (currentState.media.current?.id !== trackId) return;
-        setResolvedDirectUrl(resolved.url);
-        const audio = audioRef.current;
-        if (audio) {
-          const expected = computeExpectedPosition(
-            currentState.media,
-            currentState.clockOffsetMs
-          );
-          audio.src = resolved.url;
-          audio.load();
-          const onReady = () => {
-            suppressSyncUntilRef.current = Date.now() + 400;
-            if (Number.isFinite(expected) && expected > 0) {
-              try {
-                audio.currentTime = expected;
-              } catch {
-                // Ignore seek before metadata
-              }
-            }
-            if (useRoomStore.getState().media.is_playing) {
-              audio.play().catch(() => {});
-            }
-          };
-          audio.addEventListener("loadedmetadata", onReady, { once: true });
+        if (resolved?.url) {
+          applyFallbackAudioUrl(trackId, resolved.url);
+        } else if (!cloudFallbackTrackIdsRef.current.has(trackId)) {
+          cloudFallbackTrackIdsRef.current.add(trackId);
+          applyFallbackAudioUrl(trackId, cloudUrl);
         }
       })
       .catch(() => {
-        // Keep UI clean without noisy error toast on fallback failure
+        if (!cloudFallbackTrackIdsRef.current.has(trackId)) {
+          cloudFallbackTrackIdsRef.current.add(trackId);
+          applyFallbackAudioUrl(trackId, cloudUrl);
+        }
       })
       .finally(() => {
         setResolvingStream(false);
@@ -538,7 +672,7 @@ export const MusicRoom: React.FC = () => {
       {/* Top Search / Playlist URL Bar */}
       <form
         onSubmit={handleAddTrack}
-        className="glass-panel rounded-2xl p-2 flex items-center gap-2"
+        className="relative z-30 glass-panel rounded-2xl p-2 flex items-center gap-2"
       >
         <div className="relative flex-1">
           <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -550,6 +684,108 @@ export const MusicRoom: React.FC = () => {
             className="glass-input pl-10 pr-3 py-2 text-xs sm:text-sm rounded-xl"
           />
         </div>
+
+        {/* Save Music Bookmark */}
+        <button
+          type="button"
+          onClick={handleSaveMusicBookmark}
+          disabled={!currentBookmarkTarget}
+          className={`glass-btn px-2.5 py-2 text-xs rounded-xl shrink-0 transition-all disabled:opacity-40 disabled:pointer-events-none ${
+            isCurrentMusicBookmarked
+              ? "bg-[#F5A623]/20 border-[#F5A623]/45 text-[#F5A623]"
+              : "text-zinc-300 hover:text-[#F5A623]"
+          }`}
+          title="Сохранить плейлист или трек в закладки"
+        >
+          <Star
+            className={`w-3.5 h-3.5 ${
+              isCurrentMusicBookmarked ? "fill-[#F5A623] text-[#F5A623]" : ""
+            }`}
+          />
+          <span className="hidden xl:inline">В закладки</span>
+        </button>
+
+        {/* Music Bookmarks Popover */}
+        <div className="relative shrink-0" ref={bookmarksRef}>
+          <button
+            type="button"
+            onClick={() => setBookmarksOpen((v) => !v)}
+            className={`glass-btn px-2.5 py-2 text-xs rounded-xl ${
+              bookmarksOpen ? "accent-pill-active" : "text-zinc-200"
+            }`}
+            title="Сохранённые плейлисты и треки"
+          >
+            <Bookmark className="w-3.5 h-3.5 text-[#F5A623]" />
+            <span className="hidden lg:inline">Закладки</span>
+            {musicBookmarks.length > 0 && (
+              <span className="px-1.5 py-0.5 rounded-md text-[10px] font-mono bg-white/10 text-zinc-200 leading-none">
+                {musicBookmarks.length}
+              </span>
+            )}
+          </button>
+
+          {bookmarksOpen && (
+            <div className="absolute top-full right-0 mt-2 w-80 glass-panel glow-border rounded-2xl p-3 z-50 animate-modal-in space-y-2">
+              <div className="flex items-center justify-between pb-2 border-b border-white/[0.08]">
+                <span className="text-xs font-semibold text-white">
+                  📚 Закладки плейлистов ({musicBookmarks.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setBookmarksOpen(false)}
+                  className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {musicBookmarks.length === 0 ? (
+                <div className="py-5 text-center text-xs text-zinc-400">
+                  <p>Закладок плейлистов пока нет</p>
+                  <p className="text-[10px] text-zinc-500 mt-1">
+                    Вставьте ссылку и нажмите «⭐ В закладки», чтобы быстро запускать любимые плейлисты
+                  </p>
+                </div>
+              ) : (
+                <div className="max-h-64 overflow-y-auto space-y-1.5 pr-0.5">
+                  {musicBookmarks.map((b) => (
+                    <div
+                      key={b.id}
+                      onClick={() => {
+                        setBookmarksOpen(false);
+                        void addMusicFromQuery(b.url);
+                      }}
+                      className="group flex items-center justify-between gap-2 p-2 rounded-xl bg-[#0F1219] hover:bg-white/[0.08] border border-white/[0.07] hover:border-[var(--accent-border)] cursor-pointer transition-all"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-semibold text-zinc-100 truncate">
+                          {b.title}
+                        </div>
+                        <div className="text-[10px] text-zinc-500 truncate font-mono">
+                          {b.url}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          removeBookmark?.(b.id);
+                          pushToast("Закладка удалена", "info");
+                        }}
+                        className="p-1.5 rounded-lg text-zinc-500 hover:text-[#FF6B6B] hover:bg-[#FF4D4D]/15 transition-colors shrink-0"
+                        title="Удалить закладку"
+                        aria-label="Удалить закладку"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
         <button
           type="submit"
           disabled={resolvingQuery || !query.trim()}

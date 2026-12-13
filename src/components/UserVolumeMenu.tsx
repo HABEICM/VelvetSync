@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 import { RotateCcw, Volume2, VolumeX, X } from "lucide-react";
 import type { PeerInfo } from "../types/protocol";
 
@@ -78,12 +79,19 @@ export const UserVolumeMenu: React.FC<UserVolumeMenuProps> = ({
     onVolumeChange(preset);
   };
 
-  return (
+  const handleSliderValue = (next: number) => {
+    if (muted && next > 0) {
+      onToggleMute();
+    }
+    onVolumeChange(next);
+  };
+
+  const menuContent = (
     <div
       ref={menuRef}
       style={{ left: clampedX, top: clampedY, width: MENU_WIDTH }}
       onContextMenu={(e) => e.preventDefault()}
-      className="fixed z-50 glass-panel glow-border rounded-2xl p-4 animate-modal-in select-none"
+      className="fixed z-[9999] glass-panel glow-border rounded-2xl p-4 animate-modal-in select-none"
     >
       {/* Header */}
       <div className="flex items-center justify-between gap-2.5 pb-3 border-b border-white/[0.08]">
@@ -147,13 +155,10 @@ export const UserVolumeMenu: React.FC<UserVolumeMenuProps> = ({
             max={200}
             step={1}
             value={effectiveVol}
-            onChange={(e) => {
-              const next = Number(e.target.value);
-              if (muted && next > 0) {
-                onToggleMute();
-              }
-              onVolumeChange(next);
-            }}
+            onChange={(e) => handleSliderValue(Number(e.target.value))}
+            onInput={(e) =>
+              handleSliderValue(Number((e.target as HTMLInputElement).value))
+            }
             style={{ "--slider-pct": sliderPct } as React.CSSProperties}
             className="velvet-slider w-full"
           />
@@ -222,4 +227,10 @@ export const UserVolumeMenu: React.FC<UserVolumeMenuProps> = ({
       </div>
     </div>
   );
+
+  if (typeof document === "undefined") {
+    return menuContent;
+  }
+
+  return createPortal(menuContent, document.body);
 };

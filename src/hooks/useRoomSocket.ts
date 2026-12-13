@@ -8,8 +8,9 @@ import type {
   RoomMode,
   RtcSignalType,
   ServerMessage,
+  SoundboardId,
 } from "../types/protocol";
-import { playUiSound } from "./useUiSounds";
+import { playSoundboard, playUiSound } from "./useUiSounds";
 
 export interface ConnectRoomParams {
   serverUrl: string;
@@ -416,6 +417,14 @@ class RoomSocketManager {
         break;
       }
 
+      case "soundboard_played": {
+        playSoundboard(msg.sound_id);
+        if (msg.nickname) {
+          store.pushToast(`«${msg.nickname} включил звук»`, "info");
+        }
+        break;
+      }
+
       case "error": {
         store.setError(msg.message);
         store.pushToast(msg.message, "error");
@@ -572,6 +581,15 @@ class RoomSocketManager {
     });
   }
 
+  public sendSoundboard(soundId: SoundboardId): boolean {
+    const trimmed = soundId.trim();
+    if (!trimmed) return false;
+    return this.send({
+      type: "play_soundboard",
+      sound_id: trimmed,
+    });
+  }
+
   public subscribeRtcSignal(listener: RtcSignalListener): () => void {
     this.rtcListeners.add(listener);
     return () => {
@@ -697,6 +715,10 @@ export function useRoomSocket() {
     return roomSocket.sendVotePoll(pollId, optionIndex);
   }, []);
 
+  const sendSoundboard = useCallback((soundId: SoundboardId) => {
+    return roomSocket.sendSoundboard(soundId);
+  }, []);
+
   return {
     connect,
     disconnect,
@@ -718,5 +740,6 @@ export function useRoomSocket() {
     sendRateMedia,
     sendCreatePoll,
     sendVotePoll,
+    sendSoundboard,
   };
 }

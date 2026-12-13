@@ -7,12 +7,14 @@ import {
   Globe,
   Loader2,
   Lock,
+  Minimize2,
   Music,
   PanelRightClose,
   PanelRightOpen,
   Radio,
   Send,
   Trash2,
+  Tv,
   UserPlus,
   Users,
   X,
@@ -72,6 +74,7 @@ export const App: React.FC = () => {
     loadAuthSession()
   );
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [theaterMode, setTheaterMode] = useState(false);
   const [screenModalOpen, setScreenModalOpen] = useState(false);
   const [miniGameOpen, setMiniGameOpen] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
@@ -100,6 +103,7 @@ export const App: React.FC = () => {
     if (!connected) {
       setInviteOpen(false);
       setInvitedUsernames({});
+      setTheaterMode(false);
       return;
     }
     setLoungeScene("video");
@@ -184,6 +188,29 @@ export const App: React.FC = () => {
       clearTimeout(timer);
     };
   }, [lastServerUrl, session?.token]);
+
+  // Theater Mode keyboard shortcut: Shift+T outside inputs
+  useEffect(() => {
+    if (!connected) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
+      if (e.code !== "KeyT" && e.key.toLowerCase() !== "t") return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setTheaterMode((v) => !v);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [connected]);
 
   // Close MiniGame modal or Invite popover on Escape / outside click
   useEffect(() => {
@@ -278,6 +305,7 @@ export const App: React.FC = () => {
     setMiniGameOpen(false);
     setScreenModalOpen(false);
     setInviteOpen(false);
+    setTheaterMode(false);
     void closeCinemaWebview().catch(() => {});
     if (webrtc.screenSharing) {
       webrtc.stopScreenShare();
@@ -372,9 +400,17 @@ export const App: React.FC = () => {
   return (
     <>
       <SplashScreen />
-      <div className="relative h-screen w-screen overflow-hidden studio-backdrop flex flex-col p-3 gap-3 animate-fade-in">
+      <div
+        className={`relative h-screen w-screen overflow-hidden studio-backdrop flex flex-col animate-fade-in transition-all duration-200 ${
+          theaterMode ? "p-1.5 gap-1.5" : "p-3 gap-3"
+        }`}
+      >
       {/* Top Header Bar */}
-      <header className="relative z-30 shrink-0 glass-panel rounded-2xl px-4 py-2.5 flex items-center justify-between gap-3">
+      <header
+        className={`relative z-30 shrink-0 glass-panel flex items-center justify-between gap-3 transition-all duration-200 ${
+          theaterMode ? "rounded-xl px-3 py-1.5" : "rounded-2xl px-4 py-2.5"
+        }`}
+      >
         <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
           <div className="w-8 h-8 rounded-xl overflow-hidden bg-[#1A1D26] border border-white/10 shrink-0">
             <img
@@ -637,29 +673,56 @@ export const App: React.FC = () => {
             </span>
           </div>
 
-          {/* Toggle Sidebar */}
+          {/* Theater Mode Toggle (Shift+T) */}
           <button
             type="button"
-            onClick={() => setSidebarOpen((v) => !v)}
-            className="glass-btn p-2 rounded-xl"
-            title={
-              sidebarOpen
-                ? "Скрыть панель участников и чата"
-                : "Показать панель участников и чата"
-            }
-            aria-label="Переключить боковую панель"
+            onClick={() => setTheaterMode((v) => !v)}
+            className={`glass-btn px-3 py-1.5 text-xs rounded-xl transition-all ${
+              theaterMode
+                ? "accent-pill-active"
+                : "border-white/15 hover:border-[var(--accent-border)] text-zinc-200"
+            }`}
+            title="Режим кинотеатра — скрыть боковую панель и расширить экран (Shift+T)"
           >
-            {sidebarOpen ? (
-              <PanelRightClose className="w-4 h-4" />
+            {theaterMode ? (
+              <Minimize2 className="w-3.5 h-3.5" />
             ) : (
-              <PanelRightOpen className="w-4 h-4" />
+              <Tv className="w-3.5 h-3.5 accent-text" />
             )}
+            <span className="hidden sm:inline">
+              {theaterMode ? "Обычный вид" : "Кинотеатр"}
+            </span>
           </button>
+
+          {/* Toggle Sidebar */}
+          {!theaterMode && (
+            <button
+              type="button"
+              onClick={() => setSidebarOpen((v) => !v)}
+              className="glass-btn p-2 rounded-xl"
+              title={
+                sidebarOpen
+                  ? "Скрыть панель участников и чата"
+                  : "Показать панель участников и чата"
+              }
+              aria-label="Переключить боковую панель"
+            >
+              {sidebarOpen ? (
+                <PanelRightClose className="w-4 h-4" />
+              ) : (
+                <PanelRightOpen className="w-4 h-4" />
+              )}
+            </button>
+          )}
         </div>
       </header>
 
       {/* Main Content + Collapsible Right Sidebar */}
-      <div className="relative z-10 flex-1 min-h-0 flex gap-3">
+      <div
+        className={`relative z-10 flex-1 min-h-0 flex ${
+          theaterMode ? "gap-1.5" : "gap-3"
+        }`}
+      >
         <main className="flex-1 min-w-0 min-h-0 flex flex-col">
           {isLounge ? (
             <>
@@ -698,7 +761,7 @@ export const App: React.FC = () => {
           )}
         </main>
 
-        {sidebarOpen && (
+        {sidebarOpen && !theaterMode && (
           <aside className="w-80 shrink-0 glass-panel rounded-3xl flex flex-col min-h-0 overflow-hidden">
             <VoicePanel />
             <ChatPanel />
