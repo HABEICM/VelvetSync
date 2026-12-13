@@ -179,9 +179,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const item = media.current;
 
+  const autoOpenedCinemaIdRef = useRef<string | null>(null);
+
   useEffect(() => {
     setSelectedQualityIdx(0);
     setOpenMenu(null);
+    if (
+      item &&
+      item.source_type === "embed" &&
+      !item.url.includes("youtube.com/embed/") &&
+      !item.url.includes("youtube-nocookie.com/embed/") &&
+      autoOpenedCinemaIdRef.current !== item.id
+    ) {
+      autoOpenedCinemaIdRef.current = item.id;
+      void handleOpenCinemaBrowser(item.original_url, item.title);
+    }
   }, [item?.id]);
 
   const activeQuality: MediaQuality | null =
@@ -751,15 +763,76 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             </div>
           </div>
 
-          <iframe
-            ref={ytIframeRef}
-            src={effectiveUrl}
-            title={item.title}
-            referrerPolicy="strict-origin-when-cross-origin"
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
-            allowFullScreen
-            className="w-full flex-1 border-0 bg-black"
-          />
+          {isYoutubeEmbed ? (
+            <iframe
+              ref={ytIframeRef}
+              src={effectiveUrl}
+              title={item.title}
+              referrerPolicy="strict-origin-when-cross-origin"
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+              allowFullScreen
+              className="w-full flex-1 border-0 bg-black"
+            />
+          ) : (
+            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-[#0C0D10]">
+              <div className="w-16 h-16 rounded-2xl bg-[#FF4D4D]/15 border border-[#FF4D4D]/30 flex items-center justify-center mb-4">
+                <Globe className="w-8 h-8 text-[#FF6B4A]" />
+              </div>
+              <h3 className="text-lg font-semibold text-white max-w-lg">
+                {item.title}
+              </h3>
+              <p className="text-xs sm:text-sm text-zinc-400 max-w-md mt-2 leading-relaxed">
+                Этот сайт блокирует обычный iframe, поэтому VelvetSync открывает его в
+                отдельном окне <strong className="text-zinc-200">Кино-браузера</strong> — там
+                работают все сезоны, серии и плееры. Управляйте паузой для всех отсюда или
+                покажите окно друзьям со звуком.
+              </p>
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleOpenCinemaBrowser(item.original_url, item.title)
+                  }
+                  className="velvet-btn px-5 py-2.5 text-sm rounded-xl"
+                >
+                  <Globe className="w-4 h-4" />
+                  <span>Открыть окно Кино-браузера</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenScreenShare}
+                  className="glass-btn px-4 py-2.5 text-sm rounded-xl border-white/15 hover:border-[#F5A623]/50"
+                >
+                  <MonitorUp className="w-4 h-4 text-[#F5A623]" />
+                  <span>Показать окно друзьям со звуком</span>
+                </button>
+              </div>
+              <div className="mt-4 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void controlCinemaBrowser("play", 0);
+                    sendMediaControl("play", 0, 1);
+                  }}
+                  className="glass-btn px-3.5 py-2 text-xs rounded-xl"
+                >
+                  <Play className="w-3.5 h-3.5 text-[#22C55E]" />
+                  <span>Старт всем</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void controlCinemaBrowser("pause", 0);
+                    sendMediaControl("pause", 0, 1);
+                  }}
+                  className="glass-btn px-3.5 py-2 text-xs rounded-xl"
+                >
+                  <Pause className="w-3.5 h-3.5 text-[#FF6B4A]" />
+                  <span>Пауза всем</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Compact sync & reaction strip at bottom of embed */}
           <div className="glass-panel px-3 py-1.5 border-t border-white/[0.07] flex items-center justify-between gap-2 flex-wrap">

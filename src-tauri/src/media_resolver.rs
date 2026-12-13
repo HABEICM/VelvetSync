@@ -188,6 +188,27 @@ pub fn extract_youtube_video_id(url: &str) -> Option<String> {
     None
 }
 
+pub fn is_cinema_browser_site(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    [
+        "zona.",
+        "lordfilm",
+        "kinogo",
+        "rezka",
+        "hdrezka",
+        "animego",
+        "jut.su",
+        "filmix",
+        "seasonvar",
+        "lostfilm",
+    ]
+    .iter()
+    .any(|kw| host.contains(kw))
+}
+
 pub fn is_vk_video_url(url: &str) -> bool {
     let Ok(parsed) = Url::parse(url) else {
         return false;
@@ -310,6 +331,11 @@ pub async fn resolve_media(url: String, mode: String) -> Result<ResolvedMediaRes
                 resolved_via: "youtube-embed".to_string(),
             });
         }
+    }
+
+    // 2c. Known cinema sites (Zona, LordFilm, Kinogo, Rezka, etc.): skip slow yt-dlp, resolve fast for Cinema Browser
+    if !is_music && is_cinema_browser_site(&trimmed) {
+        return resolve_via_html_fallback(&trimmed).await;
     }
 
     // 3. yt-dlp resolution (VK Video, Twitch, Rutube, SoundCloud, YouTube music audio, etc.)
