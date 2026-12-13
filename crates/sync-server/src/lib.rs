@@ -2809,9 +2809,7 @@ async fn resolve_upstream_audio_url(target: &str) -> Result<String, String> {
         let clean_q = query.trim();
         let sc_target = format!("scsearch1:{clean_q}");
         if let Ok(url) = run_yt_dlp_get_url(&sc_target, &[]).await {
-            if !url.to_ascii_lowercase().contains(".m3u8") {
-                return Ok(url);
-            }
+            return Ok(url);
         }
         let yt_target = format!("ytsearch1:{clean_q}");
         return run_yt_dlp_get_url(
@@ -2880,6 +2878,72 @@ async fn audio_stream_handler(
 
     if let Err(reason) = validate_proxy_target(&parsed_url).await {
         return (StatusCode::FORBIDDEN, reason).into_response();
+    }
+
+    // If upstream is an HLS .m3u8 stream (e.g. SoundCloud hls_aac_160k), remux/transcode live to MP3 via ffmpeg
+    if parsed_url.path().to_ascii_lowercase().contains(".m3u8")
+        || upstream_url.to_ascii_lowercase().contains(".m3u8")
+    {
+        let mut ff = tokio::process::Command::new("ffmpeg");
+        #[cfg(windows)]
+        {
+            ff.creation_flags(0x0800_0000);
+        }
+        ff.arg("-loglevel")
+            .arg("error")
+            .arg("-i")
+            .arg(&upstream_url)
+            .arg("-vn")
+            .arg("-c:a")
+            .arg("libmp3lame")
+            .arg("-b:a")
+            .arg("160k")
+            .arg("-f")
+            .arg("mp3")
+            .arg("pipe:1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+
+        match ff.spawn() {
+            Ok(mut child) => {
+                if let Some(stdout) = child.stdout.take() {
+                    use tokio::io::AsyncReadExt;
+                    let reader_stream = futures_util::stream::try_unfold(
+                        (stdout, child),
+                        |(mut out, mut proc_child)| async move {
+                            let mut buf = vec![0u8; 16 * 1024];
+                            match out.read(&mut buf).await {
+                                Ok(0) => {
+                                    let _ = proc_child.wait().await;
+                                    Ok(None)
+                                }
+                                Ok(n) => {
+                                    buf.truncate(n);
+                                    Ok(Some((buf, (out, proc_child))))
+                                }
+                                Err(e) => {
+                                    let _ = proc_child.kill().await;
+                                    Err(e)
+                                }
+                            }
+                        },
+                    );
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "audio/mpeg")
+                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
+                        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+                        .header(header::CACHE_CONTROL, "no-cache")
+                        .body(Body::from_stream(reader_stream))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+            }
+            Err(err) => {
+                warn!("ffmpeg transcode failed for HLS audio: {err}");
+            }
+        }
     }
 
     let mut upstream_req = state.audio_client.get(parsed_url);
