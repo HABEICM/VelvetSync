@@ -43,6 +43,7 @@ const MAX_WS_MESSAGE_BYTES: usize = 256 * 1024;
 const AUTH_RATE_LIMIT_WINDOW_MS: u64 = 60_000;
 const AUTH_RATE_LIMIT_MAX_ATTEMPTS: usize = 10;
 const PASSWORD_HASH_ROUNDS: usize = 10_000;
+const DEFAULT_AUTH_SECRET: &str = "velvetsync-stable-session-key-v1";
 const DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1542,24 +1543,36 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
-fn resolve_users_file_path() -> Option<PathBuf> {
+fn resolve_data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("VELVETSYNC_DATA_DIR") {
         let trimmed = dir.trim();
         if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("velvetsync_users.json"));
+            return PathBuf::from(trimmed);
         }
     }
-    Some(std::env::temp_dir().join("velvetsync_users.json"))
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(parent) = exe_path.parent() {
+            let in_target_deps = parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "deps");
+            if !in_target_deps {
+                let candidate = parent.join("velvetsync_data");
+                if std::fs::create_dir_all(&candidate).is_ok() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    std::env::temp_dir().join("velvetsync_data")
+}
+
+fn resolve_users_file_path() -> Option<PathBuf> {
+    Some(resolve_data_dir().join("velvetsync_users.json"))
 }
 
 fn resolve_social_file_path() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("VELVETSYNC_DATA_DIR") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("velvetsync_social.json"));
-        }
-    }
-    Some(std::env::temp_dir().join("velvetsync_social.json"))
+    Some(resolve_data_dir().join("velvetsync_social.json"))
 }
 
 fn dm_pair_key(a: &str, b: &str) -> String {
@@ -1606,6 +1619,69 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+fn auth_secret() -> String {
+    std::env::var("VELVETSYNC_AUTH_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_AUTH_SECRET.to_string())
+}
+
+fn sha256_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+pub fn sign_token(username: &str, issued_ms: u64) -> String {
+    let username_lower = username.trim().to_ascii_lowercase();
+    let secret = auth_secret();
+    let sig = sha256_hex(&format!("{secret}:{username_lower}:{issued_ms}"));
+    format!("v1.{username_lower}.{issued_ms}.{sig}")
+}
+
+pub fn verify_signed_token(token: &str) -> Option<String> {
+    let mut parts = token.split('.');
+    let version = parts.next()?;
+    let username_lower = parts.next()?;
+    let issued_str = parts.next()?;
+    let sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if version != "v1" || username_lower.is_empty() || sig.len() != 64 {
+        return None;
+    }
+    if username_lower != username_lower.to_ascii_lowercase() || !is_valid_username(username_lower) {
+        return None;
+    }
+    let issued_ms: u64 = issued_str.parse().ok()?;
+    let secret = auth_secret();
+    let expected = sha256_hex(&format!("{secret}:{username_lower}:{issued_ms}"));
+    if constant_time_eq(sig.as_bytes(), expected.as_bytes()) {
+        Some(username_lower.to_string())
+    } else {
+        None
+    }
+}
+
+fn resolve_authenticated_user(auth: &AuthStore, token: &str) -> Option<String> {
+    if let Some(user_key) = auth.sessions.get(token) {
+        if auth.users.contains_key(user_key) {
+            return Some(user_key.clone());
+        }
+    }
+    let username_lower = verify_signed_token(token)?;
+    if auth.users.contains_key(&username_lower) {
+        Some(username_lower)
+    } else {
+        None
+    }
 }
 
 fn is_valid_username(username: &str) -> bool {
@@ -1689,7 +1765,7 @@ async fn register_handler(
             password_hash,
         },
     );
-    let token = Uuid::new_v4().to_string();
+    let token = sign_token(&key, now_ms());
     auth.sessions.insert(token.clone(), key);
     auth.persist();
 
@@ -1728,7 +1804,7 @@ async fn login_handler(
         return json_error(StatusCode::UNAUTHORIZED, "Неверный логин или пароль");
     };
 
-    let token = Uuid::new_v4().to_string();
+    let token = sign_token(&key, now_ms());
     auth.sessions.insert(token.clone(), key);
 
     (StatusCode::OK, Json(AuthResponse { token, user })).into_response()
@@ -1740,10 +1816,8 @@ async fn me_handler(State(state): State<AppState>, headers: HeaderMap) -> Respon
     };
 
     let auth = state.auth.read().await;
-    let user = auth
-        .sessions
-        .get(&token)
-        .and_then(|user_key| auth.users.get(user_key))
+    let user = resolve_authenticated_user(&auth, &token)
+        .and_then(|user_key| auth.users.get(&user_key))
         .map(|stored| stored.user.clone());
 
     match user {
@@ -1803,7 +1877,7 @@ async fn update_profile_handler(
     };
 
     let mut auth = state.auth.write().await;
-    let Some(user_key) = auth.sessions.get(&token).cloned() else {
+    let Some(user_key) = resolve_authenticated_user(&auth, &token) else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
@@ -2213,7 +2287,7 @@ async fn friends_overview_handler(State(state): State<AppState>, headers: Header
     };
 
     let auth = state.auth.read().await;
-    let Some(current_key) = auth.sessions.get(&token).cloned() else {
+    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
@@ -2293,7 +2367,7 @@ async fn friend_request_handler(
     }
 
     let mut auth = state.auth.write().await;
-    let Some(current_key) = auth.sessions.get(&token).cloned() else {
+    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
@@ -2359,7 +2433,7 @@ async fn friend_accept_handler(
     };
 
     let mut auth = state.auth.write().await;
-    let Some(current_key) = auth.sessions.get(&token).cloned() else {
+    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
@@ -2396,7 +2470,7 @@ async fn friend_decline_handler(
     };
 
     let mut auth = state.auth.write().await;
-    let Some(current_key) = auth.sessions.get(&token).cloned() else {
+    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
@@ -2425,7 +2499,7 @@ async fn friend_remove_handler(
 
     let target_key = payload.username.trim().to_ascii_lowercase();
     let mut auth = state.auth.write().await;
-    let Some(current_key) = auth.sessions.get(&token).cloned() else {
+    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
@@ -2451,7 +2525,7 @@ async fn get_dm_handler(
 
     let target_key = username.trim().to_ascii_lowercase();
     let auth = state.auth.read().await;
-    let Some(current_key) = auth.sessions.get(&token).cloned() else {
+    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
@@ -2498,7 +2572,7 @@ async fn send_dm_handler(
 
     let target_key = username.trim().to_ascii_lowercase();
     let mut auth = state.auth.write().await;
-    let Some(current_key) = auth.sessions.get(&token).cloned() else {
+    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
@@ -2622,5 +2696,78 @@ mod unit_tests {
         assert_eq!(ym.len(), 1);
         assert_eq!(ym[0].title, "Группа крови");
         assert_eq!(ym[0].url, "lazy:ytsearch1:Кино Группа крови");
+    }
+
+    #[test]
+    fn signed_token_round_trip_and_tamper_rejection() {
+        let issued_ms = 1_700_000_000_123u64;
+        let token = sign_token("Alice_01", issued_ms);
+        assert!(token.starts_with("v1.alice_01.1700000000123."));
+        assert_eq!(
+            verify_signed_token(&token).as_deref(),
+            Some("alice_01")
+        );
+
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 4);
+
+        // Tampered username
+        let tampered_user = format!("v1.bob_01.{}.{}", parts[2], parts[3]);
+        assert!(verify_signed_token(&tampered_user).is_none());
+
+        // Tampered timestamp
+        let tampered_ts = format!("v1.{}.{}.{}", parts[1], issued_ms + 1, parts[3]);
+        assert!(verify_signed_token(&tampered_ts).is_none());
+
+        // Tampered signature
+        let bad_sig_char = if parts[3].ends_with('a') { 'b' } else { 'a' };
+        let tampered_sig = format!(
+            "v1.{}.{}.{}{}",
+            parts[1],
+            parts[2],
+            &parts[3][..parts[3].len() - 1],
+            bad_sig_char
+        );
+        assert!(verify_signed_token(&tampered_sig).is_none());
+
+        // Wrong version / malformed tokens
+        assert!(verify_signed_token(&format!("v2.{}.{}.{}", parts[1], parts[2], parts[3])).is_none());
+        assert!(verify_signed_token(&format!("{token}.extra")).is_none());
+        assert!(verify_signed_token("invalid-token").is_none());
+        assert!(verify_signed_token("").is_none());
+
+        // Verify resolve_authenticated_user survives empty in-memory sessions (restart fallback)
+        let mut store = AuthStore {
+            users: HashMap::new(),
+            sessions: HashMap::new(),
+            rate_limits: HashMap::new(),
+            friends: HashMap::new(),
+            friend_requests: Vec::new(),
+            direct_messages: HashMap::new(),
+            storage_path: None,
+            social_storage_path: None,
+        };
+        assert!(resolve_authenticated_user(&store, &token).is_none());
+
+        store.users.insert(
+            "alice_01".to_string(),
+            StoredUser {
+                user: AuthUser {
+                    id: "u1".to_string(),
+                    username: "Alice_01".to_string(),
+                    display_name: "Alice".to_string(),
+                    avatar_color: "#e11d48".to_string(),
+                    avatar_url: None,
+                    status_text: None,
+                    created_at_ms: issued_ms,
+                },
+                salt: "s".to_string(),
+                password_hash: "h".to_string(),
+            },
+        );
+        assert_eq!(
+            resolve_authenticated_user(&store, &token).as_deref(),
+            Some("alice_01")
+        );
     }
 }

@@ -1001,7 +1001,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 <div>
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium accent-pill mb-2.5">
                     <Sparkles className="w-3 h-3" />
-                    <span>VelvetSync v0.6.0 · Cinema Pro Edition</span>
+                    <span>VelvetSync v0.7.0 · Cinema Pro Edition</span>
                   </div>
                   <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
                     Привет, {session.user.display_name}!

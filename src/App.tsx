@@ -29,13 +29,13 @@ import {
 } from "./hooks/useTauriApi";
 import {
   AuthScreen,
+  autoRestoreSession,
   clearAuthSession,
   loadAuthSession,
-  saveAuthSession,
   wsToHttpOrigin,
   type AuthSession,
-  type AuthUser,
 } from "./components/AuthScreen";
+import { SplashScreen } from "./components/SplashScreen";
 import { MainMenu } from "./components/MainMenu";
 import { MiniGame } from "./components/MiniGame";
 import { VideoPlayer } from "./components/VideoPlayer";
@@ -148,43 +148,37 @@ export const App: React.FC = () => {
     };
   }, [setLocalServerInfo]);
 
-  // Background token validation with GET /api/auth/me
+  // Background session validation & silent auto-restore (survives app updates & Render restarts)
+  const sessionRef = useRef<AuthSession | null>(session);
+  sessionRef.current = session;
+
   useEffect(() => {
-    if (!session || !session.token) return;
+    const currentSession = sessionRef.current;
+    if (!currentSession || !currentSession.token) return;
     let active = true;
 
-    const verifyToken = async () => {
-      try {
-        const origin = wsToHttpOrigin(
-          lastServerUrl || "ws://127.0.0.1:7878/ws"
-        );
-        const res = await fetch(`${origin}/api/auth/me`, {
-          headers: { Authorization: `Bearer ${session.token}` },
-        });
-        if (!active) return;
+    const restoreSession = async () => {
+      const restored = await autoRestoreSession(
+        lastServerUrl || "ws://127.0.0.1:7878/ws",
+        currentSession
+      );
+      if (!active) return;
 
-        if (res.status === 401) {
-          clearAuthSession();
-          setSession(null);
-          return;
-        }
-        if (res.ok) {
-          const user = (await res.json()) as AuthUser;
-          if (user && user.id) {
-            const refreshed: AuthSession = {
-              token: session.token,
-              user,
-            };
-            saveAuthSession(refreshed);
-            setSession(refreshed);
-          }
-        }
-      } catch {
-        // Keep cached session if server is starting/offline
+      if (restored === null) {
+        clearAuthSession();
+        setSession(null);
+        return;
+      }
+
+      if (
+        restored.token !== currentSession.token ||
+        JSON.stringify(restored.user) !== JSON.stringify(currentSession.user)
+      ) {
+        setSession(restored);
       }
     };
 
-    const timer = setTimeout(() => void verifyToken(), 450);
+    const timer = setTimeout(() => void restoreSession(), 450);
     return () => {
       active = false;
       clearTimeout(timer);
@@ -327,27 +321,33 @@ export const App: React.FC = () => {
   // 1. Auth Screen
   if (!session) {
     return (
-      <div className="h-screen w-screen overflow-hidden bg-[#0B0D12]">
-        <AuthScreen onAuthenticated={(s) => setSession(s)} />
-        <ToastContainer />
-      </div>
+      <>
+        <SplashScreen />
+        <div className="h-screen w-screen overflow-hidden bg-[#0B0D12]">
+          <AuthScreen onAuthenticated={(s) => setSession(s)} />
+          <ToastContainer />
+        </div>
+      </>
     );
   }
 
   // 2. Main Menu Hub
   if (!connected) {
     return (
-      <div className="h-screen w-screen overflow-hidden bg-[#0B0D12]">
-        <MainMenu
-          session={session}
-          onLogout={handleLogout}
-          onUpdateProfile={(next) => setSession(next)}
-          onRequestAutoVoice={() => {
-            pendingAutoVoiceRef.current = true;
-          }}
-        />
-        <ToastContainer />
-      </div>
+      <>
+        <SplashScreen />
+        <div className="h-screen w-screen overflow-hidden bg-[#0B0D12]">
+          <MainMenu
+            session={session}
+            onLogout={handleLogout}
+            onUpdateProfile={(next) => setSession(next)}
+            onRequestAutoVoice={() => {
+              pendingAutoVoiceRef.current = true;
+            }}
+          />
+          <ToastContainer />
+        </div>
+      </>
     );
   }
 
@@ -370,7 +370,9 @@ export const App: React.FC = () => {
     (isLounge && loungeScene !== "video");
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden studio-backdrop flex flex-col p-3 gap-3 animate-fade-in">
+    <>
+      <SplashScreen />
+      <div className="relative h-screen w-screen overflow-hidden studio-backdrop flex flex-col p-3 gap-3 animate-fade-in">
       {/* Top Header Bar */}
       <header className="relative z-30 shrink-0 glass-panel rounded-2xl px-4 py-2.5 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
@@ -745,6 +747,7 @@ export const App: React.FC = () => {
       {/* Global Toasts */}
       <ToastContainer />
     </div>
+    </>
   );
 };
 

@@ -3,7 +3,7 @@
 @tailwind utilities;
 
 /* =========================================================
-   VelvetSync v0.6.0 "Cinema Pro Edition" Dynamic Theme Engine
+   VelvetSync v0.7.0 "Cinema Pro Edition" Dynamic Theme Engine
    ========================================================= */
 :root,
 [data-theme="cinema-coral"] {
@@ -432,4 +432,78 @@ input[type="range"].velvet-slider::-moz-range-thumb {
 
 .animate-reaction-float {
   animation: reaction-float 2.9s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Launch Splash Screen Keyframes */
+@keyframes splash-logo-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.74) translateY(8px);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.04) translateY(0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes splash-ring-pulse {
+  0% {
+    opacity: 0;
+    transform: scale(0.86);
+  }
+  45% {
+    opacity: 0.75;
+    transform: scale(1.02);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.16);
+  }
+}
+
+@keyframes splash-text-in {
+  0% {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes splash-bar {
+  0% {
+    width: 0%;
+    opacity: 0.65;
+  }
+  35% {
+    width: 58%;
+    opacity: 1;
+  }
+  100% {
+    width: 100%;
+    opacity: 1;
+  }
+}
+
+.animate-splash-logo {
+  animation: splash-logo-in 0.52s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-splash-ring {
+  animation: splash-ring-pulse 0.9s cubic-bezier(0.16, 1, 0.3, 1) 0.14s forwards;
+  opacity: 0;
+}
+
+.animate-splash-text {
+  animation: splash-text-in 0.42s cubic-bezier(0.16, 1, 0.3, 1) 0.16s both;
+}
+
+.animate-splash-bar {
+  animation: splash-bar 0.78s cubic-bezier(0.22, 1, 0.36, 1) 0.18s both;
 }

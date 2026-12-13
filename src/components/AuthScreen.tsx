@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import {
   AlertCircle,
   ArrowRight,
+  Check,
   ChevronDown,
   Cloud,
   Eye,
@@ -28,12 +29,20 @@ export interface AuthUser {
   created_at_ms: number;
 }
 
+export interface SavedAuthCreds {
+  username: string;
+  password: string;
+}
+
 export interface AuthSession {
   token: string;
   user: AuthUser;
+  remember?: boolean;
+  savedCreds?: SavedAuthCreds;
 }
 
 const AUTH_STORAGE_KEY = "velvetsync_auth_v1";
+const AUTH_SESSION_STORAGE_KEY = "velvetsync_auth_session_v1";
 
 export const AVATAR_SWATCHES = [
   { color: "#FF4D4D", gradient: "linear-gradient(135deg, #FF4D4D 0%, #FF6B4A 100%)" },
@@ -61,14 +70,30 @@ export function wsToHttpOrigin(wsUrl: string): string {
   }
 }
 
-export function loadAuthSession(): AuthSession | null {
+function parseStoredSession(
+  raw: string | null,
+  fromLocal: boolean
+): AuthSession | null {
+  if (!raw) return null;
   try {
-    const raw = localStorage.getItem(AUTH_STORAGE_KEY);
-    if (!raw) return null;
     const parsed = JSON.parse(raw) as AuthSession & { isGuest?: boolean };
     // Reject legacy guest sessions now that account auth is required
     if (parsed && !parsed.isGuest && parsed.token && parsed.user?.display_name) {
-      return { token: parsed.token, user: parsed.user };
+      const savedCreds =
+        parsed.savedCreds &&
+        typeof parsed.savedCreds.username === "string" &&
+        typeof parsed.savedCreds.password === "string"
+          ? {
+              username: parsed.savedCreds.username,
+              password: parsed.savedCreds.password,
+            }
+          : undefined;
+      return {
+        token: parsed.token,
+        user: parsed.user,
+        remember: fromLocal ? parsed.remember !== false : false,
+        ...(savedCreds ? { savedCreds } : {}),
+      };
     }
     return null;
   } catch {
@@ -76,11 +101,65 @@ export function loadAuthSession(): AuthSession | null {
   }
 }
 
-export function saveAuthSession(session: AuthSession): void {
+export function loadAuthSession(): AuthSession | null {
   try {
-    localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(session));
+    const localSession = parseStoredSession(
+      localStorage.getItem(AUTH_STORAGE_KEY),
+      true
+    );
+    if (localSession) return localSession;
   } catch {
-    // Ignore storage quota errors
+    // Ignore localStorage access errors
+  }
+
+  try {
+    const tabSession = parseStoredSession(
+      sessionStorage.getItem(AUTH_SESSION_STORAGE_KEY),
+      false
+    );
+    if (tabSession) return tabSession;
+  } catch {
+    // Ignore sessionStorage access errors
+  }
+
+  return null;
+}
+
+export function saveAuthSession(session: AuthSession): void {
+  const shouldRemember = session.remember !== false;
+  if (shouldRemember) {
+    const payload: AuthSession = {
+      token: session.token,
+      user: session.user,
+      remember: true,
+      ...(session.savedCreds ? { savedCreds: session.savedCreds } : {}),
+    };
+    try {
+      localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota errors
+    }
+    try {
+      sessionStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+  } else {
+    const payload: AuthSession = {
+      token: session.token,
+      user: session.user,
+      remember: false,
+    };
+    try {
+      sessionStorage.setItem(AUTH_SESSION_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota errors
+    }
+    try {
+      localStorage.removeItem(AUTH_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
   }
 }
 
@@ -89,6 +168,170 @@ export function clearAuthSession(): void {
     localStorage.removeItem(AUTH_STORAGE_KEY);
   } catch {
     // Ignore
+  }
+  try {
+    sessionStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export async function autoRestoreSession(
+  serverUrl: string,
+  session: AuthSession
+): Promise<AuthSession | null> {
+  const origin = wsToHttpOrigin(serverUrl || "ws://127.0.0.1:7878/ws");
+
+  try {
+    const meRes = await fetch(`${origin}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${session.token}` },
+    });
+
+    if (meRes.ok) {
+      const user = (await meRes.json().catch(() => null)) as AuthUser | null;
+      if (user && user.id) {
+        const refreshed: AuthSession = {
+          ...session,
+          user,
+        };
+        saveAuthSession(refreshed);
+        return refreshed;
+      }
+      return session;
+    }
+
+    // Transient server error (e.g. Render cold start 502/503/504): keep cached session
+    if (meRes.status !== 401) {
+      return session;
+    }
+
+    // 401 Unauthorized — attempt silent restore if remembered with saved credentials
+    if (!session.remember || !session.savedCreds?.username || !session.savedCreds?.password) {
+      clearAuthSession();
+      return null;
+    }
+
+    const { username, password } = session.savedCreds;
+
+    // 1. Try silent login first
+    const loginRes = await fetch(`${origin}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+
+    if (loginRes.ok) {
+      const loginData = (await loginRes.json().catch(() => ({}))) as {
+        token?: string;
+        user?: AuthUser;
+      };
+      if (loginData.token && loginData.user) {
+        const restored: AuthSession = {
+          token: loginData.token,
+          user: loginData.user,
+          remember: true,
+          savedCreds: session.savedCreds,
+        };
+        saveAuthSession(restored);
+        return restored;
+      }
+      return session;
+    }
+
+    // Transient error during silent login — keep cached session
+    if (loginRes.status >= 500) {
+      return session;
+    }
+
+    // 2. If login returned 401 (e.g. Render free tier wiped ephemeral disk), silently re-register
+    if (loginRes.status === 401) {
+      const regRes = await fetch(`${origin}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username,
+          password,
+          display_name: session.user.display_name || username,
+          avatar_color: session.user.avatar_color || AVATAR_SWATCHES[0].color,
+        }),
+      });
+
+      if (regRes.status >= 500) {
+        return session;
+      }
+
+      if (regRes.ok) {
+        const regData = (await regRes.json().catch(() => ({}))) as {
+          token?: string;
+          user?: AuthUser;
+        };
+        if (regData.token && regData.user) {
+          let finalUser: AuthUser = regData.user;
+
+          // Restore avatar_url and status_text if the user had them
+          if (session.user.avatar_url || session.user.status_text) {
+            try {
+              const profileRes = await fetch(`${origin}/api/auth/profile`, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${regData.token}`,
+                },
+                body: JSON.stringify({
+                  display_name: session.user.display_name || finalUser.display_name,
+                  avatar_color: session.user.avatar_color || finalUser.avatar_color,
+                  avatar_url: session.user.avatar_url ?? "",
+                  status_text: session.user.status_text ?? "",
+                }),
+              });
+
+              if (profileRes.ok) {
+                const profilePayload = (await profileRes.json().catch(() => null)) as
+                  | AuthUser
+                  | { user?: AuthUser }
+                  | null;
+                const resolvedUser =
+                  profilePayload && "user" in profilePayload && profilePayload.user
+                    ? profilePayload.user
+                    : (profilePayload as AuthUser | null);
+                if (resolvedUser && resolvedUser.id) {
+                  finalUser = resolvedUser;
+                } else {
+                  finalUser = {
+                    ...finalUser,
+                    avatar_url: session.user.avatar_url ?? finalUser.avatar_url,
+                    status_text: session.user.status_text ?? finalUser.status_text,
+                  };
+                }
+              }
+            } catch {
+              // Keep re-registered user even if profile restore fails temporarily
+              finalUser = {
+                ...finalUser,
+                avatar_url: session.user.avatar_url ?? finalUser.avatar_url,
+                status_text: session.user.status_text ?? finalUser.status_text,
+              };
+            }
+          }
+
+          const restored: AuthSession = {
+            token: regData.token,
+            user: finalUser,
+            remember: true,
+            savedCreds: session.savedCreds,
+          };
+          saveAuthSession(restored);
+          return restored;
+        }
+      }
+    }
+
+    // Credentials no longer valid and could not be re-registered (e.g. 409/400)
+    clearAuthSession();
+    return null;
+  } catch {
+    // Network error / server cold-starting: never clear a remembered session
+    return session;
   }
 }
 
@@ -109,6 +352,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
   const [displayName, setDisplayName] = useState("");
   const [avatarColor, setAvatarColor] = useState(AVATAR_SWATCHES[0].color);
   const [showPassword, setShowPassword] = useState(false);
+  const [rememberMe, setRememberMe] = useState(true);
 
   const [serverOpen, setServerOpen] = useState(false);
   const [serverInput, setServerInput] = useState(
@@ -190,10 +434,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
         return;
       }
 
-      const session: AuthSession = {
-        token: data.token,
-        user: data.user,
-      };
+      const session: AuthSession = rememberMe
+        ? {
+            token: data.token,
+            user: data.user,
+            remember: true,
+            savedCreds: { username: cleanUser, password },
+          }
+        : {
+            token: data.token,
+            user: data.user,
+            remember: false,
+          };
       saveAuthSession(session);
       setLastNickname(data.user.display_name);
       pushToast(
@@ -398,6 +650,35 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
               <span>{errorMsg}</span>
             </div>
           )}
+
+          {/* Remember Me Checkbox */}
+          <label className="group flex items-center gap-2.5 px-3 py-2.5 rounded-2xl bg-[#0F1219]/80 hover:bg-[#131722] border border-white/[0.07] hover:border-white/[0.12] cursor-pointer select-none transition-all duration-150">
+            <input
+              type="checkbox"
+              checked={rememberMe}
+              onChange={(e) => setRememberMe(e.target.checked)}
+              className="sr-only"
+            />
+            <span
+              className={`w-5 h-5 rounded-lg flex items-center justify-center shrink-0 border transition-all duration-150 ${
+                rememberMe
+                  ? "velvet-gradient border-transparent shadow-sm"
+                  : "bg-[#1A1D26] border-white/15 group-hover:border-white/30"
+              }`}
+            >
+              {rememberMe && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-medium text-zinc-200 group-hover:text-white transition-colors">
+                Запомнить меня на этом устройстве
+              </div>
+              <div className="text-[10px] text-zinc-500">
+                {rememberMe
+                  ? "Автовход после перезапуска и обновлений"
+                  : "Выход при закрытии приложения"}
+              </div>
+            </div>
+          </label>
 
           {/* Primary Submit */}
           <button
