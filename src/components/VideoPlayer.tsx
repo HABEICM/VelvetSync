@@ -160,6 +160,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   // Video player refs & state
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const ytIframeRef = useRef<HTMLIFrameElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const suppressSyncUntilRef = useRef<number>(0);
 
@@ -751,16 +752,52 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           </div>
 
           <iframe
+            ref={ytIframeRef}
             src={effectiveUrl}
             title={item.title}
-            allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+            referrerPolicy="strict-origin-when-cross-origin"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
             allowFullScreen
             className="w-full flex-1 border-0 bg-black"
           />
 
-          {/* Compact reaction strip at bottom of embed */}
-          <div className="glass-panel px-3 py-1.5 border-t border-white/[0.07] flex items-center justify-between gap-2">
-            <span className="text-[11px] text-zinc-400">Реакции зала:</span>
+          {/* Compact sync & reaction strip at bottom of embed */}
+          <div className="glass-panel px-3 py-1.5 border-t border-white/[0.07] flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2">
+              {isYoutubeEmbed && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      ytIframeRef.current?.contentWindow?.postMessage(
+                        JSON.stringify({ event: "command", func: "playVideo", args: [] }),
+                        "*"
+                      );
+                      sendMediaControl("play", 0, 1);
+                    }}
+                    className="glass-btn px-2.5 py-1 text-[11px] rounded-lg"
+                  >
+                    <Play className="w-3 h-3 text-[#22C55E]" />
+                    <span>Старт всем</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      ytIframeRef.current?.contentWindow?.postMessage(
+                        JSON.stringify({ event: "command", func: "pauseVideo", args: [] }),
+                        "*"
+                      );
+                      sendMediaControl("pause", 0, 1);
+                    }}
+                    className="glass-btn px-2.5 py-1 text-[11px] rounded-lg"
+                  >
+                    <Pause className="w-3 h-3 text-[#FF6B4A]" />
+                    <span>Пауза всем</span>
+                  </button>
+                </>
+              )}
+              <span className="text-[11px] text-zinc-400 hidden sm:inline">Реакции зала:</span>
+            </div>
             <div className="flex items-center gap-1">
               {QUICK_REACTIONS.map((emoji) => (
                 <button

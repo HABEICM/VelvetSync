@@ -284,7 +284,35 @@ pub async fn resolve_media(url: String, mode: String) -> Result<ResolvedMediaRes
         }
     }
 
-    // 3. yt-dlp resolution (YouTube, VK Video, Twitch, Rutube, SoundCloud, etc.)
+    // 2b. Fast, reliable YouTube embed in video mode (instant load + IFrame API sync, avoids googlevideo 403/hangs)
+    if !is_music {
+        if let Some(video_id) = extract_youtube_video_id(&trimmed) {
+            let embed_url = format!(
+                "https://www.youtube.com/embed/{video_id}?enablejsapi=1&autoplay=1&rel=0&playsinline=1"
+            );
+            let title = fetch_youtube_oembed_title(&trimmed)
+                .await
+                .unwrap_or_else(|| format!("YouTube ({video_id})"));
+            let item = MediaItem {
+                id: video_id.clone(),
+                url: embed_url,
+                original_url: trimmed.clone(),
+                title,
+                artist: None,
+                thumbnail: Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")),
+                duration_sec: None,
+                source_type: MediaSourceType::Embed,
+                qualities: Vec::new(),
+                needs_proxy: false,
+            };
+            return Ok(ResolvedMediaResult {
+                items: vec![item],
+                resolved_via: "youtube-embed".to_string(),
+            });
+        }
+    }
+
+    // 3. yt-dlp resolution (VK Video, Twitch, Rutube, SoundCloud, YouTube music audio, etc.)
     match resolve_via_yt_dlp(&trimmed, is_music).await {
         Ok(items) if !items.is_empty() => {
             return Ok(ResolvedMediaResult {
@@ -321,6 +349,21 @@ pub async fn resolve_media(url: String, mode: String) -> Result<ResolvedMediaRes
 
     // 4. Fallback for cinema sites (LordFilm, Zona, etc.): HTML scan for .m3u8/.mp4/iframe
     resolve_via_html_fallback(&trimmed).await
+}
+
+async fn fetch_youtube_oembed_title(url: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .user_agent(DESKTOP_USER_AGENT)
+        .build()
+        .ok()?;
+    let oembed_url = format!(
+        "https://www.youtube.com/oembed?url={}&format=json",
+        percent_encode(url)
+    );
+    let resp = client.get(&oembed_url).send().await.ok()?;
+    let meta = resp.json::<SpotifyOEmbed>().await.ok()?;
+    meta.title.filter(|t| !t.trim().is_empty())
 }
 
 async fn resolve_music_platform_link(url: &str) -> Result<ResolvedMediaResult, String> {
@@ -408,9 +451,9 @@ async fn resolve_via_yt_dlp(target: &str, is_music: bool) -> Result<Vec<MediaIte
 
     cmd.arg(target);
 
-    let output = cmd
-        .output()
+    let output = tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output())
         .await
+        .map_err(|_| "yt-dlp timed out after 12s".to_string())?
         .map_err(|e| format!("Failed to execute yt-dlp: {e}"))?;
 
     if !output.status.success() {
