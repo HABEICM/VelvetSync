@@ -1,0 +1,240 @@
+export type RoomMode = "video" | "music";
+
+export type MediaSourceType = "direct" | "hls" | "embed";
+
+export interface MediaQuality {
+  label: string;
+  url: string;
+  source_type: MediaSourceType;
+  height?: number | null;
+}
+
+export interface MediaItem {
+  id: string;
+  url: string;
+  original_url: string;
+  title: string;
+  artist?: string | null;
+  thumbnail?: string | null;
+  duration_sec?: number | null;
+  source_type: MediaSourceType;
+  qualities: MediaQuality[];
+  needs_proxy: boolean;
+}
+
+export interface MediaPlaybackState {
+  current: MediaItem | null;
+  is_playing: boolean;
+  position_sec: number;
+  playback_rate: number;
+  updated_at_ms: number;
+  last_actor?: string | null;
+  queue: MediaItem[];
+  queue_index: number;
+}
+
+export interface PeerInfo {
+  peer_id: string;
+  nickname: string;
+  avatar_color: string;
+  muted: boolean;
+  deafened: boolean;
+  speaking: boolean;
+  screen_sharing: boolean;
+}
+
+export interface ChatMessageItem {
+  id: string;
+  sender_id: string;
+  sender_nickname: string;
+  text: string;
+  timestamp_ms: number;
+  system: boolean;
+}
+
+export type MediaAction = "play" | "pause" | "seek" | "rate";
+
+export type RtcSignalType = "offer" | "answer" | "ice";
+
+export type ClientMessage =
+  | {
+      type: "join_room";
+      room_id: string;
+      nickname: string;
+      avatar_color: string;
+      mode: RoomMode;
+    }
+  | {
+      type: "chat_message";
+      text: string;
+    }
+  | {
+      type: "media_load";
+      item: MediaItem;
+      autoplay: boolean;
+    }
+  | {
+      type: "queue_add";
+      items: MediaItem[];
+    }
+  | {
+      type: "queue_select";
+      index: number;
+    }
+  | {
+      type: "queue_remove";
+      index: number;
+    }
+  | {
+      type: "media_control";
+      action: MediaAction;
+      position_sec: number;
+      playback_rate: number;
+      client_ts_ms: number;
+      reason?: string | null;
+    }
+  | {
+      type: "send_reaction";
+      emoji: string;
+    }
+  | {
+      type: "voice_state";
+      muted: boolean;
+      deafened: boolean;
+      speaking: boolean;
+      screen_sharing: boolean;
+    }
+  | {
+      type: "rtc_signal";
+      target_peer_id: string;
+      signal_type: RtcSignalType;
+      payload: unknown;
+    }
+  | {
+      type: "ping";
+      client_ts_ms: number;
+    };
+
+export type ServerMessage =
+  | {
+      type: "room_state";
+      self_peer_id: string;
+      room_id: string;
+      mode: RoomMode;
+      peers: PeerInfo[];
+      media: MediaPlaybackState;
+      chat_history: ChatMessageItem[];
+      server_ts_ms: number;
+    }
+  | {
+      type: "peer_joined";
+      peer: PeerInfo;
+    }
+  | {
+      type: "peer_left";
+      peer_id: string;
+      nickname: string;
+    }
+  | {
+      type: "peer_voice_state";
+      peer_id: string;
+      muted: boolean;
+      deafened: boolean;
+      speaking: boolean;
+      screen_sharing: boolean;
+    }
+  | {
+      type: "chat_message";
+      message: ChatMessageItem;
+    }
+  | {
+      type: "media_loaded";
+      item: MediaItem;
+      is_playing: boolean;
+      position_sec: number;
+      actor_nickname: string;
+      server_ts_ms: number;
+    }
+  | {
+      type: "queue_updated";
+      queue: MediaItem[];
+      queue_index: number;
+      actor_nickname: string;
+    }
+  | {
+      type: "media_sync";
+      action: MediaAction;
+      position_sec: number;
+      playback_rate: number;
+      is_playing: boolean;
+      actor_nickname: string;
+      server_ts_ms: number;
+      reason?: string | null;
+    }
+  | {
+      type: "reaction";
+      peer_id: string;
+      nickname: string;
+      emoji: string;
+    }
+  | {
+      type: "rtc_signal";
+      from_peer_id: string;
+      signal_type: RtcSignalType;
+      payload: unknown;
+    }
+  | {
+      type: "pong";
+      client_ts_ms: number;
+      server_ts_ms: number;
+    }
+  | {
+      type: "error";
+      message: string;
+    };
+
+export interface ServerInfo {
+  ws_url: string;
+  local_ips: string[];
+  port: number;
+  running: boolean;
+}
+
+export interface ResolvedMediaResult {
+  items: MediaItem[];
+  resolved_via: string;
+}
+
+export interface DependenciesStatus {
+  yt_dlp_available: boolean;
+  ffmpeg_available: boolean;
+}
+
+export interface ScreenShareOptions {
+  width: number;
+  height: number;
+  fps: number;
+  maxBitrateKbps: number;
+  includeAudio: boolean;
+}
+
+export interface ToastItem {
+  id: string;
+  text: string;
+  kind: "info" | "success" | "warning" | "error";
+}
+
+export interface RemoteScreenStream {
+  peerId: string;
+  nickname: string;
+  stream: MediaStream;
+}
+
+export interface FloatingReaction {
+  id: string;
+  peer_id: string;
+  nickname: string;
+  emoji: string;
+  x: number;
+  createdAt: number;
+}

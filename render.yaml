@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: velvetsync-server
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "7878"

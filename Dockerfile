@@ -1,0 +1,22 @@
+# Multi-stage ultra-lightweight Docker image for VelvetSync Rust Sync & Auth Server
+FROM rust:1.85-slim AS builder
+WORKDIR /app
+
+# Copy workspace manifests and server crates
+COPY Cargo.toml ./
+COPY crates/protocol ./crates/protocol
+COPY crates/sync-server ./crates/sync-server
+
+# Create a minimal workspace manifest without src-tauri for fast server-only build
+RUN printf '[workspace]\nmembers = ["crates/protocol", "crates/sync-server"]\nresolver = "2"\n' > Cargo.toml
+
+RUN cargo build --release -p sync-server
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=builder /app/target/release/sync-server /usr/local/bin/sync-server
+
+ENV PORT=7878
+EXPOSE 7878
+CMD ["sync-server"]

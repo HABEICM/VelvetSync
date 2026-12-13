@@ -1,0 +1,681 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import Hls from "hls.js";
+import {
+  Disc3,
+  ListMusic,
+  Loader2,
+  Music,
+  Pause,
+  Play,
+  Plus,
+  Search,
+  SkipBack,
+  SkipForward,
+  Trash2,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
+import {
+  computeExpectedPosition,
+  useRoomStore,
+} from "../store/roomStore";
+import { useSettingsStore } from "../store/settingsStore";
+import { useRoomSocket } from "../hooks/useRoomSocket";
+import { resolveMedia } from "../hooks/useTauriApi";
+
+const musicBgUrl = new URL("../assets/music-bg.png", import.meta.url).href;
+const QUICK_REACTIONS = ["🔥", "😂", "❤️", "🍿", "👑", "👏"];
+
+type SinkableMediaElement = HTMLMediaElement & {
+  setSinkId?: (id: string) => Promise<void>;
+};
+
+function formatTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return "0:00";
+  const total = Math.floor(sec);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function buildProxyUrl(serverWsUrl: string, targetUrl: string): string {
+  try {
+    const httpBase = serverWsUrl
+      .replace(/^wss:\/\//i, "https://")
+      .replace(/^ws:\/\//i, "http://");
+    const origin = new URL(httpBase).origin;
+    return `${origin}/proxy?url=${encodeURIComponent(targetUrl)}`;
+  } catch {
+    return targetUrl;
+  }
+}
+
+export const MusicRoom: React.FC = () => {
+  const media = useRoomStore((s) => s.media);
+  const reactions = useRoomStore((s) => s.reactions);
+  const serverUrl = useRoomStore((s) => s.serverUrl);
+  const clockOffsetMs = useRoomStore((s) => s.clockOffsetMs);
+  const lastSyncEventId = useRoomStore((s) => s.lastSyncEventId);
+  const pushToast = useRoomStore((s) => s.pushToast);
+
+  const masterMediaVolume = useSettingsStore((s) => s.masterMediaVolume);
+  const setMasterMediaVolume = useSettingsStore((s) => s.setMasterMediaVolume);
+  const selectedSpeakerId = useSettingsStore((s) => s.selectedSpeakerId);
+  const deafened = useSettingsStore((s) => s.deafened);
+
+  const {
+    sendMediaLoad,
+    sendQueueAdd,
+    sendQueueSelect,
+    sendQueueRemove,
+    sendMediaControl,
+    sendReaction,
+  } = useRoomSocket();
+
+  const [query, setQuery] = useState("");
+  const [resolving, setResolving] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [isSeeking, setIsSeeking] = useState(false);
+  const [seekPreview, setSeekPreview] = useState(0);
+  const [localMuted, setLocalMuted] = useState(false);
+
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const suppressSyncUntilRef = useRef<number>(0);
+
+  const item = media.current;
+  const queue = media.queue;
+  const queueIndex = media.queue_index;
+
+  const effectiveUrl = useMemo(() => {
+    if (!item?.url) return "";
+    return item.needs_proxy ? buildProxyUrl(serverUrl, item.url) : item.url;
+  }, [item, serverUrl]);
+
+  // Load audio source (supports direct + HLS)
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || !effectiveUrl || !item) {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+      return;
+    }
+
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+
+    const applyInitialSync = () => {
+      const state = useRoomStore.getState();
+      const expected = computeExpectedPosition(state.media, state.clockOffsetMs);
+      suppressSyncUntilRef.current = Date.now() + 400;
+      if (Number.isFinite(expected) && expected > 0) {
+        try {
+          audio.currentTime = expected;
+        } catch {
+          // Ignore
+        }
+      }
+      if (state.media.is_playing) {
+        audio.play().catch(() => {});
+      } else {
+        audio.pause();
+      }
+    };
+
+    if (item.source_type === "hls" && Hls.isSupported()) {
+      const hls = new Hls({ enableWorker: true });
+      hlsRef.current = hls;
+      hls.loadSource(effectiveUrl);
+      hls.attachMedia(audio);
+      hls.on(Hls.Events.MANIFEST_PARSED, applyInitialSync);
+    } else {
+      audio.src = effectiveUrl;
+      audio.load();
+      audio.addEventListener("loadedmetadata", applyInitialSync, { once: true });
+      return () => {
+        audio.removeEventListener("loadedmetadata", applyInitialSync);
+      };
+    }
+
+    return () => {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+    };
+  }, [effectiveUrl, item?.id, item?.source_type]);
+
+  // Apply volume, deafen, and speaker sinkId
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.muted = localMuted || deafened;
+    audio.volume = localMuted || deafened ? 0 : masterMediaVolume / 100;
+    if (selectedSpeakerId) {
+      void (audio as SinkableMediaElement)
+        .setSinkId?.(selectedSpeakerId)
+        .catch(() => {});
+    }
+  }, [masterMediaVolume, localMuted, deafened, selectedSpeakerId]);
+
+  // Sync playback state on server sync events
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || !item) return;
+
+    suppressSyncUntilRef.current = Date.now() + 350;
+    const expected = computeExpectedPosition(media, clockOffsetMs);
+
+    if (
+      Number.isFinite(expected) &&
+      audio.readyState >= 1 &&
+      Math.abs(audio.currentTime - expected) > 0.45
+    ) {
+      try {
+        audio.currentTime = expected;
+      } catch {
+        // Ignore
+      }
+    }
+
+    if (media.is_playing && audio.paused) {
+      audio.play().catch(() => {});
+    } else if (!media.is_playing && !audio.paused) {
+      audio.pause();
+    }
+  }, [lastSyncEventId, media, clockOffsetMs, item]);
+
+  // Real-time HTML5 Canvas Audio Visualizer (Warm Coral -> Amber gradient)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    let rafId = 0;
+    const barCount = 36;
+    const heights = new Float32Array(barCount);
+
+    const draw = (time: number) => {
+      const width = canvas.width;
+      const height = canvas.height;
+      ctx.clearRect(0, 0, width, height);
+
+      const isPlaying = useRoomStore.getState().media.is_playing;
+      const t = time * 0.004;
+      const gap = 4;
+      const barWidth = (width - gap * (barCount - 1)) / barCount;
+
+      const grad = ctx.createLinearGradient(0, height, width, 0);
+      grad.addColorStop(0, "#FF4D4D");
+      grad.addColorStop(0.55, "#FF6B4A");
+      grad.addColorStop(1, "#F5A623");
+      ctx.fillStyle = grad;
+
+      for (let i = 0; i < barCount; i++) {
+        const centerWeight = 1 - Math.abs(i - barCount / 2) / (barCount / 2);
+        const target = isPlaying
+          ? (0.22 +
+              0.55 *
+                centerWeight *
+                (0.5 +
+                  0.5 *
+                    Math.sin(t * 1.7 + i * 0.52) *
+                    Math.cos(t * 0.9 - i * 0.27))) *
+            height
+          : 4 + 3 * centerWeight;
+
+        heights[i] += (target - heights[i]) * 0.16;
+        const barH = Math.max(4, heights[i]);
+        const x = i * (barWidth + gap);
+        const y = height - barH;
+        const radius = Math.min(4, barWidth / 2);
+
+        ctx.beginPath();
+        ctx.roundRect(x, y, barWidth, barH, [radius, radius, 2, 2]);
+        ctx.fill();
+      }
+
+      rafId = requestAnimationFrame(draw);
+    };
+
+    rafId = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
+
+  const handleAddTrack = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = query.trim();
+    if (!trimmed) return;
+
+    setResolving(true);
+    try {
+      const res = await resolveMedia(trimmed, "music");
+      if (res.items.length === 0) {
+        pushToast("Треки по этой ссылке не найдены", "warning");
+        return;
+      }
+      if (!media.current && res.items.length === 1) {
+        sendMediaLoad(res.items[0], true);
+      } else {
+        sendQueueAdd(res.items);
+        if (!media.current) {
+          sendMediaLoad(res.items[0], true);
+        } else {
+          pushToast(
+            res.items.length > 1
+              ? `Добавлено треков в очередь: ${res.items.length}`
+              : `Добавлено в очередь: ${res.items[0].title}`,
+            "success"
+          );
+        }
+      }
+      setQuery("");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      pushToast(`Ошибка добавления трека: ${msg}`, "error");
+    } finally {
+      setResolving(false);
+    }
+  };
+
+  const handleTogglePlay = () => {
+    const audio = audioRef.current;
+    if (!audio || !item) return;
+    const pos = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    if (media.is_playing) {
+      audio.pause();
+      sendMediaControl("pause", pos, 1);
+    } else {
+      audio.play().catch(() => {});
+      sendMediaControl("play", pos, 1);
+    }
+  };
+
+  const handleSeekCommit = (targetSec: number) => {
+    const audio = audioRef.current;
+    if (!audio || !item) return;
+    suppressSyncUntilRef.current = Date.now() + 350;
+    audio.currentTime = targetSec;
+    setCurrentTime(targetSec);
+    setIsSeeking(false);
+    sendMediaControl("seek", targetSec, 1);
+  };
+
+  const handlePrev = () => {
+    if (queue.length === 0) return;
+    const prevIdx = queueIndex > 0 ? queueIndex - 1 : queue.length - 1;
+    sendQueueSelect(prevIdx);
+  };
+
+  const handleNext = () => {
+    if (queue.length === 0) return;
+    const nextIdx = queueIndex + 1 < queue.length ? queueIndex + 1 : 0;
+    sendQueueSelect(nextIdx);
+  };
+
+  const effectiveDuration = duration || item?.duration_sec || 0;
+  const displayedTime = isSeeking ? seekPreview : currentTime;
+  const seekPct =
+    effectiveDuration > 0
+      ? `${Math.min(100, (displayedTime / effectiveDuration) * 100)}%`
+      : "0%";
+  const volPct = `${localMuted || deafened ? 0 : masterMediaVolume}%`;
+
+  return (
+    <div className="flex flex-col flex-1 min-h-0 gap-3">
+      {/* Hidden synced audio element */}
+      <audio
+        ref={audioRef}
+        onTimeUpdate={(e) => {
+          if (!isSeeking) setCurrentTime(e.currentTarget.currentTime);
+        }}
+        onLoadedMetadata={(e) => {
+          setDuration(e.currentTarget.duration || item?.duration_sec || 0);
+        }}
+        onDurationChange={(e) => {
+          if (Number.isFinite(e.currentTarget.duration)) {
+            setDuration(e.currentTarget.duration);
+          }
+        }}
+        onEnded={() => {
+          if (queue.length > 1 && queueIndex + 1 < queue.length) {
+            sendQueueSelect(queueIndex + 1);
+          } else if (media.is_playing) {
+            sendMediaControl("pause", effectiveDuration, 1);
+          }
+        }}
+      />
+
+      {/* Top Search / URL Bar */}
+      <form
+        onSubmit={handleAddTrack}
+        className="glass-panel rounded-2xl p-2 flex items-center gap-2"
+      >
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Ссылка на трек или плейлист (YouTube, VK, Spotify, Яндекс Музыка, SoundCloud)..."
+            className="glass-input pl-10 pr-3 py-2 text-xs sm:text-sm rounded-xl"
+          />
+        </div>
+        <button
+          type="submit"
+          disabled={resolving || !query.trim()}
+          className="velvet-btn px-4 py-2 text-xs sm:text-sm rounded-xl shrink-0"
+        >
+          {resolving ? (
+            <>
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Поиск...</span>
+            </>
+          ) : (
+            <>
+              <Plus className="w-4 h-4" />
+              <span>Добавить</span>
+            </>
+          )}
+        </button>
+      </form>
+
+      {/* Main Split Stage: Now Playing + Shared Queue */}
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3">
+        {/* Now Playing Card */}
+        <div className="lg:col-span-7 glass-panel rounded-3xl p-6 flex flex-col justify-between relative overflow-hidden min-h-0">
+          {/* Ambient Background Artwork */}
+          <div
+            className="absolute inset-0 bg-cover bg-center opacity-15 blur-2xl scale-110 pointer-events-none transition-all duration-700"
+            style={{
+              backgroundImage: `url(${item?.thumbnail || musicBgUrl})`,
+            }}
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#0C0D10]/95 via-[#14161B]/80 to-[#14161B]/65 pointer-events-none" />
+
+          {/* Floating Live Reactions Overlay */}
+          <div className="pointer-events-none absolute inset-0 overflow-hidden z-20">
+            {reactions.map((r) => (
+              <div
+                key={r.id}
+                style={{
+                  left: `${Math.min(86, Math.max(10, r.x))}%`,
+                  bottom: "18%",
+                }}
+                className="absolute -translate-x-1/2 flex flex-col items-center animate-reaction-float"
+              >
+                <span className="text-3xl drop-shadow-[0_4px_12px_rgba(0,0,0,0.75)]">
+                  {r.emoji}
+                </span>
+                <span className="mt-0.5 px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#14161B]/90 border border-white/10 text-zinc-200 whitespace-nowrap">
+                  {r.nickname}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          {/* Artwork & Track Meta */}
+          <div className="relative z-10 flex flex-col items-center text-center my-auto py-2">
+            <div className="relative mb-5">
+              <div
+                className={`w-44 h-44 sm:w-52 sm:h-52 rounded-3xl overflow-hidden border border-white/10 shadow-2xl bg-[#1A1D24] flex items-center justify-center transition-transform duration-500 ${
+                  media.is_playing ? "scale-100" : "scale-95 opacity-90"
+                }`}
+              >
+                {item?.thumbnail ? (
+                  <img
+                    src={item.thumbnail}
+                    alt={item.title}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="w-full h-full bg-gradient-to-br from-[#FF4D4D]/20 via-[#1A1D24] to-[#F5A623]/15 flex items-center justify-center">
+                    <Disc3
+                      className={`w-20 h-20 text-[#FF6B4A]/85 ${
+                        media.is_playing ? "animate-spin" : ""
+                      }`}
+                      style={{ animationDuration: "8s" }}
+                    />
+                  </div>
+                )}
+              </div>
+              {!media.is_playing && media.last_actor && item && (
+                <span className="absolute -bottom-2.5 left-1/2 -translate-x-1/2 whitespace-nowrap px-3 py-0.5 rounded-full glass-panel border border-[#F5A623]/40 text-[11px] text-amber-200">
+                  На паузе: {media.last_actor}
+                </span>
+              )}
+            </div>
+
+            <h2 className="text-lg sm:text-xl font-bold text-white max-w-md truncate">
+              {item ? item.title : "Очередь пуста"}
+            </h2>
+            <p className="text-xs sm:text-sm text-zinc-400 mt-1 max-w-sm truncate">
+              {item
+                ? item.artist || "Синхронное воспроизведение VelvetSync"
+                : "Добавьте трек или плейлист сверху, чтобы слушать вместе"}
+            </p>
+
+            {/* Real-time Audio Visualizer Canvas */}
+            <div className="w-full max-w-md mt-5">
+              <canvas
+                ref={canvasRef}
+                width={420}
+                height={54}
+                className="w-full h-14 opacity-95"
+              />
+            </div>
+
+            {/* Quick Reactions Row */}
+            <div className="mt-3 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/35 border border-white/[0.07]">
+              {QUICK_REACTIONS.map((emoji) => (
+                <button
+                  key={emoji}
+                  type="button"
+                  onClick={() => sendReaction(emoji)}
+                  className="w-7 h-7 rounded-full hover:bg-white/10 hover:scale-115 active:scale-90 transition-transform text-sm"
+                  title="Отправить реакцию"
+                >
+                  {emoji}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Playback Controls */}
+          <div className="relative z-10 space-y-3 pt-2">
+            {/* Seekbar */}
+            <div className="flex items-center gap-3">
+              <span className="text-[11px] font-mono text-zinc-300 w-10 text-right shrink-0">
+                {formatTime(displayedTime)}
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={effectiveDuration || 100}
+                step={0.1}
+                disabled={!item}
+                value={Math.min(displayedTime, effectiveDuration || 100)}
+                onMouseDown={() => {
+                  setIsSeeking(true);
+                  setSeekPreview(currentTime);
+                }}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setSeekPreview(val);
+                  if (!isSeeking) handleSeekCommit(val);
+                }}
+                onMouseUp={(e) =>
+                  handleSeekCommit(Number((e.target as HTMLInputElement).value))
+                }
+                style={{ "--slider-pct": seekPct } as React.CSSProperties}
+                className="velvet-slider flex-1"
+              />
+              <span className="text-[11px] font-mono text-zinc-400 w-10 shrink-0">
+                {formatTime(effectiveDuration)}
+              </span>
+            </div>
+
+            {/* Transport & Volume */}
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setLocalMuted((m) => !m)}
+                  className="p-2 rounded-xl text-zinc-300 hover:text-white hover:bg-white/10 transition-colors"
+                  title="Громкость музыки"
+                >
+                  {localMuted || deafened || masterMediaVolume === 0 ? (
+                    <VolumeX className="w-4 h-4 text-[#FF4D4D]" />
+                  ) : (
+                    <Volume2 className="w-4 h-4 text-[#F5A623]" />
+                  )}
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={localMuted || deafened ? 0 : masterMediaVolume}
+                  onChange={(e) => {
+                    if (localMuted) setLocalMuted(false);
+                    setMasterMediaVolume(Number(e.target.value));
+                  }}
+                  style={{ "--slider-pct": volPct } as React.CSSProperties}
+                  className="velvet-slider w-24"
+                />
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handlePrev}
+                  disabled={queue.length < 2}
+                  className="glass-btn p-2.5 rounded-2xl"
+                  title="Предыдущий трек"
+                >
+                  <SkipBack className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleTogglePlay}
+                  disabled={!item}
+                  className="velvet-btn w-12 h-12 rounded-2xl p-0"
+                  title={media.is_playing ? "Пауза" : "Играть"}
+                >
+                  {media.is_playing ? (
+                    <Pause className="w-5 h-5" />
+                  ) : (
+                    <Play className="w-5 h-5 fill-white ml-0.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleNext}
+                  disabled={queue.length < 2}
+                  className="glass-btn p-2.5 rounded-2xl"
+                  title="Следующий трек"
+                >
+                  <SkipForward className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="hidden sm:block w-28 text-right text-[11px] font-mono text-zinc-500">
+                {queue.length > 0
+                  ? `Трек ${Math.max(1, queueIndex + 1)} / ${queue.length}`
+                  : "0 треков"}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Shared Queue List */}
+        <div className="lg:col-span-5 glass-panel rounded-3xl flex flex-col min-h-0 overflow-hidden">
+          <div className="px-4 py-3 border-b border-white/[0.07] flex items-center justify-between">
+            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-300">
+              <ListMusic className="w-4 h-4 text-[#FF6B4A]" />
+              <span>Общая очередь</span>
+            </div>
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-mono bg-white/5 text-zinc-400">
+              {queue.length}
+            </span>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
+            {queue.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center p-6 text-zinc-500">
+                <Music className="w-8 h-8 mb-2 opacity-30" />
+                <p className="text-xs">Очередь треков пока пуста</p>
+                <p className="text-[11px] text-zinc-500/80 mt-1">
+                  Любой участник может добавить трек или целый плейлист
+                </p>
+              </div>
+            ) : (
+              queue.map((track, idx) => {
+                const isCurrent =
+                  idx === queueIndex || (item && track.id === item.id);
+                return (
+                  <div
+                    key={`${track.id}-${idx}`}
+                    onClick={() => sendQueueSelect(idx)}
+                    className={`group flex items-center gap-3 p-2.5 rounded-2xl cursor-pointer transition-all border ${
+                      isCurrent
+                        ? "bg-[#FF4D4D]/15 border-[#FF4D4D]/45"
+                        : "bg-[#1A1D24] border-transparent hover:bg-[#222630] hover:border-white/[0.08]"
+                    }`}
+                  >
+                    <div className="w-10 h-10 rounded-xl overflow-hidden bg-[#101217] border border-white/10 shrink-0 flex items-center justify-center">
+                      {track.thumbnail ? (
+                        <img
+                          src={track.thumbnail}
+                          alt={track.title}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <Music className="w-4 h-4 text-[#FF6B4A]" />
+                      )}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className={`text-xs font-semibold truncate ${
+                          isCurrent ? "text-white" : "text-zinc-200"
+                        }`}
+                      >
+                        {track.title}
+                      </div>
+                      <div className="text-[11px] text-zinc-400 truncate mt-0.5">
+                        {track.artist || "Аудио"}
+                        {track.duration_sec
+                          ? ` · ${formatTime(track.duration_sec)}`
+                          : ""}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        sendQueueRemove(idx);
+                      }}
+                      className="p-1.5 rounded-xl text-zinc-400 opacity-0 group-hover:opacity-100 hover:text-[#FF6B6B] hover:bg-[#FF4D4D]/15 transition-all shrink-0"
+                      title="Удалить из очереди"
+                      aria-label="Удалить из очереди"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+target/
+release/
+*.zip
+*.exe
+*.dll
+
+# Local runtime & secrets
+velvetsync_users.json
+.env
+.env.*
+*.log
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
