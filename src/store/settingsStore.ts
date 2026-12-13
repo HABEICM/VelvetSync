@@ -44,7 +44,7 @@ export const useSettingsStore = create<SettingsState>()(
       selectedSpeakerId: "",
       soundEffectsEnabled: true,
       lastNickname: "",
-      lastServerUrl: "ws://127.0.0.1:7878/ws",
+      lastServerUrl: "wss://velvetsync-server.onrender.com/ws",
 
       setPeerVolume: (key, vol) =>
         set((state) => ({
