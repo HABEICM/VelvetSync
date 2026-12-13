@@ -2765,7 +2765,7 @@ fn normalize_audio_stream_target(raw: &str) -> Option<String> {
     }
 }
 
-async fn resolve_upstream_audio_url(target: &str) -> Result<String, String> {
+async fn run_yt_dlp_get_url(target: &str, extra_args: &[&str]) -> Result<String, String> {
     let mut cmd = tokio::process::Command::new("yt-dlp");
     #[cfg(windows)]
     {
@@ -2775,7 +2775,8 @@ async fn resolve_upstream_audio_url(target: &str) -> Result<String, String> {
         .arg("--no-warnings")
         .arg("--no-check-certificate")
         .arg("-f")
-        .arg("bestaudio[ext=m4a]/bestaudio/best")
+        .arg("bestaudio[protocol=https][ext=mp3]/bestaudio[protocol=https][ext=m4a]/bestaudio[protocol=https]/bestaudio/best")
+        .args(extra_args)
         .arg("-g")
         .arg(target);
 
@@ -2796,6 +2797,39 @@ async fn resolve_upstream_audio_url(target: &str) -> Result<String, String> {
         .find(|line| line.starts_with("http://") || line.starts_with("https://"))
         .map(str::to_string)
         .ok_or_else(|| "yt-dlp did not return a playable audio URL".to_string())
+}
+
+async fn resolve_upstream_audio_url(target: &str) -> Result<String, String> {
+    let lower = target.to_ascii_lowercase();
+    if let Some(query) = target
+        .strip_prefix("ytsearch1:")
+        .or_else(|| target.strip_prefix("YTSEARCH1:"))
+        .or_else(|| target.strip_prefix("scsearch1:"))
+    {
+        let clean_q = query.trim();
+        let sc_target = format!("scsearch1:{clean_q}");
+        if let Ok(url) = run_yt_dlp_get_url(&sc_target, &[]).await {
+            if !url.to_ascii_lowercase().contains(".m3u8") {
+                return Ok(url);
+            }
+        }
+        let yt_target = format!("ytsearch1:{clean_q}");
+        return run_yt_dlp_get_url(
+            &yt_target,
+            &["--extractor-args", "youtube:player_client=tv_embedded,android_vr"],
+        )
+        .await;
+    }
+
+    if lower.contains("youtube.com") || lower.contains("youtu.be") {
+        return run_yt_dlp_get_url(
+            target,
+            &["--extractor-args", "youtube:player_client=tv_embedded,android_vr"],
+        )
+        .await;
+    }
+
+    run_yt_dlp_get_url(target, &[]).await
 }
 
 async fn audio_stream_handler(
