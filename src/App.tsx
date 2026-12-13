@@ -68,6 +68,63 @@ interface NotificationsResponse {
   }>;
 }
 
+interface DmNotificationBanner {
+  id: string;
+  fromUsername: string;
+  text: string;
+  timestampMs: number;
+}
+
+const DEFAULT_CLOUD_SERVER_URL = "wss://velvetsync-server.onrender.com/ws";
+
+function playDiscordDmSound(): void {
+  if (useSettingsStore.getState().deafened) return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+
+    const playTone = (
+      freq: number,
+      startOffset: number,
+      duration: number,
+      peakGain: number
+    ) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now + startOffset);
+      gain.gain.setValueAtTime(0.0001, now + startOffset);
+      gain.gain.exponentialRampToValueAtTime(
+        peakGain,
+        now + startOffset + 0.018
+      );
+      gain.gain.exponentialRampToValueAtTime(
+        0.0001,
+        now + startOffset + duration
+      );
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + startOffset);
+      osc.stop(now + startOffset + duration + 0.02);
+    };
+
+    // Soft Discord-style 2-tone "ding-dong"
+    playTone(587.33, 0, 0.14, 0.11);
+    playTone(880, 0.09, 0.22, 0.12);
+
+    setTimeout(() => {
+      ctx.close().catch(() => {});
+    }, 500);
+  } catch {
+    // Ignore autoplay/WebAudio errors
+  }
+}
+
 interface ClickRipple {
   id: number;
   x: number;
@@ -180,11 +237,16 @@ export const App: React.FC = () => {
     null
   );
   const [incomingCall, setIncomingCall] = useState<IncomingCall | null>(null);
+  const [dmBanners, setDmBanners] = useState<DmNotificationBanner[]>([]);
+  const [unreadDmCount, setUnreadDmCount] = useState(0);
 
   const seenDmIdsRef = useRef<Set<string>>(new Set());
   const seenCallIdsRef = useRef<Set<string>>(new Set());
   const dismissedCallIdsRef = useRef<Set<string>>(new Set());
   const notifInitializedRef = useRef(false);
+  const restoringSessionRef = useRef(false);
+  const roomOverlayRef = useRef(roomOverlay);
+  roomOverlayRef.current = roomOverlay;
 
   // All-in-One Lounge scene switcher ("video" | "music")
   const [loungeScene, setLoungeScene] = useState<"video" | "music">("video");
@@ -284,6 +346,32 @@ export const App: React.FC = () => {
     }
   }, [connected, roomId, webrtc.voiceActive, webrtc.startVoice]);
 
+  // Reset unread DM counter when opening Friends/Chats overlay
+  useEffect(() => {
+    if (roomOverlay === "friends") {
+      setUnreadDmCount(0);
+    }
+  }, [roomOverlay]);
+
+  // Listen to global velvetsync:import-music-url -> stash URL and switch to Music scene
+  useEffect(() => {
+    const onImportMusicUrl = (e: Event) => {
+      const detail = (e as CustomEvent<{ url?: string }>).detail;
+      const url = detail?.url?.trim();
+      if (!url) return;
+      (
+        window as unknown as { __velvetsyncPendingMusicUrl?: string }
+      ).__velvetsyncPendingMusicUrl = url;
+      setLoungeScene("music");
+    };
+    window.addEventListener("velvetsync:import-music-url", onImportMusicUrl);
+    return () =>
+      window.removeEventListener(
+        "velvetsync:import-music-url",
+        onImportMusicUrl
+      );
+  }, []);
+
   // Listen to global velvetsync:open-dm while inside a room -> switch to in-room Friends overlay without leaving!
   useEffect(() => {
     const onOpenDm = (e: Event) => {
@@ -291,12 +379,13 @@ export const App: React.FC = () => {
       const detail = (e as CustomEvent<{ username?: string }>).detail;
       setOverlayDmUsername(detail?.username || null);
       setRoomOverlay("friends");
+      setUnreadDmCount(0);
     };
     window.addEventListener("velvetsync:open-dm", onOpenDm);
     return () => window.removeEventListener("velvetsync:open-dm", onOpenDm);
   }, [connected]);
 
-  // Global background poller for notifications (recent DMs + incoming calls) every 3.5s
+  // Global background poller for notifications (recent DMs + incoming calls) every 2.5s
   useEffect(() => {
     if (!session?.token) {
       seenDmIdsRef.current.clear();
@@ -304,33 +393,64 @@ export const App: React.FC = () => {
       dismissedCallIdsRef.current.clear();
       notifInitializedRef.current = false;
       setIncomingCall(null);
+      setDmBanners([]);
+      setUnreadDmCount(0);
       return;
     }
 
     let active = true;
     const pollNotifications = async () => {
       try {
-        const targetWs = serverUrl || lastServerUrl || "ws://127.0.0.1:7878/ws";
+        const currentSess = sessionRef.current;
+        if (!currentSess?.token) return;
+
+        const targetWs = serverUrl || lastServerUrl || DEFAULT_CLOUD_SERVER_URL;
         const origin = wsToHttpOrigin(targetWs);
         const res = await fetch(
-          `${origin}/api/notifications?token=${encodeURIComponent(session.token)}`,
+          `${origin}/api/notifications?token=${encodeURIComponent(currentSess.token)}`,
           {
-            headers: { Authorization: `Bearer ${session.token}` },
+            headers: { Authorization: `Bearer ${currentSess.token}` },
           }
         );
+
+        if (res.status === 401) {
+          if (!restoringSessionRef.current) {
+            restoringSessionRef.current = true;
+            try {
+              const restored = await autoRestoreSession(targetWs, currentSess);
+              if (!active) return;
+              if (restored === null) {
+                clearAuthSession();
+                setSession(null);
+              } else if (
+                restored.token !== currentSess.token ||
+                JSON.stringify(restored.user) !==
+                  JSON.stringify(currentSess.user)
+              ) {
+                setSession(restored);
+              }
+            } finally {
+              restoringSessionRef.current = false;
+            }
+          }
+          return;
+        }
+
         if (!res.ok || !active) return;
         const data = (await res.json()) as NotificationsResponse;
 
-        // 1. Recent DMs -> notify DesktopPet for every new message
+        // 1. Recent DMs -> Discord-style sound + banner + badge + DesktopPet event
         if (Array.isArray(data.recent_dms)) {
           const now = Date.now();
+          let playedSoundThisTick = false;
+
           for (const dm of data.recent_dms) {
             if (!dm?.id || seenDmIdsRef.current.has(dm.id)) continue;
             seenDmIdsRef.current.add(dm.id);
 
             const isFromSelf =
               dm.from_username.toLowerCase() ===
-              session.user.username.toLowerCase();
+              currentSess.user.username.toLowerCase();
             if (isFromSelf) continue;
 
             // On very first poll, skip old DMs (> 15s old) to avoid startup spam
@@ -341,6 +461,26 @@ export const App: React.FC = () => {
             ) {
               continue;
             }
+
+            if (!playedSoundThisTick) {
+              playDiscordDmSound();
+              playedSoundThisTick = true;
+            }
+
+            if (roomOverlayRef.current !== "friends") {
+              setUnreadDmCount((c) => c + 1);
+            }
+
+            const banner: DmNotificationBanner = {
+              id: dm.id,
+              fromUsername: dm.from_username,
+              text: dm.text || "Новое сообщение",
+              timestampMs: dm.timestamp_ms || now,
+            };
+            setDmBanners((prev) => [...prev.slice(-2), banner]);
+            setTimeout(() => {
+              setDmBanners((prev) => prev.filter((b) => b.id !== banner.id));
+            }, 7500);
 
             window.dispatchEvent(
               new CustomEvent("velvetsync:pet-event", {
@@ -356,7 +496,7 @@ export const App: React.FC = () => {
         }
         notifInitializedRef.current = true;
 
-        // 2. Incoming calls -> show IncomingCallOverlay
+        // 2. Incoming calls -> immediately show IncomingCallOverlay on top of ANY screen
         const calls = Array.isArray(data.incoming_calls)
           ? data.incoming_calls
           : [];
@@ -390,7 +530,7 @@ export const App: React.FC = () => {
     };
 
     void pollNotifications();
-    const timer = setInterval(() => void pollNotifications(), 3500);
+    const timer = setInterval(() => void pollNotifications(), 2500);
     return () => {
       active = false;
       clearInterval(timer);
@@ -445,7 +585,7 @@ export const App: React.FC = () => {
 
     const restoreSession = async () => {
       const restored = await autoRestoreSession(
-        lastServerUrl || "ws://127.0.0.1:7878/ws",
+        serverUrl || lastServerUrl || DEFAULT_CLOUD_SERVER_URL,
         currentSession
       );
       if (!active) return;
@@ -623,7 +763,7 @@ export const App: React.FC = () => {
       setIncomingCall(null);
       if (!session) return;
 
-      const targetWs = serverUrl || lastServerUrl || "ws://127.0.0.1:7878/ws";
+      const targetWs = serverUrl || lastServerUrl || DEFAULT_CLOUD_SERVER_URL;
       const origin = wsToHttpOrigin(targetWs);
 
       try {
@@ -666,7 +806,7 @@ export const App: React.FC = () => {
       setIncomingCall(null);
       if (!session) return;
 
-      const targetWs = serverUrl || lastServerUrl || "ws://127.0.0.1:7878/ws";
+      const targetWs = serverUrl || lastServerUrl || DEFAULT_CLOUD_SERVER_URL;
       const origin = wsToHttpOrigin(targetWs);
       try {
         await fetch(`${origin}/api/call/signal`, {
@@ -704,7 +844,7 @@ export const App: React.FC = () => {
       }
       setRoomOverlay("none");
       connect({
-        serverUrl: serverUrl || lastServerUrl || "ws://127.0.0.1:7878/ws",
+        serverUrl: serverUrl || lastServerUrl || DEFAULT_CLOUD_SERVER_URL,
         roomId: cleanCode,
         mode,
         nickname: session.user.display_name,
@@ -726,6 +866,69 @@ export const App: React.FC = () => {
     } catch {
       pushToast("Не удалось скопировать код", "warning");
     }
+  };
+
+  const handleReplyToDmBanner = useCallback(
+    (banner: DmNotificationBanner) => {
+      setDmBanners((prev) => prev.filter((b) => b.id !== banner.id));
+      setUnreadDmCount(0);
+      if (connected) {
+        setOverlayDmUsername(banner.fromUsername);
+        setRoomOverlay("friends");
+      } else {
+        window.dispatchEvent(
+          new CustomEvent("velvetsync:open-dm", {
+            detail: { username: banner.fromUsername },
+          })
+        );
+      }
+    },
+    [connected]
+  );
+
+  const renderDmBanners = () => {
+    if (dmBanners.length === 0) return null;
+    return (
+      <div className="fixed bottom-5 right-5 z-[85] flex flex-col gap-2.5 w-80 max-w-[calc(100vw-2rem)] pointer-events-none">
+        {dmBanners.map((banner) => (
+          <div
+            key={banner.id}
+            className="pointer-events-auto glass-panel glow-border rounded-2xl p-3.5 border border-[var(--accent-border)] shadow-2xl animate-toast-in flex flex-col gap-2.5"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-bold text-white truncate">
+                  💬 {banner.fromUsername}
+                </div>
+                <p className="text-xs text-zinc-200 leading-snug mt-0.5 line-clamp-2 break-words">
+                  {banner.text}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setDmBanners((prev) => prev.filter((b) => b.id !== banner.id))
+                }
+                className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 transition-colors shrink-0"
+                aria-label="Закрыть уведомление"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => handleReplyToDmBanner(banner)}
+                className="velvet-btn px-3 py-1.5 text-xs rounded-xl"
+              >
+                <MessageCircle className="w-3.5 h-3.5" />
+                <span>Ответить</span>
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    );
   };
 
   // 1. Auth Screen
@@ -769,6 +972,7 @@ export const App: React.FC = () => {
             onAccept={(c) => void handleAcceptCall(c)}
             onDecline={(c) => void handleDeclineCall(c)}
           />
+          {renderDmBanners()}
           <ToastContainer />
         </div>
       </>
@@ -832,7 +1036,10 @@ export const App: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setRoomOverlay("friends")}
+                  onClick={() => {
+                    setRoomOverlay("friends");
+                    setUnreadDmCount(0);
+                  }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all inline-flex items-center gap-1.5 ${
                     roomOverlay === "friends"
                       ? "accent-pill-active"
@@ -841,6 +1048,11 @@ export const App: React.FC = () => {
                 >
                   <MessageCircle className="w-3.5 h-3.5" />
                   <span>Чаты</span>
+                  {unreadDmCount > 0 && (
+                    <span className="ml-0.5 inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-[#FF3B30] text-white text-[10px] font-bold leading-none shadow-[0_0_10px_rgba(255,59,48,0.65)] animate-pulse">
+                      {unreadDmCount > 99 ? "99+" : unreadDmCount}
+                    </span>
+                  )}
                 </button>
                 <button
                   type="button"
@@ -1005,12 +1217,20 @@ export const App: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => setRoomOverlay("friends")}
-            className="glass-btn px-2.5 py-1.5 text-xs rounded-xl"
+            onClick={() => {
+              setRoomOverlay("friends");
+              setUnreadDmCount(0);
+            }}
+            className="glass-btn px-2.5 py-1.5 text-xs rounded-xl relative"
             title="Открыть личные чаты и друзей без выхода из комнаты"
           >
             <MessageCircle className="w-3.5 h-3.5 accent-text" />
             <span className="hidden lg:inline">💬 Чаты</span>
+            {unreadDmCount > 0 && (
+              <span className="ml-0.5 inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-[#FF3B30] text-white text-[10px] font-bold leading-none shadow-[0_0_10px_rgba(255,59,48,0.65)] animate-pulse">
+                {unreadDmCount > 99 ? "99+" : unreadDmCount}
+              </span>
+            )}
           </button>
 
           {/* Invite Friend Popover Button */}
@@ -1318,8 +1538,9 @@ export const App: React.FC = () => {
       {/* Interactive Desktop Pet (collapses cleanly in Theater Mode) */}
       <DesktopPet hidden={theaterMode} />
 
-      {/* Global Toasts */}
+      {/* Global Toasts & Discord-style DM Banners */}
       <ToastContainer />
+      {renderDmBanners()}
 
       {/* Global Profile Modal & Incoming Call Overlay (accessible even when roomOverlay is open) */}
       <ProfileModal

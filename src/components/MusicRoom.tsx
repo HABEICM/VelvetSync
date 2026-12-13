@@ -32,6 +32,7 @@ import { wsToHttpOrigin } from "./AuthScreen";
 
 const musicBgUrl = new URL("../assets/music-bg.png", import.meta.url).href;
 const QUICK_REACTIONS = ["🔥", "😂", "❤️", "🍿", "👑", "👏"];
+const DEFAULT_CLOUD_SERVER_URL = "wss://velvetsync-server.onrender.com/ws";
 
 type RepeatMode = "off" | "all" | "one";
 
@@ -55,12 +56,20 @@ function buildCloudAudioQuery(item: {
 }): string {
   const artistTitle = `${item.artist ? `${item.artist} ` : ""}${item.title}`.trim();
   if (artistTitle) return artistTitle;
+  if (item.url && item.url.toLowerCase().startsWith("lazy:")) {
+    const lazyQ = item.url.slice(5).trim();
+    if (lazyQ) return lazyQ;
+  }
   if (item.original_url) return item.original_url;
   return item.url || "";
 }
 
 function buildCloudAudioStreamUrl(serverUrl: string, q: string): string {
-  return `${wsToHttpOrigin(serverUrl)}/api/audio-stream?q=${encodeURIComponent(q)}`;
+  const targetWs =
+    serverUrl ||
+    useSettingsStore.getState().lastServerUrl ||
+    DEFAULT_CLOUD_SERVER_URL;
+  return `${wsToHttpOrigin(targetWs)}/api/audio-stream?q=${encodeURIComponent(q)}`;
 }
 
 function shouldForceCloudStream(url: string): boolean {
@@ -243,7 +252,16 @@ export const MusicRoom: React.FC = () => {
       return;
     }
 
-    if (shouldForceCloudStream(item.url)) {
+    if (item.url.includes("/api/audio-stream")) {
+      setResolvedDirectUrl(item.url);
+      setResolvingStream(false);
+      return;
+    }
+
+    if (
+      shouldForceCloudStream(item.url) ||
+      shouldForceCloudStream(item.original_url || "")
+    ) {
       const cloudQuery = buildCloudAudioQuery(item);
       const cloudUrl = buildCloudAudioStreamUrl(serverUrl, cloudQuery);
       cloudFallbackTrackIdsRef.current.add(item.id);
@@ -493,7 +511,7 @@ export const MusicRoom: React.FC = () => {
     return () => cancelAnimationFrame(rafId);
   }, []);
 
-  const addMusicFromQuery = async (rawQuery: string) => {
+  const addMusicFromQuery = async (rawQuery: string, forcePlay = false) => {
     const trimmed = rawQuery.trim();
     if (!trimmed) return;
 
@@ -505,17 +523,38 @@ export const MusicRoom: React.FC = () => {
         return;
       }
 
-      const wasEmpty = !useRoomStore.getState().media.current;
-      sendQueueAdd(res.items);
+      // Normalize lazy: and music service URLs to cloud audio-stream so ALL participants hear music immediately
+      const normalizedItems = res.items.map((it) => {
+        if (
+          !it.url.includes("/api/audio-stream") &&
+          (shouldForceCloudStream(it.url) ||
+            shouldForceCloudStream(it.original_url || ""))
+        ) {
+          const cloudUrl = buildCloudAudioStreamUrl(
+            serverUrl,
+            buildCloudAudioQuery(it)
+          );
+          return {
+            ...it,
+            url: cloudUrl,
+            source_type: "direct" as const,
+            needs_proxy: false,
+          };
+        }
+        return it;
+      });
 
-      if (wasEmpty) {
-        sendMediaLoad(res.items[0], true);
+      const wasEmpty = !useRoomStore.getState().media.current;
+      sendQueueAdd(normalizedItems);
+
+      if (wasEmpty || forcePlay) {
+        sendMediaLoad(normalizedItems[0], true);
       }
 
       pushToast(
-        res.items.length > 1
-          ? `Добавлено треков в очередь: ${res.items.length}`
-          : `Добавлено в очередь: ${res.items[0].title}`,
+        normalizedItems.length > 1
+          ? `Добавлено треков в очередь: ${normalizedItems.length}`
+          : `Добавлено в очередь: ${normalizedItems[0].title}`,
         "success"
       );
       setQuery("");
@@ -526,6 +565,53 @@ export const MusicRoom: React.FC = () => {
       setResolvingQuery(false);
     }
   };
+
+  const addMusicFromQueryRef = useRef(addMusicFromQuery);
+  addMusicFromQueryRef.current = addMusicFromQuery;
+  const lastAutoImportRef = useRef<{ url: string; at: number }>({
+    url: "",
+    at: 0,
+  });
+
+  // Subscribe to velvetsync:import-music-url and consume pending URL on mount
+  useEffect(() => {
+    const triggerImport = (url: string) => {
+      const trimmed = (url || "").trim();
+      if (!trimmed) return;
+      const now = Date.now();
+      if (
+        lastAutoImportRef.current.url === trimmed &&
+        now - lastAutoImportRef.current.at < 1500
+      ) {
+        return;
+      }
+      lastAutoImportRef.current = { url: trimmed, at: now };
+      (
+        window as unknown as { __velvetsyncPendingMusicUrl?: string }
+      ).__velvetsyncPendingMusicUrl = undefined;
+      setQuery(trimmed);
+      void addMusicFromQueryRef.current(trimmed, true);
+    };
+
+    const pendingUrl = (
+      window as unknown as { __velvetsyncPendingMusicUrl?: string }
+    ).__velvetsyncPendingMusicUrl;
+    if (pendingUrl) {
+      triggerImport(pendingUrl);
+    }
+
+    const onImportEvent = (e: Event) => {
+      const detail = (e as CustomEvent<{ url?: string }>).detail;
+      if (detail?.url) {
+        triggerImport(detail.url);
+      }
+    };
+
+    window.addEventListener("velvetsync:import-music-url", onImportEvent);
+    return () => {
+      window.removeEventListener("velvetsync:import-music-url", onImportEvent);
+    };
+  }, []);
 
   const handleAddTrack = async (e: React.FormEvent) => {
     e.preventDefault();

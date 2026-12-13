@@ -42,7 +42,7 @@ const MAX_STATUS_TEXT_CHARS: usize = 80;
 const MAX_BIO_CHARS: usize = 240;
 const MAX_FAVORITE_MOVIE_CHARS: usize = 120;
 const INCOMING_CALL_TTL_MS: u64 = 45_000;
-const RECENT_DM_WINDOW_MS: u64 = 5 * 60 * 1000;
+const RECENT_DM_WINDOW_MS: u64 = 10 * 60 * 1000;
 const ADMIN_ADS_BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_ADMIN_LOGIN_SHA256: &str =
     "32fd0e8a7c7da77e47ed9d9c84269923b104dafef6f04a2f0ef053289180ae98";
@@ -164,9 +164,22 @@ struct CallSignalRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationDmItem {
+    pub id: String,
+    pub from_username: String,
+    pub from_display_name: String,
+    pub from_avatar_color: String,
+    pub to_username: String,
+    pub text: String,
+    pub room_invite_code: Option<String>,
+    pub room_invite_mode: Option<RoomMode>,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationsResponse {
     pub incoming_calls: Vec<IncomingCall>,
-    pub recent_dms: Vec<DirectMessageItem>,
+    pub recent_dms: Vec<NotificationDmItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2625,15 +2638,24 @@ async fn call_signal_handler(
         return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
     };
 
-    let (current_key, current_user) = {
+    let (current_key, from_username, from_display_name, from_avatar_color) = {
         let auth = state.auth.read().await;
-        let Some(key) = resolve_authenticated_user(&auth, &token) else {
+        let Some(key) = resolve_authenticated_user(&auth, &token)
+            .or_else(|| verify_signed_token(&token))
+        else {
             return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
         };
-        let Some(stored) = auth.users.get(&key) else {
-            return json_error(StatusCode::UNAUTHORIZED, "Пользователь не найден");
-        };
-        (key, stored.user.clone())
+        let key = key.to_ascii_lowercase();
+        if let Some(stored) = auth.users.get(&key) {
+            (
+                key,
+                stored.user.username.clone(),
+                stored.user.display_name.clone(),
+                stored.user.avatar_color.clone(),
+            )
+        } else {
+            (key.clone(), key.clone(), key, "#f43f5e".to_string())
+        }
     };
 
     let target_key = payload.to_username.trim().to_ascii_lowercase();
@@ -2659,12 +2681,12 @@ async fn call_signal_handler(
             }
 
             let entry = calls.entry(target_key).or_default();
-            entry.retain(|c| !c.from_username.eq_ignore_ascii_case(&current_user.username));
+            entry.retain(|c| !c.from_username.eq_ignore_ascii_case(&from_username));
             let call = IncomingCall {
                 id: Uuid::new_v4().to_string(),
-                from_username: current_user.username,
-                from_display_name: current_user.display_name,
-                from_avatar_color: current_user.avatar_color,
+                from_username,
+                from_display_name,
+                from_avatar_color,
                 room_id: clean_room_id,
                 created_at: now,
             };
@@ -2726,11 +2748,14 @@ async fn notifications_handler(
     let now = now_ms();
     let (current_key, recent_dms) = {
         let auth = state.auth.read().await;
-        let Some(key) = resolve_authenticated_user(&auth, &token) else {
+        let Some(key) = resolve_authenticated_user(&auth, &token)
+            .or_else(|| verify_signed_token(&token))
+        else {
             return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
         };
+        let key = key.to_ascii_lowercase();
 
-        let mut dms: Vec<DirectMessageItem> = auth
+        let mut dms: Vec<NotificationDmItem> = auth
             .direct_messages
             .values()
             .flat_map(|q| q.iter())
@@ -2738,7 +2763,25 @@ async fn notifications_handler(
                 m.to_username.eq_ignore_ascii_case(&key)
                     && now.saturating_sub(m.timestamp_ms) <= RECENT_DM_WINDOW_MS
             })
-            .cloned()
+            .map(|m| {
+                let sender_key = m.from_username.to_ascii_lowercase();
+                let (from_display_name, from_avatar_color) = auth
+                    .users
+                    .get(&sender_key)
+                    .map(|u| (u.user.display_name.clone(), u.user.avatar_color.clone()))
+                    .unwrap_or_else(|| (m.from_username.clone(), "#f43f5e".to_string()));
+                NotificationDmItem {
+                    id: m.id.clone(),
+                    from_username: m.from_username.clone(),
+                    from_display_name,
+                    from_avatar_color,
+                    to_username: m.to_username.clone(),
+                    text: m.text.clone(),
+                    room_invite_code: m.room_invite_code.clone(),
+                    room_invite_mode: m.room_invite_mode.clone(),
+                    timestamp_ms: m.timestamp_ms,
+                }
+            })
             .collect();
         dms.sort_by_key(|m| m.timestamp_ms);
         (key, dms)
@@ -4394,5 +4437,50 @@ mod unit_tests {
             normalize_audio_stream_target("ytsearch1:Кино Группа крови"),
             Some("ytsearch1:Кино Группа крови".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn call_signal_and_notifications_work_after_cold_restart_with_signed_tokens() {
+        let server = start_embedded_server(0)
+            .await
+            .expect("embedded server should start");
+        let base_url = format!("http://127.0.0.1:{}", server.port);
+        let client = reqwest::Client::new();
+
+        // Simulate cold restart: users are NOT in auth.users, only cryptographically signed tokens exist.
+        let caller_token = sign_token("Yukoi", now_ms());
+        let callee_token = sign_token("HABEICM", now_ms());
+
+        // Ring with mixed-case target username
+        let ring_res = client
+            .post(format!("{base_url}/api/call/signal"))
+            .json(&serde_json::json!({
+                "token": caller_token,
+                "to_username": "HABEICM",
+                "action": "ring",
+                "room_id": "CALL42"
+            }))
+            .send()
+            .await
+            .expect("ring request should succeed");
+        assert_eq!(ring_res.status(), StatusCode::OK);
+
+        // Callee polls notifications with their signed token (lowercase key lookup)
+        let notif_res = client
+            .get(format!("{base_url}/api/notifications"))
+            .header("Authorization", format!("Bearer {callee_token}"))
+            .send()
+            .await
+            .expect("notifications request should succeed");
+        assert_eq!(notif_res.status(), StatusCode::OK);
+
+        let body: NotificationsResponse = notif_res
+            .json()
+            .await
+            .expect("notifications JSON should parse");
+        assert_eq!(body.incoming_calls.len(), 1);
+        assert_eq!(body.incoming_calls[0].from_username, "yukoi");
+        assert_eq!(body.incoming_calls[0].from_avatar_color, "#f43f5e");
+        assert_eq!(body.incoming_calls[0].room_id, "CALL42");
     }
 }

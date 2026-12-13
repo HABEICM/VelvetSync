@@ -143,6 +143,7 @@ mod win {
         fn IsIconic(hwnd: HWND) -> BOOL;
         fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
+        fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut u32) -> u32;
         fn GetDC(hwnd: HWND) -> HDC;
         fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
         fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> BOOL;
@@ -692,12 +693,22 @@ mod win {
 
         const VT_BLOB: u16 = 65;
         const AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK: u32 = 1;
+        const PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE: u32 = 0;
         const PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE: u32 = 1;
         const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
         const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
         const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
+        const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
+        const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
         const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
+        const WAVE_FORMAT_PCM: u16 = 1;
         const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum CaptureSampleFormat {
+            Float32,
+            Pcm16,
+        }
 
         #[repr(C)]
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -962,22 +973,33 @@ mod win {
             }
         }
 
+        pub fn is_unsupported_os_error(err: &str) -> bool {
+            err.contains("Mmdevapi.dll unavailable")
+                || err.contains("ActivateAudioInterfaceAsync unavailable")
+                || err.contains("0x80004001") // E_NOTIMPL
+                || err.contains("0x80070032") // ERROR_NOT_SUPPORTED
+        }
+
+        unsafe fn load_activate_fn() -> Result<ActivateAudioInterfaceAsyncFn, String> {
+            let mmdevapi_name: Vec<u16> = "Mmdevapi.dll\0".encode_utf16().collect();
+            let module = LoadLibraryW(mmdevapi_name.as_ptr());
+            if module.is_null() {
+                return Err("Mmdevapi.dll unavailable".to_string());
+            }
+            let proc_ptr = GetProcAddress(module, b"ActivateAudioInterfaceAsync\0".as_ptr());
+            if proc_ptr.is_null() {
+                return Err("ActivateAudioInterfaceAsync unavailable".to_string());
+            }
+            Ok(std::mem::transmute(proc_ptr))
+        }
+
         pub fn try_run_excluded_loopback(
             app: &tauri::AppHandle,
             running: &Arc<AtomicBool>,
+            target_window_pid: Option<u32>,
         ) -> Result<(), String> {
             unsafe {
-                let mmdevapi_name: Vec<u16> = "Mmdevapi.dll\0".encode_utf16().collect();
-                let module = LoadLibraryW(mmdevapi_name.as_ptr());
-                if module.is_null() {
-                    return Err("Mmdevapi.dll unavailable".to_string());
-                }
-                let proc_ptr =
-                    GetProcAddress(module, b"ActivateAudioInterfaceAsync\0".as_ptr());
-                if proc_ptr.is_null() {
-                    return Err("ActivateAudioInterfaceAsync unavailable".to_string());
-                }
-                let activate_fn: ActivateAudioInterfaceAsyncFn = std::mem::transmute(proc_ptr);
+                let activate_fn = load_activate_fn()?;
 
                 let co_hr = CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED);
                 let should_uninit = co_hr == S_OK || co_hr == S_FALSE;
@@ -985,7 +1007,15 @@ mod win {
                     return Err(format!("CoInitializeEx failed: 0x{:08x}", co_hr as u32));
                 }
 
-                let result = run_com_loopback(activate_fn, app, running);
+                let current_pid = GetCurrentProcessId();
+                let (target_pid, mode) = match target_window_pid {
+                    Some(pid) if pid != 0 && pid != current_pid => {
+                        (pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)
+                    }
+                    _ => (current_pid, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE),
+                };
+
+                let result = run_com_loopback(activate_fn, target_pid, mode, app, running);
 
                 if should_uninit {
                     CoUninitialize();
@@ -995,11 +1025,41 @@ mod win {
             }
         }
 
-        unsafe fn run_com_loopback(
+        #[cfg(test)]
+        pub fn probe_process_loopback_initialize() -> Result<(), String> {
+            unsafe {
+                let activate_fn = load_activate_fn()?;
+
+                let co_hr = CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED);
+                let should_uninit = co_hr == S_OK || co_hr == S_FALSE;
+                if co_hr < 0 && co_hr != RPC_E_CHANGED_MODE {
+                    return Err(format!("CoInitializeEx failed: 0x{:08x}", co_hr as u32));
+                }
+
+                let result = (|| {
+                    let audio_client = activate_process_loopback_client(
+                        activate_fn,
+                        GetCurrentProcessId(),
+                        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                    )?;
+                    let init_res = initialize_audio_client(audio_client).map(|_| ());
+                    com_release(audio_client);
+                    init_res
+                })();
+
+                if should_uninit {
+                    CoUninitialize();
+                }
+
+                result
+            }
+        }
+
+        unsafe fn activate_process_loopback_client(
             activate_fn: ActivateAudioInterfaceAsyncFn,
-            app: &tauri::AppHandle,
-            running: &Arc<AtomicBool>,
-        ) -> Result<(), String> {
+            target_pid: u32,
+            mode: u32,
+        ) -> Result<*mut c_void, String> {
             let activate_event = CreateEventW(ptr::null_mut(), 0, 0, ptr::null());
             if activate_event.is_null() {
                 return Err("CreateEventW (activate) failed".to_string());
@@ -1016,8 +1076,8 @@ mod win {
             let mut params = AudioClientActivationParams {
                 activation_type: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
                 process_loopback_params: AudioClientProcessLoopbackParams {
-                    target_process_id: GetCurrentProcessId(),
-                    process_loopback_mode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                    target_process_id: target_pid,
+                    process_loopback_mode: mode,
                 },
             };
 
@@ -1074,6 +1134,85 @@ mod win {
                 ));
             }
 
+            Ok(audio_client)
+        }
+
+        unsafe fn initialize_audio_client(
+            audio_client: *mut c_void,
+        ) -> Result<(u32, u16, CaptureSampleFormat), String> {
+            let client_vtbl = *(audio_client as *const *const IAudioClientVtbl);
+            let stream_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            let buffer_duration_hns: i64 = 200_000; // 20 ms
+            let sample_rate = 48_000u32;
+            let channels = 2u16;
+
+            let float_bits = 32u16;
+            let float_block_align = channels * (float_bits / 8);
+            let wfx_float = WAVEFORMATEX {
+                w_format_tag: WAVE_FORMAT_IEEE_FLOAT,
+                n_channels: channels,
+                n_samples_per_sec: sample_rate,
+                n_avg_bytes_per_sec: sample_rate * float_block_align as u32,
+                n_block_align: float_block_align,
+                w_bits_per_sample: float_bits,
+                cb_size: 0,
+            };
+
+            let hr_float = ((*client_vtbl).initialize)(
+                audio_client,
+                AUDCLNT_SHAREMODE_SHARED,
+                stream_flags,
+                buffer_duration_hns,
+                0,
+                &wfx_float,
+                ptr::null(),
+            );
+            if hr_float >= 0 {
+                return Ok((sample_rate, channels, CaptureSampleFormat::Float32));
+            }
+
+            let pcm_bits = 16u16;
+            let pcm_block_align = channels * (pcm_bits / 8);
+            let wfx_pcm = WAVEFORMATEX {
+                w_format_tag: WAVE_FORMAT_PCM,
+                n_channels: channels,
+                n_samples_per_sec: sample_rate,
+                n_avg_bytes_per_sec: sample_rate * pcm_block_align as u32,
+                n_block_align: pcm_block_align,
+                w_bits_per_sample: pcm_bits,
+                cb_size: 0,
+            };
+
+            let hr_pcm = ((*client_vtbl).initialize)(
+                audio_client,
+                AUDCLNT_SHAREMODE_SHARED,
+                stream_flags,
+                buffer_duration_hns,
+                0,
+                &wfx_pcm,
+                ptr::null(),
+            );
+            if hr_pcm >= 0 {
+                return Ok((sample_rate, channels, CaptureSampleFormat::Pcm16));
+            }
+
+            Err(format!(
+                "IAudioClient::Initialize failed: float=0x{:08x}, pcm16=0x{:08x}",
+                hr_float as u32, hr_pcm as u32
+            ))
+        }
+
+        unsafe fn run_com_loopback(
+            activate_fn: ActivateAudioInterfaceAsyncFn,
+            target_pid: u32,
+            mode: u32,
+            app: &tauri::AppHandle,
+            running: &Arc<AtomicBool>,
+        ) -> Result<(), String> {
+            let audio_client = activate_process_loopback_client(activate_fn, target_pid, mode)?;
             let capture_res = run_audio_client_capture(audio_client, app, running);
             com_release(audio_client);
             capture_res
@@ -1085,33 +1224,7 @@ mod win {
             running: &Arc<AtomicBool>,
         ) -> Result<(), String> {
             let client_vtbl = *(audio_client as *const *const IAudioClientVtbl);
-
-            let sample_rate = 48_000u32;
-            let channels = 2u16;
-            let bits_per_sample = 32u16;
-            let block_align = channels * (bits_per_sample / 8);
-            let wfx = WAVEFORMATEX {
-                w_format_tag: WAVE_FORMAT_IEEE_FLOAT,
-                n_channels: channels,
-                n_samples_per_sec: sample_rate,
-                n_avg_bytes_per_sec: sample_rate * block_align as u32,
-                n_block_align: block_align,
-                w_bits_per_sample: bits_per_sample,
-                cb_size: 0,
-            };
-
-            let hr = ((*client_vtbl).initialize)(
-                audio_client,
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                0,
-                0,
-                &wfx,
-                ptr::null(),
-            );
-            if hr < 0 {
-                return Err(format!("IAudioClient::Initialize failed: 0x{:08x}", hr as u32));
-            }
+            let (sample_rate, channels, sample_format) = initialize_audio_client(audio_client)?;
 
             let sample_ready = CreateEventW(ptr::null_mut(), 0, 0, ptr::null());
             if sample_ready.is_null() {
@@ -1150,6 +1263,7 @@ mod win {
 
             let capture_vtbl = *(capture_client as *const *const IAudioCaptureClientVtbl);
             let mut resampler = AudioResampler::new(sample_rate, TARGET_AUDIO_SAMPLE_RATE);
+            let mut pcm16_scratch: Vec<f32> = Vec::new();
 
             while running.load(Ordering::Relaxed) {
                 WaitForSingleObject(sample_ready, 50);
@@ -1190,11 +1304,30 @@ mod win {
                         && !data_ptr.is_null()
                     {
                         let sample_count = (num_frames as usize) * (channels as usize);
-                        let samples = std::slice::from_raw_parts(
-                            data_ptr as *const f32,
-                            sample_count,
-                        );
-                        resampler.push_interleaved_f32(samples, channels as usize, app);
+                        match sample_format {
+                            CaptureSampleFormat::Float32 => {
+                                let samples = std::slice::from_raw_parts(
+                                    data_ptr as *const f32,
+                                    sample_count,
+                                );
+                                resampler.push_interleaved_f32(samples, channels as usize, app);
+                            }
+                            CaptureSampleFormat::Pcm16 => {
+                                let samples_i16 = std::slice::from_raw_parts(
+                                    data_ptr as *const i16,
+                                    sample_count,
+                                );
+                                pcm16_scratch.clear();
+                                pcm16_scratch.extend(
+                                    samples_i16.iter().map(|&s| s as f32 / 32768.0),
+                                );
+                                resampler.push_interleaved_f32(
+                                    &pcm16_scratch,
+                                    channels as usize,
+                                    app,
+                                );
+                            }
+                        }
                     }
 
                     let _ = ((*capture_vtbl).release_buffer)(capture_client, num_frames);
@@ -1208,17 +1341,29 @@ mod win {
         }
     }
 
-    fn run_wasapi_loopback(app: tauri::AppHandle, running: Arc<AtomicBool>) {
-        // First try Windows 10 20348+ / Windows 11 Process Loopback Exclusion
-        // so VelvetSync's own voice chat audio is excluded (no echo for friends).
-        if process_loopback::try_run_excluded_loopback(&app, &running).is_ok() {
-            return;
+    fn run_wasapi_loopback(
+        app: tauri::AppHandle,
+        running: Arc<AtomicBool>,
+        target_window_pid: Option<u32>,
+    ) {
+        // Use Windows 10 20348+ / Windows 11 Process Loopback (include target window PID
+        // or exclude VelvetSync's own process tree) so voice chat audio never echoes.
+        match process_loopback::try_run_excluded_loopback(&app, &running, target_window_pid) {
+            Ok(()) => return,
+            Err(err) => {
+                if !running.load(Ordering::Relaxed) {
+                    return;
+                }
+                let _ = app.emit(
+                    "native-screen-error",
+                    format!("WASAPI анти-эхо захват звука не запустился: {err}"),
+                );
+                // Only fall back to full cpal loopback if the OS predates Win10 20348
+                if process_loopback::is_unsupported_os_error(&err) {
+                    run_cpal_wasapi_loopback(app, running);
+                }
+            }
         }
-        if !running.load(Ordering::Relaxed) {
-            return;
-        }
-        // Fallback to standard cpal WASAPI loopback on older Windows builds
-        run_cpal_wasapi_loopback(app, running);
     }
 
     fn run_cpal_wasapi_loopback(app: tauri::AppHandle, running: Arc<AtomicBool>) {
@@ -1388,6 +1533,21 @@ mod win {
             Target::Monitor(idx)
         };
 
+        let target_window_pid = match target {
+            Target::Window(hwnd) => {
+                let mut pid: u32 = 0;
+                unsafe {
+                    GetWindowThreadProcessId(hwnd as HWND, &mut pid);
+                }
+                if pid != 0 {
+                    Some(pid)
+                } else {
+                    None
+                }
+            }
+            Target::Monitor(_) => None,
+        };
+
         let running = Arc::new(AtomicBool::new(true));
         replace_active_capture(Some(Arc::clone(&running)));
 
@@ -1462,11 +1622,25 @@ mod win {
             let audio_running = Arc::clone(&running);
             let audio_app = app;
             std::thread::spawn(move || {
-                run_wasapi_loopback(audio_app, audio_running);
+                run_wasapi_loopback(audio_app, audio_running, target_window_pid);
             });
         }
 
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn test_wasapi_process_loopback_initializes_on_windows() {
+            let res = process_loopback::probe_process_loopback_initialize();
+            assert!(
+                res.is_ok(),
+                "WASAPI Process Loopback activation + IAudioClient::Initialize must succeed (S_OK): {res:?}"
+            );
+        }
     }
 }
 

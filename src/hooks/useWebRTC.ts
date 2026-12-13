@@ -2268,6 +2268,23 @@ export function useWebRTC(): UseWebRTCReturn {
         let unlistenFrame: UnlistenFn | null = null;
         let unlistenAudio: UnlistenFn | null = null;
         try {
+          const currentServerUrl = useRoomStore.getState().serverUrl || "";
+          const isCloudRelay =
+            !currentServerUrl.includes("127.0.0.1") &&
+            !currentServerUrl.includes("localhost");
+          const effectiveMaxWidth = isCloudRelay
+            ? Math.min(options.width, 1280)
+            : options.width;
+          const effectiveQuality = isCloudRelay
+            ? Math.min(options.quality ?? 64, 65)
+            : (options.quality ?? 72);
+          const effectiveFps = isCloudRelay
+            ? Math.min(options.fps, 30)
+            : options.fps;
+          const CLOUD_FRAME_INTERVAL_MS = 42;
+          const CLOUD_MAX_BUFFERED_BYTES = 48_000;
+          let lastCloudFrameSentAt = 0;
+
           unlistenFrame = await listen<NativeScreenFramePayload>(
             "native-screen-frame",
             (event) => {
@@ -2279,7 +2296,7 @@ export function useWebRTC(): UseWebRTCReturn {
               const width =
                 Number.isFinite(payload.width) && payload.width > 0
                   ? payload.width
-                  : options.width;
+                  : effectiveMaxWidth;
               const height =
                 Number.isFinite(payload.height) && payload.height > 0
                   ? payload.height
@@ -2295,8 +2312,18 @@ export function useWebRTC(): UseWebRTCReturn {
                 updatedAt: Date.now(),
               });
 
-              // Backpressure guard: drop frame if WebSocket send buffer hasn't drained (350 KB limit for smooth 60 FPS)
-              if (
+              // Backpressure guard: on cloud relay (Render), throttle socket sends to ~24 FPS (42ms)
+              // and require < 48 KB buffered so the WebSocket never overflows or disconnects.
+              if (isCloudRelay) {
+                const now = Date.now();
+                if (
+                  now - lastCloudFrameSentAt >= CLOUD_FRAME_INTERVAL_MS &&
+                  roomSocket.getBufferedAmount() < CLOUD_MAX_BUFFERED_BYTES
+                ) {
+                  lastCloudFrameSentAt = now;
+                  roomSocket.sendScreenFrame(payload.data_b64, width, height);
+                }
+              } else if (
                 roomSocket.getBufferedAmount() <= NATIVE_SCREEN_MAX_BUFFERED_BYTES
               ) {
                 roomSocket.sendScreenFrame(payload.data_b64, width, height);
@@ -2309,9 +2336,10 @@ export function useWebRTC(): UseWebRTCReturn {
             (event) => {
               const payload = event.payload;
               if (!payload?.pcm_b64) return;
-              if (
-                roomSocket.getBufferedAmount() <= SCREEN_WS_MAX_BUFFERED_BYTES
-              ) {
+              const maxAudioBuffered = isCloudRelay
+                ? CLOUD_MAX_BUFFERED_BYTES
+                : SCREEN_WS_MAX_BUFFERED_BYTES;
+              if (roomSocket.getBufferedAmount() < maxAudioBuffered) {
                 roomSocket.sendScreenAudio(
                   payload.pcm_b64,
                   payload.sample_rate
@@ -2326,9 +2354,9 @@ export function useWebRTC(): UseWebRTCReturn {
           await invoke("start_native_screen_share", {
             sourceId: options.sourceId,
             sourceType: options.sourceType ?? "monitor",
-            maxWidth: options.width,
-            fps: options.fps,
-            quality: options.quality ?? 72,
+            maxWidth: effectiveMaxWidth,
+            fps: effectiveFps,
+            quality: effectiveQuality,
             includeAudio: options.includeAudio,
           });
 

@@ -201,6 +201,17 @@ function formatTime(sec: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
+function isMusicServiceUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  return (
+    lower.includes("open.spotify.com") ||
+    lower.includes("music.yandex") ||
+    lower.includes("vk.com/music") ||
+    lower.includes("vk.ru/music") ||
+    lower.includes("soundcloud.com")
+  );
+}
+
 function buildProxyUrl(serverWsUrl: string, targetUrl: string): string {
   try {
     const httpBase = serverWsUrl
@@ -1163,6 +1174,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const trimmed = rawUrl.trim();
     if (!trimmed) return;
 
+    if (isMusicServiceUrl(trimmed)) {
+      setUrlInput("");
+      window.dispatchEvent(
+        new CustomEvent("velvetsync:import-music-url", {
+          detail: { url: trimmed },
+        })
+      );
+      pushToast("Переключаемся в Музыку и загружаем трек/плейлист...", "info");
+      return;
+    }
+
     setResolving(true);
     try {
       const result = await resolveMedia(trimmed, "video");
@@ -1275,10 +1297,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   );
 
   const handleOpenInlineCinema = (targetUrl: string) => {
-    if (!targetUrl) return;
+    const trimmed = (targetUrl || "").trim();
+    if (!trimmed) return;
+    if (isMusicServiceUrl(trimmed)) {
+      setUrlInput("");
+      window.dispatchEvent(
+        new CustomEvent("velvetsync:import-music-url", {
+          detail: { url: trimmed },
+        })
+      );
+      pushToast("Переключаемся в Музыку и загружаем трек/плейлист...", "info");
+      return;
+    }
     setActiveScreenId(null);
     setDismissedInlineItemId(null);
-    setManualInlineUrl(targetUrl);
+    setManualInlineUrl(trimmed);
   };
 
   const handleCloseInlineCinema = () => {
@@ -1299,61 +1332,47 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       const sources = await invoke<CaptureSource[]>("list_capture_sources");
       const safeSources = Array.isArray(sources) ? sources : [];
 
-      let siteHostHint = "";
-      if (inlineCinemaUrl) {
-        try {
-          siteHostHint = new URL(inlineCinemaUrl).hostname
-            .replace(/^www\./i, "")
-            .split(".")[0]
-            .toLowerCase();
-        } catch {
-          siteHostHint = "";
-        }
-      }
-      const titleHint = (item?.title || "").trim().toLowerCase().slice(0, 24);
-
-      const cinemaWin =
+      const target =
         safeSources.find(
-          (s) => s.source_type === "window" && s.is_cinema_window === true
+          (s) =>
+            s.source_type === "window" &&
+            (s.is_cinema_window === true ||
+              (s.name || "").toLowerCase().includes("кино"))
         ) ??
-        safeSources.find((s) => {
-          if (s.source_type !== "window") return false;
-          const lower = (s.name || "").toLowerCase();
-          return (
-            lower.includes("velvetsync кино") ||
-            lower.includes("кино") ||
-            (siteHostHint.length >= 3 && lower.includes(siteHostHint)) ||
-            (titleHint.length >= 4 && lower.includes(titleHint))
-          );
-        });
+        safeSources.find(
+          (s) =>
+            s.source_type === "window" &&
+            (s.name || "").toLowerCase().includes("velvetsync")
+        ) ??
+        safeSources.find((s) => s.source_type === "monitor");
 
-      if (cinemaWin) {
+      if (target) {
         await webrtc.startScreenShare({
-          width: 1920,
-          height: 1080,
-          fps: 60,
-          maxBitrateKbps: 8000,
+          width: 1280,
+          height: 720,
+          fps: 30,
+          maxBitrateKbps: 4000,
           includeAudio: true,
-          sourceId: cinemaWin.id,
-          sourceType: "window",
-          quality: 74,
+          sourceId: target.id,
+          sourceType: target.source_type,
+          quality: 64,
         });
         return;
       }
 
       pushToast(
-        "Окно кинобраузера пока не найдено — выберите окно или экран вручную",
+        "Источники захвата не найдены — выберите окно или экран вручную",
         "info"
       );
       onOpenScreenShare();
     } catch {
       pushToast(
-        "Не удалось автоматически найти окно кинобраузера — выберите источник вручную",
+        "Не удалось автоматически запустить захват — выберите источник вручную",
         "info"
       );
       onOpenScreenShare();
     }
-  }, [inlineCinemaUrl, item?.title, onOpenScreenShare, pushToast, webrtc]);
+  }, [onOpenScreenShare, pushToast, webrtc]);
 
   const handleTogglePlay = () => {
     const video = videoRef.current;
