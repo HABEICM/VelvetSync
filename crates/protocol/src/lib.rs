@@ -110,7 +110,10 @@ pub enum ClientMessage {
         nickname: String,
         avatar_color: String,
         mode: RoomMode,
+        #[serde(default)]
+        is_public: bool,
     },
+    CloseRoom,
     ChatMessage {
         text: String,
     },
@@ -161,10 +164,17 @@ pub enum ServerMessage {
         self_peer_id: String,
         room_id: String,
         mode: RoomMode,
+        #[serde(default)]
+        is_public: bool,
+        #[serde(default)]
+        host_peer_id: Option<String>,
         peers: Vec<PeerInfo>,
         media: MediaPlaybackState,
         chat_history: Vec<ChatMessageItem>,
         server_ts_ms: u64,
+    },
+    RoomClosed {
+        reason: String,
     },
     PeerJoined {
         peer: PeerInfo,
@@ -256,7 +266,9 @@ mod tests {
                 nickname: "Alice".to_string(),
                 avatar_color: "#e11d48".to_string(),
                 mode: RoomMode::Video,
+                is_public: true,
             },
+            ClientMessage::CloseRoom,
             ClientMessage::ChatMessage {
                 text: "Hello everyone!".to_string(),
             },
@@ -330,6 +342,8 @@ mod tests {
                     self_peer_id: "peer-1".to_string(),
                     room_id: "ROOM-1".to_string(),
                     mode: RoomMode::Music,
+                    is_public: true,
+                    host_peer_id: Some("peer-1".to_string()),
                     peers: vec![peer.clone()],
                     media: MediaPlaybackState {
                         current: Some(sample_media_item()),
@@ -343,6 +357,12 @@ mod tests {
                     },
                     chat_history: vec![chat.clone()],
                     server_ts_ms: 1700000000999,
+                },
+            ),
+            (
+                "room_closed",
+                ServerMessage::RoomClosed {
+                    reason: "Комната закрыта организатором (Alice)".to_string(),
                 },
             ),
             ("peer_joined", ServerMessage::PeerJoined { peer }),

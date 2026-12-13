@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -6,10 +6,14 @@ import {
   CheckCircle2,
   Cloud,
   Copy,
+  Dices,
   Film,
+  Gamepad2,
+  Globe,
   Home,
   KeyRound,
   Loader2,
+  Lock,
   LogOut,
   Music,
   Play,
@@ -18,6 +22,7 @@ import {
   Server,
   Settings,
   Sparkles,
+  Star,
   Users,
   Wifi,
 } from "lucide-react";
@@ -37,6 +42,7 @@ import {
   wsToHttpOrigin,
   type AuthSession,
 } from "./AuthScreen";
+import { MiniGame } from "./MiniGame";
 
 const logoUrl = new URL("../assets/velvetsync-logo.png", import.meta.url).href;
 const cinemaBgUrl = new URL("../assets/cinema-bg.png", import.meta.url).href;
@@ -49,7 +55,175 @@ interface ActiveRoomSummary {
   current_title?: string | null;
 }
 
-type NavTab = "home" | "cinema" | "music" | "settings";
+type NavTab = "home" | "cinema" | "music" | "game" | "settings";
+
+type RouletteGenre =
+  | "Любой"
+  | "Фантастика"
+  | "Комедия"
+  | "Триллер"
+  | "Аниме"
+  | "Сериалы";
+
+interface MoviePick {
+  title: string;
+  year: number;
+  genre: Exclude<RouletteGenre, "Любой">;
+  rating: string;
+  hook: string;
+}
+
+const ROULETTE_GENRES: RouletteGenre[] = [
+  "Любой",
+  "Фантастика",
+  "Комедия",
+  "Триллер",
+  "Аниме",
+  "Сериалы",
+];
+
+const CURATED_PICKS: MoviePick[] = [
+  {
+    title: "Интерстеллар",
+    year: 2014,
+    genre: "Фантастика",
+    rating: "8.7",
+    hook: "Эпическое путешествие сквозь кротовую нору под музыку Ханса Циммера.",
+  },
+  {
+    title: "Дюна: Часть вторая",
+    year: 2024,
+    genre: "Фантастика",
+    rating: "8.5",
+    hook: "Масштабная песчаная сага с потрясающим звуком и визуалом.",
+  },
+  {
+    title: "Бегущий по лезвию 2049",
+    year: 2017,
+    genre: "Фантастика",
+    rating: "8.0",
+    hook: "Гипнотический нео-нуар будущего, где каждый кадр — картина.",
+  },
+  {
+    title: "Начало",
+    year: 2010,
+    genre: "Фантастика",
+    rating: "8.8",
+    hook: "Многослойное ограбление внутри снов — идеально обсуждать с друзьями.",
+  },
+  {
+    title: "1+1 (Неприкасаемые)",
+    year: 2011,
+    genre: "Комедия",
+    rating: "8.8",
+    hook: "Тёплая, искренняя и очень смешная история о настоящей дружбе.",
+  },
+  {
+    title: "Джентльмены",
+    year: 2019,
+    genre: "Комедия",
+    rating: "8.5",
+    hook: "Стильный криминальный балаган Гая Ричи с блестящими диалогами.",
+  },
+  {
+    title: "Достать ножи",
+    year: 2019,
+    genre: "Комедия",
+    rating: "8.1",
+    hook: "Уютный и остроумный детектив, где подозреваешь абсолютно всех.",
+  },
+  {
+    title: "Отель «Гранд Будапешт»",
+    year: 2014,
+    genre: "Комедия",
+    rating: "8.1",
+    hook: "Безупречно красивая авантюрная комедия Уэса Андерсона.",
+  },
+  {
+    title: "Остров проклятых",
+    year: 2010,
+    genre: "Триллер",
+    rating: "8.5",
+    hook: "Мрачная головоломка с финалом, который перевернёт всё с ног на голову.",
+  },
+  {
+    title: "Паразиты",
+    year: 2019,
+    genre: "Триллер",
+    rating: "8.5",
+    hook: "Остроумная социальная сатира, внезапно превращающаяся в напряжённый триллер.",
+  },
+  {
+    title: "Исчезнувшая",
+    year: 2014,
+    genre: "Триллер",
+    rating: "8.1",
+    hook: "Холодный и закрученный детектив Дэвида Финчера, от которого не оторваться.",
+  },
+  {
+    title: "Семь",
+    year: 1995,
+    genre: "Триллер",
+    rating: "8.6",
+    hook: "Классический дождливый нуар-триллер с незабываемой развязкой.",
+  },
+  {
+    title: "Твоё имя",
+    year: 2016,
+    genre: "Аниме",
+    rating: "8.4",
+    hook: "Трогательная история о связи сквозь время и невероятное небо Макото Синкая.",
+  },
+  {
+    title: "Унесённые призраками",
+    year: 2001,
+    genre: "Аниме",
+    rating: "8.6",
+    hook: "Волшебная классика Миядзаки, в которую хочется возвращаться снова.",
+  },
+  {
+    title: "Атака титанов",
+    year: 2013,
+    genre: "Аниме",
+    rating: "9.0",
+    hook: "Безумный драйв, интриги и сюжетные повороты в каждой серии.",
+  },
+  {
+    title: "Киберпанк: Бегущие по краю",
+    year: 2022,
+    genre: "Аниме",
+    rating: "8.3",
+    hook: "Молниеносный неоновый экшен Найт-Сити, который смотрится на одном дыхании.",
+  },
+  {
+    title: "Во все тяжкие",
+    year: 2008,
+    genre: "Сериалы",
+    rating: "9.5",
+    hook: "Эталонная драма о том, как учитель химии стал легендой преступного мира.",
+  },
+  {
+    title: "Аркейн",
+    year: 2021,
+    genre: "Сериалы",
+    rating: "9.0",
+    hook: "Шедевр анимации, мощная драма и саундтрек, пробирающий до мурашек.",
+  },
+  {
+    title: "Разделение (Severance)",
+    year: 2022,
+    genre: "Сериалы",
+    rating: "8.7",
+    hook: "Стильная офисная антиутопия с интригой, от которой невозможно оторваться.",
+  },
+  {
+    title: "Очень странные дела",
+    year: 2016,
+    genre: "Сериалы",
+    rating: "8.7",
+    hook: "Атмосфера 80-х, дружба, тайны и монстры Изнанки.",
+  },
+];
 
 function generateRoomCode(mode: RoomMode): string {
   const prefix = mode === "video" ? "KINO" : "BEAT";
@@ -83,12 +257,21 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const [activeTab, setActiveTab] = useState<NavTab>("home");
   const [cinemaCode, setCinemaCode] = useState(() => generateRoomCode("video"));
   const [musicCode, setMusicCode] = useState(() => generateRoomCode("music"));
+  // Default to PRIVATE rooms (isPublic = false) so random people cannot join
+  const [createIsPublic, setCreateIsPublic] = useState(false);
+
   const [joinOpen, setJoinOpen] = useState(false);
   const [joinCode, setJoinCode] = useState("");
   const [joinMode, setJoinMode] = useState<RoomMode>("video");
 
   const [rooms, setRooms] = useState<ActiveRoomSummary[]>([]);
   const [roomsLoading, setRoomsLoading] = useState(false);
+
+  // Movie Roulette state
+  const [rouletteGenre, setRouletteGenre] = useState<RouletteGenre>("Любой");
+  const [roulettePick, setRoulettePick] = useState<MoviePick | null>(null);
+  const [rouletteSpinning, setRouletteSpinning] = useState(false);
+  const rouletteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [serverUrlDraft, setServerUrlDraft] = useState(
     lastServerUrl || "ws://127.0.0.1:7878/ws"
@@ -103,6 +286,14 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const activeWsUrl = (lastServerUrl || "ws://127.0.0.1:7878/ws").trim();
   const isLocalTarget =
     activeWsUrl.includes("127.0.0.1") || activeWsUrl.includes("localhost");
+
+  useEffect(() => {
+    return () => {
+      if (rouletteTimerRef.current) {
+        clearTimeout(rouletteTimerRef.current);
+      }
+    };
+  }, []);
 
   const fetchRooms = useCallback(async () => {
     setRoomsLoading(true);
@@ -149,7 +340,11 @@ export const MainMenu: React.FC<MainMenuProps> = ({
     };
   }, [fetchRooms, setLocalServerInfo]);
 
-  const ensureServerAndConnect = async (roomId: string, mode: RoomMode) => {
+  const ensureServerAndConnect = async (
+    roomId: string,
+    mode: RoomMode,
+    isPublic: boolean
+  ) => {
     const cleanCode = roomId.trim().toUpperCase();
     if (!cleanCode) {
       pushToast("Введите код комнаты", "warning");
@@ -179,7 +374,35 @@ export const MainMenu: React.FC<MainMenuProps> = ({
       mode,
       nickname: session.user.display_name,
       avatarColor: session.user.avatar_color || "#FF4D4D",
+      isPublic,
     });
+  };
+
+  const handleSpinRoulette = () => {
+    if (rouletteSpinning) return;
+    const pool =
+      rouletteGenre === "Любой"
+        ? CURATED_PICKS
+        : CURATED_PICKS.filter((m) => m.genre === rouletteGenre);
+    if (pool.length === 0) return;
+
+    setRouletteSpinning(true);
+    let step = 0;
+    const totalSteps = 14;
+
+    const tick = () => {
+      const candidate = pool[Math.floor(Math.random() * pool.length)];
+      setRoulettePick(candidate);
+      step += 1;
+      if (step < totalSteps) {
+        const delay = 55 + step * 14;
+        rouletteTimerRef.current = setTimeout(tick, delay);
+      } else {
+        setRouletteSpinning(false);
+      }
+    };
+
+    tick();
   };
 
   const handleStartLocalServer = async () => {
@@ -261,12 +484,52 @@ export const MainMenu: React.FC<MainMenuProps> = ({
     { id: "home", label: "Главная", icon: <Home className="w-4 h-4" /> },
     { id: "cinema", label: "Кинозал", icon: <Film className="w-4 h-4" /> },
     { id: "music", label: "Музыка", icon: <Music className="w-4 h-4" /> },
+    { id: "game", label: "Мини-игра", icon: <Gamepad2 className="w-4 h-4" /> },
     {
       id: "settings",
       label: "Профиль и Сервер",
       icon: <Settings className="w-4 h-4" />,
     },
   ];
+
+  const renderPrivacyToggle = () => (
+    <div className="flex items-center justify-between gap-3 rounded-2xl px-4 py-3 bg-[#101217] border border-white/[0.08]">
+      <div className="flex items-center gap-2.5 min-w-0">
+        {createIsPublic ? (
+          <Globe className="w-4 h-4 text-[#22C55E] shrink-0" />
+        ) : (
+          <Lock className="w-4 h-4 text-[#F5A623] shrink-0" />
+        )}
+        <div className="min-w-0">
+          <div className="text-xs font-semibold text-white truncate">
+            {createIsPublic
+              ? "🌐 Открытая комната (видна в списке)"
+              : "🔒 Закрытая комната (вход только по коду)"}
+          </div>
+          <div className="text-[11px] text-zinc-400">
+            {createIsPublic
+              ? "Любой пользователь на сервере увидит комнату и сможет войти"
+              : "Скрыта из общего списка — посторонние не зайдут"}
+          </div>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        onClick={() => setCreateIsPublic((v) => !v)}
+        className={`w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 ${
+          createIsPublic ? "bg-[#22C55E]" : "bg-[#FF4D4D]"
+        }`}
+        aria-label="Переключить приватность комнаты"
+      >
+        <div
+          className={`w-5 h-5 rounded-full bg-white shadow transition-transform ${
+            createIsPublic ? "translate-x-5" : "translate-x-0"
+          }`}
+        />
+      </button>
+    </div>
+  );
 
   return (
     <div className="relative h-screen w-screen overflow-hidden studio-backdrop flex p-3 gap-3">
@@ -345,7 +608,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               {session.user.display_name}
             </div>
             <div className="text-[11px] text-zinc-400 truncate">
-              {session.isGuest ? "Гость" : `@${session.user.username}`}
+              @{session.user.username}
             </div>
           </div>
           <button
@@ -408,7 +671,11 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 type="button"
                 disabled={connecting || serverBusy}
                 onClick={() =>
-                  void ensureServerAndConnect(generateRoomCode("video"), "video")
+                  void ensureServerAndConnect(
+                    generateRoomCode("video"),
+                    "video",
+                    createIsPublic
+                  )
                 }
                 className="group glass-card-interactive rounded-3xl p-5 text-left flex flex-col justify-between min-h-[168px] relative overflow-hidden"
               >
@@ -417,8 +684,13 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   style={{ backgroundImage: `url(${cinemaBgUrl})` }}
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-[#14161B] via-[#14161B]/75 to-transparent" />
-                <div className="relative z-10 w-11 h-11 rounded-2xl velvet-gradient flex items-center justify-center shadow-md">
-                  <Film className="w-5 h-5 text-white" />
+                <div className="relative z-10 flex items-center justify-between">
+                  <div className="w-11 h-11 rounded-2xl velvet-gradient flex items-center justify-center shadow-md">
+                    <Film className="w-5 h-5 text-white" />
+                  </div>
+                  <span className="px-2 py-0.5 rounded-lg text-[10px] font-medium bg-black/50 border border-white/10 text-zinc-300">
+                    {createIsPublic ? "🌐 Открытая" : "🔒 Закрытая"}
+                  </span>
                 </div>
                 <div className="relative z-10 mt-6">
                   <div className="text-base font-bold text-white flex items-center justify-between">
@@ -436,7 +708,11 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 type="button"
                 disabled={connecting || serverBusy}
                 onClick={() =>
-                  void ensureServerAndConnect(generateRoomCode("music"), "music")
+                  void ensureServerAndConnect(
+                    generateRoomCode("music"),
+                    "music",
+                    createIsPublic
+                  )
                 }
                 className="group glass-card-interactive rounded-3xl p-5 text-left flex flex-col justify-between min-h-[168px] relative overflow-hidden"
               >
@@ -445,8 +721,13 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   style={{ backgroundImage: `url(${musicBgUrl})` }}
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-[#14161B] via-[#14161B]/75 to-transparent" />
-                <div className="relative z-10 w-11 h-11 rounded-2xl bg-gradient-to-br from-[#F5A623] to-[#FF6B4A] flex items-center justify-center shadow-md">
-                  <Music className="w-5 h-5 text-white" />
+                <div className="relative z-10 flex items-center justify-between">
+                  <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#F5A623] to-[#FF6B4A] flex items-center justify-center shadow-md">
+                    <Music className="w-5 h-5 text-white" />
+                  </div>
+                  <span className="px-2 py-0.5 rounded-lg text-[10px] font-medium bg-black/50 border border-white/10 text-zinc-300">
+                    {createIsPublic ? "🌐 Открытая" : "🔒 Закрытая"}
+                  </span>
                 </div>
                 <div className="relative z-10 mt-6">
                   <div className="text-base font-bold text-white flex items-center justify-between">
@@ -454,7 +735,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     <ArrowRight className="w-4 h-4 text-[#F5A623] group-hover:translate-x-1 transition-transform" />
                   </div>
                   <p className="text-xs text-zinc-400 mt-1">
-                    Общая очередь, плейлисты и живой визуализатор
+                    Плейлисты до 50 треков и живой визуализатор
                   </p>
                 </div>
               </button>
@@ -476,7 +757,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     <ArrowRight className="w-4 h-4 text-zinc-400 group-hover:translate-x-1 transition-transform" />
                   </div>
                   <p className="text-xs text-zinc-400 mt-1">
-                    Подключиться к комнате друга по коду (KINO-4821)
+                    Подключиться к закрытой комнате друга по коду
                   </p>
                 </div>
               </button>
@@ -487,7 +768,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  void ensureServerAndConnect(joinCode, joinMode);
+                  void ensureServerAndConnect(joinCode, joinMode, false);
                 }}
                 className="glass-card glow-border rounded-3xl p-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-3 animate-fade-slide-up"
               >
@@ -534,13 +815,101 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               </form>
             )}
 
-            {/* Active Rooms on Server */}
+            {/* 🎲 Кино-рулетка: что посмотреть? */}
+            <section className="glass-card rounded-3xl p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-[#F5A623]/15 border border-[#F5A623]/30 text-[#F5A623] flex items-center justify-center shrink-0">
+                    <Dices className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h2 className="text-sm font-bold text-white">
+                      🎲 Кино-рулетка: что посмотреть?
+                    </h2>
+                    <p className="text-[11px] text-zinc-400">
+                      Не можете выбрать фильм на вечер? Крутите рулетку!
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleSpinRoulette}
+                  disabled={rouletteSpinning}
+                  className="velvet-btn px-4 py-2 text-xs rounded-xl shrink-0"
+                >
+                  <Dices
+                    className={`w-4 h-4 ${rouletteSpinning ? "animate-spin" : ""}`}
+                  />
+                  <span>
+                    {rouletteSpinning ? "Выбираем..." : "Крутить рулетку"}
+                  </span>
+                </button>
+              </div>
+
+              {/* Genre / Mood Pills */}
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {ROULETTE_GENRES.map((genre) => {
+                  const active = genre === rouletteGenre;
+                  return (
+                    <button
+                      key={genre}
+                      type="button"
+                      onClick={() => setRouletteGenre(genre)}
+                      className={`px-3 py-1 rounded-full text-xs font-medium border transition-colors ${
+                        active
+                          ? "bg-[#FF4D4D]/20 border-[#FF4D4D]/50 text-white"
+                          : "bg-[#101217] border-white/[0.07] text-zinc-400 hover:text-zinc-200 hover:border-white/15"
+                      }`}
+                    >
+                      {genre}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Roulette Result Card */}
+              {roulettePick && (
+                <div
+                  className={`rounded-2xl p-4 bg-[#101217] border transition-all duration-200 ${
+                    rouletteSpinning
+                      ? "border-[#F5A623]/50 opacity-80"
+                      : "border-[#FF4D4D]/40 shadow-md"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3 flex-wrap">
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-base font-bold text-white">
+                          {roulettePick.title}
+                        </span>
+                        <span className="text-xs font-mono text-zinc-400">
+                          ({roulettePick.year})
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md text-[10px] font-medium bg-white/[0.06] text-zinc-300">
+                          {roulettePick.genre}
+                        </span>
+                      </div>
+                      <p className="text-xs text-zinc-400 mt-1.5 leading-relaxed">
+                        {roulettePick.hook}
+                      </p>
+                    </div>
+                    <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-[#F5A623]/15 border border-[#F5A623]/30 text-xs font-mono font-bold text-[#F5A623] shrink-0">
+                      <Star className="w-3.5 h-3.5 fill-[#F5A623]" />
+                      <span>{roulettePick.rating}</span>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Active Public Rooms on Server */}
             <section className="space-y-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Radio className="w-4 h-4 text-[#22C55E]" />
                   <h2 className="text-sm font-semibold text-white">
-                    Активные комнаты на сервере
+                    Открытые комнаты на сервере
                   </h2>
                   <span className="px-2 py-0.5 rounded-full text-[11px] font-mono bg-white/5 text-zinc-400">
                     {rooms.length}
@@ -560,14 +929,14 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               </div>
 
               {rooms.length === 0 ? (
-                <div className="glass-card rounded-3xl p-8 text-center text-zinc-400">
-                  <Users className="w-8 h-8 mx-auto mb-2 opacity-30" />
+                <div className="glass-card rounded-3xl p-7 text-center text-zinc-400">
+                  <Users className="w-7 h-7 mx-auto mb-2 opacity-30" />
                   <p className="text-xs sm:text-sm text-zinc-300">
-                    Сейчас нет открытых комнат на этом сервере
+                    Сейчас нет открытых комнат на сервере
                   </p>
                   <p className="text-[11px] text-zinc-500 mt-1">
-                    Создайте Кинозал или Музыкальную комнату выше — она сразу
-                    появится здесь для друзей
+                    Закрытые комнаты не отображаются в списке — вход в них
+                    только по коду
                   </p>
                 </div>
               ) : (
@@ -618,7 +987,11 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                         type="button"
                         disabled={connecting}
                         onClick={() =>
-                          void ensureServerAndConnect(room.room_id, room.mode)
+                          void ensureServerAndConnect(
+                            room.room_id,
+                            room.mode,
+                            true
+                          )
                         }
                         className="velvet-btn w-full py-2 text-xs rounded-xl"
                       >
@@ -702,10 +1075,18 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 </div>
               </div>
 
+              {renderPrivacyToggle()}
+
               <button
                 type="button"
                 disabled={connecting || serverBusy}
-                onClick={() => void ensureServerAndConnect(cinemaCode, "video")}
+                onClick={() =>
+                  void ensureServerAndConnect(
+                    cinemaCode,
+                    "video",
+                    createIsPublic
+                  )
+                }
                 className="velvet-btn w-full sm:w-auto px-7 py-3.5 text-sm rounded-2xl"
               >
                 {connecting ? (
@@ -747,8 +1128,8 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   Музыкальная комната
                 </h2>
                 <p className="text-xs sm:text-sm text-zinc-300 mt-1">
-                  Общий плейлист, синхронный бит, живой визуализатор и
-                  индивидуальная громкость участников.
+                  Общий плейлист до 50 треков, синхронный бит, живой
+                  визуализатор и индивидуальная громкость.
                 </p>
               </div>
             </div>
@@ -794,10 +1175,18 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 </div>
               </div>
 
+              {renderPrivacyToggle()}
+
               <button
                 type="button"
                 disabled={connecting || serverBusy}
-                onClick={() => void ensureServerAndConnect(musicCode, "music")}
+                onClick={() =>
+                  void ensureServerAndConnect(
+                    musicCode,
+                    "music",
+                    createIsPublic
+                  )
+                }
                 className="velvet-btn w-full sm:w-auto px-7 py-3.5 text-sm rounded-2xl"
               >
                 {connecting ? (
@@ -817,7 +1206,14 @@ export const MainMenu: React.FC<MainMenuProps> = ({
           </div>
         )}
 
-        {/* TAB 4: PROFILE & SERVER */}
+        {/* TAB 4: MINI-GAME */}
+        {activeTab === "game" && (
+          <div key="game" className="py-2">
+            <MiniGame />
+          </div>
+        )}
+
+        {/* TAB 5: PROFILE & SERVER */}
         {activeTab === "settings" && (
           <div
             key="settings"
@@ -846,9 +1242,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                       {session.user.display_name}
                     </div>
                     <div className="text-xs text-zinc-400">
-                      {session.isGuest
-                        ? "Гостевой профиль (без сохранения в базе)"
-                        : `@${session.user.username}`}
+                      @{session.user.username}
                     </div>
                   </div>
                 </div>

@@ -63,6 +63,10 @@ export type ClientMessage =
       nickname: string;
       avatar_color: string;
       mode: RoomMode;
+      is_public: boolean;
+    }
+  | {
+      type: "close_room";
     }
   | {
       type: "chat_message";
@@ -121,10 +125,16 @@ export type ServerMessage =
       self_peer_id: string;
       room_id: string;
       mode: RoomMode;
+      is_public: boolean;
+      host_peer_id?: string | null;
       peers: PeerInfo[];
       media: MediaPlaybackState;
       chat_history: ChatMessageItem[];
       server_ts_ms: number;
+    }
+  | {
+      type: "room_closed";
+      reason: string;
     }
   | {
       type: "peer_joined";

@@ -3,10 +3,15 @@ import {
   Check,
   Copy,
   Film,
+  Gamepad2,
+  Globe,
+  Lock,
   Music,
   PanelRightClose,
   PanelRightOpen,
   Radio,
+  Trash2,
+  X,
 } from "lucide-react";
 import { useRoomStore } from "./store/roomStore";
 import { useSettingsStore } from "./store/settingsStore";
@@ -28,6 +33,7 @@ import {
   type AuthUser,
 } from "./components/AuthScreen";
 import { MainMenu } from "./components/MainMenu";
+import { MiniGame } from "./components/MiniGame";
 import { VideoPlayer } from "./components/VideoPlayer";
 import { MusicRoom } from "./components/MusicRoom";
 import { VoicePanel } from "./components/VoicePanel";
@@ -40,8 +46,12 @@ const logoUrl = new URL("./assets/velvetsync-logo.png", import.meta.url).href;
 
 export const App: React.FC = () => {
   const connected = useRoomStore((s) => s.connected);
+  const selfPeerId = useRoomStore((s) => s.selfPeerId);
+  const hostPeerId = useRoomStore((s) => s.hostPeerId);
+  const peers = useRoomStore((s) => s.peers);
   const roomId = useRoomStore((s) => s.roomId);
   const roomMode = useRoomStore((s) => s.roomMode);
+  const isPublic = useRoomStore((s) => s.isPublic);
   const serverUrl = useRoomStore((s) => s.serverUrl);
   const localServerInfo = useRoomStore((s) => s.localServerInfo);
   const setLocalServerInfo = useRoomStore((s) => s.setLocalServerInfo);
@@ -49,7 +59,7 @@ export const App: React.FC = () => {
 
   const lastServerUrl = useSettingsStore((s) => s.lastServerUrl);
 
-  const { disconnect } = useRoomSocket();
+  const { disconnect, sendCloseRoom } = useRoomSocket();
   const webrtc = useWebRTC();
 
   const [session, setSession] = useState<AuthSession | null>(() =>
@@ -57,6 +67,7 @@ export const App: React.FC = () => {
   );
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [screenModalOpen, setScreenModalOpen] = useState(false);
+  const [miniGameOpen, setMiniGameOpen] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
   // Auto-start embedded Rust server on launch if using local server in Tauri
@@ -96,9 +107,9 @@ export const App: React.FC = () => {
     };
   }, [setLocalServerInfo]);
 
-  // Background token validation with GET /api/auth/me for registered accounts
+  // Background token validation with GET /api/auth/me
   useEffect(() => {
-    if (!session || session.isGuest || !session.token) return;
+    if (!session || !session.token) return;
     let active = true;
 
     const verifyToken = async () => {
@@ -122,7 +133,6 @@ export const App: React.FC = () => {
             const refreshed: AuthSession = {
               token: session.token,
               user,
-              isGuest: false,
             };
             saveAuthSession(refreshed);
             setSession(refreshed);
@@ -138,9 +148,21 @@ export const App: React.FC = () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [lastServerUrl, session?.token, session?.isGuest]);
+  }, [lastServerUrl, session?.token]);
 
-  const handleLeaveRoom = () => {
+  // Close MiniGame modal on Escape
+  useEffect(() => {
+    if (!miniGameOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMiniGameOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [miniGameOpen]);
+
+  const cleanupMediaAndWebviews = () => {
+    setMiniGameOpen(false);
+    setScreenModalOpen(false);
     void closeCinemaWebview().catch(() => {});
     if (webrtc.screenSharing) {
       webrtc.stopScreenShare();
@@ -148,6 +170,16 @@ export const App: React.FC = () => {
     if (webrtc.voiceActive) {
       webrtc.stopVoice();
     }
+  };
+
+  const handleLeaveRoom = () => {
+    cleanupMediaAndWebviews();
+    disconnect();
+  };
+
+  const handleDeleteRoom = () => {
+    cleanupMediaAndWebviews();
+    sendCloseRoom();
     disconnect();
   };
 
@@ -203,11 +235,14 @@ export const App: React.FC = () => {
     // keep raw
   }
 
+  const canDeleteRoom =
+    (selfPeerId !== null && selfPeerId === hostPeerId) || peers.length <= 1;
+
   return (
     <div className="relative h-screen w-screen overflow-hidden studio-backdrop flex flex-col p-3 gap-3 animate-fade-in">
       {/* Top Header Bar */}
       <header className="relative z-10 shrink-0 glass-panel rounded-2xl px-4 py-2.5 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
+        <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
           <div className="w-8 h-8 rounded-xl overflow-hidden bg-[#1A1D24] border border-white/10 shrink-0">
             <img
               src={logoUrl}
@@ -234,9 +269,30 @@ export const App: React.FC = () => {
             )}
           </button>
 
+          {/* Privacy Pill */}
+          <span
+            className={`hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-medium border ${
+              isPublic
+                ? "bg-[#22C55E]/12 border-[#22C55E]/30 text-[#22C55E]"
+                : "bg-[#F5A623]/12 border-[#F5A623]/30 text-[#F5A623]"
+            }`}
+          >
+            {isPublic ? (
+              <>
+                <Globe className="w-3 h-3" />
+                <span>Открытая</span>
+              </>
+            ) : (
+              <>
+                <Lock className="w-3 h-3" />
+                <span>Закрытая</span>
+              </>
+            )}
+          </span>
+
           {/* Room Mode Badge */}
           <span
-            className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-medium border ${
+            className={`hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-medium border ${
               roomMode === "video"
                 ? "bg-[#FF4D4D]/15 border-[#FF4D4D]/35 text-[#FF8585]"
                 : "bg-[#F5A623]/15 border-[#F5A623]/35 text-[#F5A623]"
@@ -256,16 +312,40 @@ export const App: React.FC = () => {
           </span>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
+          {/* Play Mini-Game Button */}
+          <button
+            type="button"
+            onClick={() => setMiniGameOpen(true)}
+            className="glass-btn px-3 py-1.5 text-xs rounded-xl border-[#F5A623]/30 hover:border-[#F5A623]/60 text-amber-200"
+            title="Сыграть в Popcorn Rush, пока ждёте друзей"
+          >
+            <Gamepad2 className="w-3.5 h-3.5 text-[#F5A623]" />
+            <span className="hidden sm:inline">🎮 Играть</span>
+          </button>
+
+          {/* Delete Room Button (Host or solo) */}
+          {canDeleteRoom && (
+            <button
+              type="button"
+              onClick={handleDeleteRoom}
+              className="glass-btn px-3 py-1.5 text-xs rounded-xl text-red-300 border-[#FF4D4D]/30 hover:bg-[#FF4D4D]/20 hover:text-white"
+              title="Закрыть и удалить комнату для всех"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Удалить комнату</span>
+            </button>
+          )}
+
           {/* Server Status Pill */}
           <div
-            className="hidden sm:flex items-center gap-2 px-3 py-1 rounded-xl bg-[#101217] border border-white/[0.08] text-[11px] text-zinc-300"
+            className="hidden xl:flex items-center gap-2 px-3 py-1 rounded-xl bg-[#101217] border border-white/[0.08] text-[11px] text-zinc-300"
             title={serverUrl}
           >
             <Radio className="w-3.5 h-3.5 text-[#22C55E]" />
             <span className="font-mono">
               {localServerInfo?.running
-                ? `Локальный сервер :${localServerInfo.port}`
+                ? `Локальный :${localServerInfo.port}`
                 : serverHost}
             </span>
           </div>
@@ -298,7 +378,7 @@ export const App: React.FC = () => {
             <VideoPlayer
               webrtc={webrtc}
               onOpenScreenShare={() => setScreenModalOpen(true)}
-              hasOpenModal={screenModalOpen}
+              hasOpenModal={screenModalOpen || miniGameOpen}
             />
           ) : (
             <MusicRoom />
@@ -328,6 +408,28 @@ export const App: React.FC = () => {
         onClose={() => setScreenModalOpen(false)}
         onStart={webrtc.startScreenShare}
       />
+
+      {/* In-Room Mini-Game Overlay Modal */}
+      {miniGameOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setMiniGameOpen(false);
+          }}
+        >
+          <div className="glass-panel glow-border rounded-3xl w-full max-w-2xl p-5 animate-modal-in relative">
+            <button
+              type="button"
+              onClick={() => setMiniGameOpen(false)}
+              className="absolute top-4 right-4 p-2 rounded-xl text-zinc-400 hover:text-white hover:bg-white/10 transition-colors z-10"
+              aria-label="Закрыть мини-игру"
+            >
+              <X className="w-4 h-4" />
+            </button>
+            <MiniGame compact />
+          </div>
+        </div>
+      )}
 
       {/* Global Toasts */}
       <ToastContainer />

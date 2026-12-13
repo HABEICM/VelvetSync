@@ -17,6 +17,7 @@ export interface ConnectRoomParams {
   mode: RoomMode;
   nickname: string;
   avatarColor: string;
+  isPublic?: boolean;
 }
 
 export type RtcSignalMessage = Extract<ServerMessage, { type: "rtc_signal" }>;
@@ -131,6 +132,7 @@ class RoomSocketManager {
         mode: params.mode,
         nickname: params.nickname.trim(),
         avatar_color: params.avatarColor,
+        is_public: Boolean(params.isPublic),
       });
 
       // Immediately measure clock offset and start periodic ping
@@ -206,6 +208,14 @@ class RoomSocketManager {
       case "room_state": {
         store.applyRoomState(msg);
         store.pushToast(`Вы вошли в комнату «${msg.room_id}»`, "success");
+        break;
+      }
+
+      case "room_closed": {
+        this.disconnect(false);
+        useRoomStore
+          .getState()
+          .pushToast(msg.reason || "Комната была закрыта", "warning");
         break;
       }
 
@@ -351,6 +361,10 @@ class RoomSocketManager {
     }
   }
 
+  public sendCloseRoom(): void {
+    this.send({ type: "close_room" });
+  }
+
   public sendChat(text: string): boolean {
     const trimmed = text.trim();
     if (!trimmed) return false;
@@ -448,6 +462,10 @@ export function useRoomSocket() {
     roomSocket.disconnect(false);
   }, []);
 
+  const sendCloseRoom = useCallback(() => {
+    roomSocket.sendCloseRoom();
+  }, []);
+
   const sendChat = useCallback((text: string) => {
     return roomSocket.sendChat(text);
   }, []);
@@ -515,6 +533,7 @@ export function useRoomSocket() {
   return {
     connect,
     disconnect,
+    sendCloseRoom,
     sendChat,
     sendMediaLoad,
     sendQueueAdd,

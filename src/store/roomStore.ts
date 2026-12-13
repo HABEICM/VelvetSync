@@ -61,6 +61,8 @@ export interface RoomState {
   selfPeerId: string | null;
   roomId: string;
   roomMode: RoomMode;
+  isPublic: boolean;
+  hostPeerId: string | null;
   serverUrl: string;
   nickname: string;
   avatarColor: string;
@@ -150,6 +152,8 @@ export const useRoomStore = create<RoomState>((set, get) => ({
   selfPeerId: null,
   roomId: "",
   roomMode: "video",
+  isPublic: false,
+  hostPeerId: null,
   serverUrl: "ws://127.0.0.1:7878/ws",
   nickname: "",
   avatarColor: "#8b5cf6",
@@ -186,6 +190,8 @@ export const useRoomStore = create<RoomState>((set, get) => ({
       selfPeerId: payload.self_peer_id,
       roomId: payload.room_id,
       roomMode: payload.mode,
+      isPublic: Boolean(payload.is_public),
+      hostPeerId: payload.host_peer_id ?? null,
       peers: payload.peers,
       media: payload.media,
       chat: payload.chat_history.slice(-MAX_CHAT_MESSAGES),
@@ -376,6 +382,8 @@ export const useRoomStore = create<RoomState>((set, get) => ({
       error: null,
       selfPeerId: null,
       roomId: "",
+      isPublic: false,
+      hostPeerId: null,
       peers: [],
       media: { ...EMPTY_MEDIA_STATE },
       chat: [],

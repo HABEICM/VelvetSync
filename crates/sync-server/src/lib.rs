@@ -162,15 +162,19 @@ struct PeerHandle {
 
 struct Room {
     mode: RoomMode,
+    is_public: bool,
+    host_peer_id: Option<String>,
     peers: HashMap<String, PeerHandle>,
     media: MediaPlaybackState,
     chat_history: VecDeque<ChatMessageItem>,
 }
 
 impl Room {
-    fn new(mode: RoomMode) -> Self {
+    fn new(mode: RoomMode, is_public: bool, host_peer_id: Option<String>) -> Self {
         Self {
             mode,
+            is_public,
+            host_peer_id,
             peers: HashMap::new(),
             media: MediaPlaybackState::default(),
             chat_history: VecDeque::with_capacity(MAX_CHAT_HISTORY),
@@ -399,6 +403,7 @@ async fn handle_client_message(
             nickname,
             avatar_color,
             mode,
+            is_public,
         } => {
             let clean_room = room_id.trim().to_string();
             if clean_room.is_empty() {
@@ -441,12 +446,15 @@ async fn handle_client_message(
             }
             let room = rooms
                 .entry(clean_room.clone())
-                .or_insert_with(|| Room::new(mode));
+                .or_insert_with(|| Room::new(mode, is_public, Some(peer_id.to_string())));
             if room.peers.len() >= MAX_PEERS_PER_ROOM {
                 let _ = tx.send(ServerMessage::Error {
                     message: "Комната переполнена (максимум 32 участника)".to_string(),
                 });
                 return;
+            }
+            if room.host_peer_id.is_none() {
+                room.host_peer_id = Some(peer_id.to_string());
             }
 
             room.peers.insert(
@@ -461,11 +469,15 @@ async fn handle_client_message(
             let media_snapshot = room.live_media_snapshot(ts);
             let chat_history: Vec<ChatMessageItem> = room.chat_history.iter().cloned().collect();
             let room_mode = room.mode;
+            let room_is_public = room.is_public;
+            let room_host_peer_id = room.host_peer_id.clone();
 
             let _ = tx.send(ServerMessage::RoomState {
                 self_peer_id: peer_id.to_string(),
                 room_id: clean_room.clone(),
                 mode: room_mode,
+                is_public: room_is_public,
+                host_peer_id: room_host_peer_id,
                 peers,
                 media: media_snapshot,
                 chat_history,
@@ -474,6 +486,43 @@ async fn handle_client_message(
 
             room.broadcast(&ServerMessage::PeerJoined { peer: peer_info }, Some(peer_id));
             *current_room_id = Some(clean_room);
+        }
+        ClientMessage::CloseRoom => {
+            let Some(room_id) = current_room_id.clone() else {
+                return;
+            };
+
+            let mut rooms = state.rooms.write().await;
+            let should_remove = if let Some(room) = rooms.get(&room_id) {
+                let is_authorized =
+                    room.host_peer_id.as_deref() == Some(peer_id) || room.peers.len() <= 1;
+                if !is_authorized {
+                    let _ = tx.send(ServerMessage::Error {
+                        message: "Только организатор может закрыть комнату".to_string(),
+                    });
+                    false
+                } else {
+                    let nick = room
+                        .peers
+                        .get(peer_id)
+                        .map(|p| p.info.nickname.clone())
+                        .unwrap_or_else(|| "Guest".to_string());
+                    room.broadcast(
+                        &ServerMessage::RoomClosed {
+                            reason: format!("Комната закрыта организатором ({nick})"),
+                        },
+                        None,
+                    );
+                    true
+                }
+            } else {
+                false
+            };
+
+            if should_remove {
+                rooms.remove(&room_id);
+                *current_room_id = None;
+            }
         }
         ClientMessage::ChatMessage { text } => {
             let trimmed = text.trim();
@@ -824,6 +873,9 @@ async fn remove_peer_from_room(state: &AppState, room_id: &str, peer_id: &str) {
                 },
                 None,
             );
+        }
+        if room.host_peer_id.as_deref() == Some(peer_id) {
+            room.host_peer_id = room.peers.keys().next().cloned();
         }
         room.peers.is_empty()
     } else {
@@ -1268,6 +1320,7 @@ async fn rooms_handler(State(state): State<AppState>) -> Json<Vec<ActiveRoomSumm
     let rooms = state.rooms.read().await;
     let mut list: Vec<ActiveRoomSummary> = rooms
         .iter()
+        .filter(|(_, room)| room.is_public && !room.peers.is_empty())
         .map(|(room_id, room)| ActiveRoomSummary {
             room_id: room_id.clone(),
             mode: room.mode,

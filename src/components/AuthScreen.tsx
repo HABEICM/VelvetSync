@@ -12,7 +12,6 @@ import {
   Server,
   Sparkles,
   User,
-  UserCheck,
 } from "lucide-react";
 import { useRoomStore } from "../store/roomStore";
 import { useSettingsStore } from "../store/settingsStore";
@@ -30,7 +29,6 @@ export interface AuthUser {
 export interface AuthSession {
   token: string;
   user: AuthUser;
-  isGuest?: boolean;
 }
 
 const AUTH_STORAGE_KEY = "velvetsync_auth_v1";
@@ -65,9 +63,10 @@ export function loadAuthSession(): AuthSession | null {
   try {
     const raw = localStorage.getItem(AUTH_STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as AuthSession;
-    if (parsed && parsed.user && parsed.user.display_name) {
-      return parsed;
+    const parsed = JSON.parse(raw) as AuthSession & { isGuest?: boolean };
+    // Reject legacy guest sessions now that account auth is required
+    if (parsed && !parsed.isGuest && parsed.token && parsed.user?.display_name) {
+      return { token: parsed.token, user: parsed.user };
     }
     return null;
   } catch {
@@ -98,7 +97,6 @@ interface AuthScreenProps {
 export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
   const lastServerUrl = useSettingsStore((s) => s.lastServerUrl);
   const setLastServerUrl = useSettingsStore((s) => s.setLastServerUrl);
-  const lastNickname = useSettingsStore((s) => s.lastNickname);
   const setLastNickname = useSettingsStore((s) => s.setLastNickname);
   const localServerInfo = useRoomStore((s) => s.localServerInfo);
   const pushToast = useRoomStore((s) => s.pushToast);
@@ -193,7 +191,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
       const session: AuthSession = {
         token: data.token,
         user: data.user,
-        isGuest: false,
       };
       saveAuthSession(session);
       setLastNickname(data.user.display_name);
@@ -206,35 +203,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
       onAuthenticated(session);
     } catch {
       setErrorMsg(
-        "Сервер недоступен. Проверьте адрес сервера или войдите как гость."
+        "Сервер недоступен. Убедитесь, что сервер запущен, или укажите адрес облачного сервера ниже."
       );
     } finally {
       setLoading(false);
     }
-  };
-
-  const handleGuestLogin = () => {
-    const guestName =
-      displayName.trim() ||
-      username.trim() ||
-      lastNickname ||
-      `Гость-${Math.floor(100 + Math.random() * 900)}`;
-
-    const guestSession: AuthSession = {
-      token: "",
-      isGuest: true,
-      user: {
-        id: `guest-${Date.now()}`,
-        username: "guest",
-        display_name: guestName,
-        avatar_color: avatarColor,
-        created_at_ms: Date.now(),
-      },
-    };
-    saveAuthSession(guestSession);
-    setLastNickname(guestName);
-    pushToast(`Вход выполнен как ${guestName}`, "info");
-    onAuthenticated(guestSession);
   };
 
   const previewInitials = (displayName.trim() || username.trim() || "VS")
@@ -266,7 +239,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
             Velvet<span className="text-[#FF4D4D]">Sync</span>
           </h1>
           <p className="text-xs text-zinc-400 mt-1">
-            Совместное кино, музыка и живой голосовой чат
+            Войдите или создайте аккаунт для совместного просмотра
           </p>
         </div>
 
@@ -450,18 +423,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
             )}
           </button>
         </form>
-
-        {/* Secondary Guest Button */}
-        <div className="mt-3">
-          <button
-            type="button"
-            onClick={handleGuestLogin}
-            className="glass-btn w-full py-2.5 text-xs font-medium text-zinc-300 hover:text-white rounded-2xl"
-          >
-            <UserCheck className="w-3.5 h-3.5 text-[#F5A623]" />
-            <span>Войти как гость</span>
-          </button>
-        </div>
 
         {/* Collapsible Server Selector Pill */}
         <div className="mt-5 pt-4 border-t border-white/[0.07]">

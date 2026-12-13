@@ -67,6 +67,7 @@ async fn room_sync_playback_and_rtc_signaling() {
             nickname: "Alice".to_string(),
             avatar_color: "#f43f5e".to_string(),
             mode: RoomMode::Video,
+            is_public: false,
         },
     )
     .await;
@@ -94,6 +95,7 @@ async fn room_sync_playback_and_rtc_signaling() {
             nickname: "Bob".to_string(),
             avatar_color: "#3b82f6".to_string(),
             mode: RoomMode::Video,
+            is_public: false,
         },
     )
     .await;
@@ -211,6 +213,7 @@ async fn room_sync_playback_and_rtc_signaling() {
             nickname: "Charlie".to_string(),
             avatar_color: "#10b981".to_string(),
             mode: RoomMode::Video,
+            is_public: false,
         },
     )
     .await;
@@ -377,7 +380,34 @@ async fn auth_and_active_rooms_endpoints() {
         .expect("unauth me request");
     assert_eq!(unauth_resp.status().as_u16(), 401);
 
-    // 7. GET /api/rooms lists active rooms with current title & peer count
+    // 7. Private room is hidden from GET /api/rooms, public room appears, CloseRoom deletes it
+    let (mut private_client, _) = connect_async(&ws_url)
+        .await
+        .expect("connect private ws client");
+    send_client(
+        &mut private_client,
+        &ClientMessage::JoinRoom {
+            room_id: "PRIVATE-SECRET".to_string(),
+            nickname: "Hidden Host".to_string(),
+            avatar_color: "#ef4444".to_string(),
+            mode: RoomMode::Video,
+            is_public: false,
+        },
+    )
+    .await;
+    match recv_server(&mut private_client).await {
+        ServerMessage::RoomState {
+            is_public,
+            host_peer_id,
+            self_peer_id,
+            ..
+        } => {
+            assert!(!is_public);
+            assert_eq!(host_peer_id.as_deref(), Some(self_peer_id.as_str()));
+        }
+        other => panic!("Expected RoomState for private room, got {other:?}"),
+    }
+
     let (mut client, _) = connect_async(&ws_url).await.expect("connect ws client");
     send_client(
         &mut client,
@@ -386,10 +416,22 @@ async fn auth_and_active_rooms_endpoints() {
             nickname: "Test Viewer".to_string(),
             avatar_color: "#8b5cf6".to_string(),
             mode: RoomMode::Video,
+            is_public: true,
         },
     )
     .await;
-    let _ = recv_server(&mut client).await;
+    match recv_server(&mut client).await {
+        ServerMessage::RoomState {
+            is_public,
+            host_peer_id,
+            self_peer_id,
+            ..
+        } => {
+            assert!(is_public);
+            assert_eq!(host_peer_id.as_deref(), Some(self_peer_id.as_str()));
+        }
+        other => panic!("Expected RoomState for public room, got {other:?}"),
+    }
 
     send_client(
         &mut client,
@@ -409,6 +451,10 @@ async fn auth_and_active_rooms_endpoints() {
     assert_eq!(rooms_resp.status().as_u16(), 200);
     let rooms: Vec<sync_server::ActiveRoomSummary> =
         serde_json::from_str(&rooms_resp.text().await.unwrap()).expect("parse ActiveRoomSummary");
+    assert!(
+        rooms.iter().all(|r| r.room_id != "PRIVATE-SECRET"),
+        "Private room must NOT appear in /api/rooms"
+    );
     let found = rooms
         .iter()
         .find(|r| r.room_id == "PUBLIC-CINEMA")
@@ -416,6 +462,28 @@ async fn auth_and_active_rooms_endpoints() {
     assert_eq!(found.mode, RoomMode::Video);
     assert_eq!(found.peer_count, 1);
     assert_eq!(found.current_title.as_deref(), Some("Test Movie"));
+
+    // 8. Host closes public room -> receives RoomClosed and room disappears from /api/rooms
+    send_client(&mut client, &ClientMessage::CloseRoom).await;
+    match recv_server(&mut client).await {
+        ServerMessage::RoomClosed { reason } => {
+            assert!(reason.contains("Test Viewer"));
+        }
+        other => panic!("Expected RoomClosed, got {other:?}"),
+    }
+
+    let rooms_after_resp = http
+        .get(format!("{base}/api/rooms"))
+        .send()
+        .await
+        .expect("rooms after close request");
+    let rooms_after: Vec<sync_server::ActiveRoomSummary> =
+        serde_json::from_str(&rooms_after_resp.text().await.unwrap())
+            .expect("parse rooms after close");
+    assert!(
+        rooms_after.iter().all(|r| r.room_id != "PUBLIC-CINEMA"),
+        "Closed room must be removed immediately from /api/rooms"
+    );
 
     server.shutdown();
 }
