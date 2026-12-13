@@ -1,16 +1,20 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
   Film,
   Gamepad2,
   Globe,
+  Loader2,
   Lock,
   Music,
   PanelRightClose,
   PanelRightOpen,
   Radio,
+  Send,
   Trash2,
+  UserPlus,
+  Users,
   X,
 } from "lucide-react";
 import { useRoomStore } from "./store/roomStore";
@@ -41,6 +45,7 @@ import { ChatPanel } from "./components/ChatPanel";
 import { BottomDock } from "./components/BottomDock";
 import { ScreenShareModal } from "./components/ScreenShareModal";
 import { ToastContainer } from "./components/ToastContainer";
+import type { FriendItem } from "./components/FriendsPanel";
 
 const logoUrl = new URL("./assets/velvetsync-logo.png", import.meta.url).href;
 
@@ -58,6 +63,7 @@ export const App: React.FC = () => {
   const pushToast = useRoomStore((s) => s.pushToast);
 
   const lastServerUrl = useSettingsStore((s) => s.lastServerUrl);
+  const themePreset = useSettingsStore((s) => s.themePreset);
 
   const { disconnect, sendCloseRoom } = useRoomSocket();
   const webrtc = useWebRTC();
@@ -69,6 +75,41 @@ export const App: React.FC = () => {
   const [screenModalOpen, setScreenModalOpen] = useState(false);
   const [miniGameOpen, setMiniGameOpen] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+
+  // All-in-One Lounge scene switcher ("video" | "music")
+  const [loungeScene, setLoungeScene] = useState<"video" | "music">("video");
+
+  // Invite Friend Popover state
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteFriends, setInviteFriends] = useState<FriendItem[]>([]);
+  const [inviteLoading, setInviteLoading] = useState(false);
+  const [invitingUsername, setInvitingUsername] = useState<string | null>(null);
+  const [invitedUsernames, setInvitedUsernames] = useState<Record<string, boolean>>({});
+  const invitePopoverRef = useRef<HTMLDivElement>(null);
+
+  // Auto-join voice when entering a CALL-XXXX room
+  const pendingAutoVoiceRef = useRef(false);
+
+  // Apply dynamic CSS variable theme to <html>
+  useEffect(() => {
+    document.documentElement.dataset.theme = themePreset || "cinema-coral";
+  }, [themePreset]);
+
+  // Reset lounge scene when entering a room, and trigger auto-voice if requested
+  useEffect(() => {
+    if (!connected) {
+      setInviteOpen(false);
+      setInvitedUsernames({});
+      return;
+    }
+    setLoungeScene("video");
+    if (pendingAutoVoiceRef.current) {
+      pendingAutoVoiceRef.current = false;
+      if (!webrtc.voiceActive) {
+        void webrtc.startVoice();
+      }
+    }
+  }, [connected, roomId, webrtc.voiceActive, webrtc.startVoice]);
 
   // Auto-start embedded Rust server on launch if using local server in Tauri
   useEffect(() => {
@@ -150,19 +191,99 @@ export const App: React.FC = () => {
     };
   }, [lastServerUrl, session?.token]);
 
-  // Close MiniGame modal on Escape
+  // Close MiniGame modal or Invite popover on Escape / outside click
   useEffect(() => {
-    if (!miniGameOpen) return;
+    if (!miniGameOpen && !inviteOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMiniGameOpen(false);
+      if (e.key === "Escape") {
+        setMiniGameOpen(false);
+        setInviteOpen(false);
+      }
+    };
+    const onDown = (e: MouseEvent) => {
+      if (
+        inviteOpen &&
+        invitePopoverRef.current &&
+        !invitePopoverRef.current.contains(e.target as Node)
+      ) {
+        setInviteOpen(false);
+      }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [miniGameOpen]);
+    window.addEventListener("mousedown", onDown);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("mousedown", onDown);
+    };
+  }, [miniGameOpen, inviteOpen]);
+
+  const fetchFriendsForInvite = useCallback(async () => {
+    if (!session?.token) return;
+    setInviteLoading(true);
+    try {
+      const origin = wsToHttpOrigin(serverUrl || lastServerUrl);
+      const res = await fetch(`${origin}/api/friends`, {
+        headers: { Authorization: `Bearer ${session.token}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { friends?: FriendItem[] };
+        setInviteFriends(Array.isArray(data.friends) ? data.friends : []);
+      }
+    } catch {
+      setInviteFriends([]);
+    } finally {
+      setInviteLoading(false);
+    }
+  }, [session?.token, serverUrl, lastServerUrl]);
+
+  const handleToggleInvitePopover = () => {
+    const next = !inviteOpen;
+    setInviteOpen(next);
+    if (next) {
+      void fetchFriendsForInvite();
+    }
+  };
+
+  const handleInviteFriend = async (friend: FriendItem) => {
+    if (!session?.token) return;
+    setInvitingUsername(friend.username);
+    try {
+      const origin = wsToHttpOrigin(serverUrl || lastServerUrl);
+      const res = await fetch(
+        `${origin}/api/dm/${encodeURIComponent(friend.username)}`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.token}`,
+          },
+          body: JSON.stringify({
+            text: "Залетай ко мне в комнату!",
+            room_invite_code: roomId,
+            room_invite_mode: roomMode,
+          }),
+        }
+      );
+      if (res.ok) {
+        setInvitedUsernames((prev) => ({ ...prev, [friend.username]: true }));
+        pushToast(
+          `Приглашение отправлено ${friend.display_name} в личный чат`,
+          "success"
+        );
+      } else {
+        pushToast("Не удалось отправить приглашение", "error");
+      }
+    } catch {
+      pushToast("Сервер недоступен", "error");
+    } finally {
+      setInvitingUsername(null);
+    }
+  };
 
   const cleanupMediaAndWebviews = () => {
     setMiniGameOpen(false);
     setScreenModalOpen(false);
+    setInviteOpen(false);
     void closeCinemaWebview().catch(() => {});
     if (webrtc.screenSharing) {
       webrtc.stopScreenShare();
@@ -206,7 +327,7 @@ export const App: React.FC = () => {
   // 1. Auth Screen
   if (!session) {
     return (
-      <div className="h-screen w-screen overflow-hidden bg-[#0C0D10]">
+      <div className="h-screen w-screen overflow-hidden bg-[#0B0D12]">
         <AuthScreen onAuthenticated={(s) => setSession(s)} />
         <ToastContainer />
       </div>
@@ -216,11 +337,14 @@ export const App: React.FC = () => {
   // 2. Main Menu Hub
   if (!connected) {
     return (
-      <div className="h-screen w-screen overflow-hidden bg-[#0C0D10]">
+      <div className="h-screen w-screen overflow-hidden bg-[#0B0D12]">
         <MainMenu
           session={session}
           onLogout={handleLogout}
           onUpdateProfile={(next) => setSession(next)}
+          onRequestAutoVoice={() => {
+            pendingAutoVoiceRef.current = true;
+          }}
         />
         <ToastContainer />
       </div>
@@ -238,12 +362,19 @@ export const App: React.FC = () => {
   const canDeleteRoom =
     (selfPeerId !== null && selfPeerId === hostPeerId) || peers.length <= 1;
 
+  const isLounge = roomMode === "lounge";
+  const hasOverlayModal =
+    screenModalOpen ||
+    miniGameOpen ||
+    inviteOpen ||
+    (isLounge && loungeScene !== "video");
+
   return (
     <div className="relative h-screen w-screen overflow-hidden studio-backdrop flex flex-col p-3 gap-3 animate-fade-in">
       {/* Top Header Bar */}
-      <header className="relative z-10 shrink-0 glass-panel rounded-2xl px-4 py-2.5 flex items-center justify-between gap-3">
+      <header className="relative z-30 shrink-0 glass-panel rounded-2xl px-4 py-2.5 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
-          <div className="w-8 h-8 rounded-xl overflow-hidden bg-[#1A1D24] border border-white/10 shrink-0">
+          <div className="w-8 h-8 rounded-xl overflow-hidden bg-[#1A1D26] border border-white/10 shrink-0">
             <img
               src={logoUrl}
               alt="VelvetSync"
@@ -251,7 +382,7 @@ export const App: React.FC = () => {
             />
           </div>
           <span className="font-bold text-sm tracking-tight text-white hidden sm:inline">
-            Velvet<span className="text-[#FF4D4D]">Sync</span>
+            Velvet<span className="accent-solid-text">Sync</span>
           </span>
 
           {/* Room Code Pill */}
@@ -271,7 +402,7 @@ export const App: React.FC = () => {
 
           {/* Privacy Pill */}
           <span
-            className={`hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-medium border ${
+            className={`hidden md:inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-medium border ${
               isPublic
                 ? "bg-[#22C55E]/12 border-[#22C55E]/30 text-[#22C55E]"
                 : "bg-[#F5A623]/12 border-[#F5A623]/30 text-[#F5A623]"
@@ -290,35 +421,189 @@ export const App: React.FC = () => {
             )}
           </span>
 
-          {/* Room Mode Badge */}
-          <span
-            className={`hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-medium border ${
-              roomMode === "video"
-                ? "bg-[#FF4D4D]/15 border-[#FF4D4D]/35 text-[#FF8585]"
-                : "bg-[#F5A623]/15 border-[#F5A623]/35 text-[#F5A623]"
-            }`}
-          >
-            {roomMode === "video" ? (
-              <>
+          {/* All-in-One Lounge Scene Switcher OR Mode Badge */}
+          {isLounge ? (
+            <div className="inline-flex items-center p-0.5 rounded-xl bg-[#0B0D12]/90 border border-white/[0.09] gap-0.5">
+              <button
+                type="button"
+                onClick={() => setLoungeScene("video")}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold transition-all ${
+                  loungeScene === "video"
+                    ? "accent-pill-active"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
                 <Film className="w-3.5 h-3.5" />
-                <span>Кинозал</span>
-              </>
-            ) : (
-              <>
+                <span>🎬 Видео и Экран</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setLoungeScene("music")}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold transition-all ${
+                  loungeScene === "music"
+                    ? "accent-pill-active"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
                 <Music className="w-3.5 h-3.5" />
-                <span>Музыкальная комната</span>
-              </>
-            )}
-          </span>
+                <span>🎵 Музыка</span>
+              </button>
+            </div>
+          ) : (
+            <span
+              className={`hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-medium border ${
+                roomMode === "video"
+                  ? "accent-pill"
+                  : "bg-[#F5A623]/15 border-[#F5A623]/35 text-[#F5A623]"
+              }`}
+            >
+              {roomMode === "video" ? (
+                <>
+                  <Film className="w-3.5 h-3.5" />
+                  <span>Кинозал</span>
+                </>
+              ) : (
+                <>
+                  <Music className="w-3.5 h-3.5" />
+                  <span>Музыкальная комната</span>
+                </>
+              )}
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {/* Invite Friend Popover Button */}
+          <div className="relative" ref={invitePopoverRef}>
+            <button
+              type="button"
+              onClick={handleToggleInvitePopover}
+              className={`glass-btn px-3 py-1.5 text-xs rounded-xl ${
+                inviteOpen
+                  ? "accent-pill-active"
+                  : "border-white/15 hover:border-[var(--accent-border)] text-zinc-100"
+              }`}
+              title="Позвать друга в комнату через личный чат"
+            >
+              <UserPlus className="w-3.5 h-3.5 accent-text" />
+              <span className="hidden sm:inline">Позвать друга</span>
+            </button>
+
+            {inviteOpen && (
+              <div className="absolute top-full right-0 mt-2 w-80 glass-panel glow-border rounded-2xl p-3.5 z-50 animate-modal-in space-y-2.5">
+                <div className="flex items-center justify-between pb-2 border-b border-white/[0.08]">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                    <Users className="w-3.5 h-3.5 accent-text" />
+                    <span>Позвать в {roomId}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setInviteOpen(false)}
+                    className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {inviteLoading ? (
+                  <div className="py-6 flex items-center justify-center gap-2 text-xs text-zinc-400">
+                    <Loader2 className="w-4 h-4 animate-spin accent-text" />
+                    <span>Загрузка друзей...</span>
+                  </div>
+                ) : inviteFriends.length === 0 ? (
+                  <div className="py-5 text-center text-xs text-zinc-400">
+                    <p>Список друзей пуст</p>
+                    <p className="text-[10px] text-zinc-500 mt-1">
+                      Добавьте друзей во вкладке «Друзья и Чат» в главном меню
+                    </p>
+                  </div>
+                ) : (
+                  <div className="max-h-60 overflow-y-auto space-y-1.5 pr-0.5">
+                    {inviteFriends.map((friend) => {
+                      const sent = Boolean(invitedUsernames[friend.username]);
+                      const busy = invitingUsername === friend.username;
+                      const initials = (friend.display_name || "?")
+                        .slice(0, 2)
+                        .toUpperCase();
+                      return (
+                        <div
+                          key={friend.username}
+                          className="flex items-center justify-between gap-2 p-2 rounded-xl bg-[#0F1219] border border-white/[0.07]"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <div
+                              className="relative w-8 h-8 rounded-full flex items-center justify-center text-[11px] font-bold text-white shrink-0"
+                              style={{
+                                backgroundColor:
+                                  friend.avatar_color || "#FF4D4D",
+                              }}
+                            >
+                              {friend.avatar_url ? (
+                                <img
+                                  src={friend.avatar_url}
+                                  alt={friend.display_name}
+                                  className="w-full h-full object-cover rounded-full"
+                                />
+                              ) : (
+                                initials
+                              )}
+                              <span
+                                className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-[#0F1219] ${
+                                  friend.online
+                                    ? "bg-[#22C55E]"
+                                    : "bg-zinc-600"
+                                }`}
+                              />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-white truncate">
+                                {friend.display_name}
+                              </div>
+                              <div className="text-[10px] text-zinc-400 truncate">
+                                @{friend.username}
+                              </div>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={busy || sent}
+                            onClick={() => void handleInviteFriend(friend)}
+                            className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 transition-all ${
+                              sent
+                                ? "bg-[#22C55E]/15 border border-[#22C55E]/35 text-emerald-300"
+                                : "velvet-btn py-1.5 px-2.5 text-[11px]"
+                            }`}
+                          >
+                            {busy ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : sent ? (
+                              <>
+                                <Check className="w-3 h-3" />
+                                <span>Позван</span>
+                              </>
+                            ) : (
+                              <>
+                                <Send className="w-3 h-3" />
+                                <span>Позвать</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           {/* Play Mini-Game Button */}
           <button
             type="button"
             onClick={() => setMiniGameOpen(true)}
             className="glass-btn px-3 py-1.5 text-xs rounded-xl border-[#F5A623]/30 hover:border-[#F5A623]/60 text-amber-200"
-            title="Сыграть в Popcorn Rush, пока ждёте друзей"
+            title="Сыграть в мини-игры, пока ждёте друзей"
           >
             <Gamepad2 className="w-3.5 h-3.5 text-[#F5A623]" />
             <span className="hidden sm:inline">🎮 Играть</span>
@@ -339,7 +624,7 @@ export const App: React.FC = () => {
 
           {/* Server Status Pill */}
           <div
-            className="hidden xl:flex items-center gap-2 px-3 py-1 rounded-xl bg-[#101217] border border-white/[0.08] text-[11px] text-zinc-300"
+            className="hidden xl:flex items-center gap-2 px-3 py-1 rounded-xl bg-[#0F1219] border border-white/[0.08] text-[11px] text-zinc-300"
             title={serverUrl}
           >
             <Radio className="w-3.5 h-3.5 text-[#22C55E]" />
@@ -374,11 +659,37 @@ export const App: React.FC = () => {
       {/* Main Content + Collapsible Right Sidebar */}
       <div className="relative z-10 flex-1 min-h-0 flex gap-3">
         <main className="flex-1 min-w-0 min-h-0 flex flex-col">
-          {roomMode === "video" ? (
+          {isLounge ? (
+            <>
+              {/* Keep both mounted in Lounge mode so Music keeps playing in background while watching Screen Share! */}
+              <div
+                className={
+                  loungeScene === "video"
+                    ? "flex-1 min-h-0 flex flex-col"
+                    : "hidden"
+                }
+              >
+                <VideoPlayer
+                  webrtc={webrtc}
+                  onOpenScreenShare={() => setScreenModalOpen(true)}
+                  hasOpenModal={hasOverlayModal}
+                />
+              </div>
+              <div
+                className={
+                  loungeScene === "music"
+                    ? "flex-1 min-h-0 flex flex-col"
+                    : "hidden"
+                }
+              >
+                <MusicRoom />
+              </div>
+            </>
+          ) : roomMode === "video" ? (
             <VideoPlayer
               webrtc={webrtc}
               onOpenScreenShare={() => setScreenModalOpen(true)}
-              hasOpenModal={screenModalOpen || miniGameOpen}
+              hasOpenModal={hasOverlayModal}
             />
           ) : (
             <MusicRoom />
@@ -394,7 +705,7 @@ export const App: React.FC = () => {
       </div>
 
       {/* Bottom Floating Dock */}
-      <div className="relative z-10">
+      <div className="relative z-20">
         <BottomDock
           webrtc={webrtc}
           onOpenScreenShare={() => setScreenModalOpen(true)}

@@ -1,5 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
-import { MessageSquare, Send, Smile } from "lucide-react";
+import {
+  BarChart3,
+  Check,
+  MessageSquare,
+  Plus,
+  Send,
+  Smile,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useRoomStore } from "../store/roomStore";
 import { useRoomSocket } from "../hooks/useRoomSocket";
 
@@ -40,36 +49,49 @@ function formatClock(timestampMs: number): string {
 
 export const ChatPanel: React.FC = () => {
   const chat = useRoomStore((s) => s.chat);
+  const polls = useRoomStore((s) => s.polls);
   const peers = useRoomStore((s) => s.peers);
   const selfPeerId = useRoomStore((s) => s.selfPeerId);
-  const { sendChat } = useRoomSocket();
+  const { sendChat, sendCreatePoll, sendVotePoll } = useRoomSocket();
 
   const [draft, setDraft] = useState("");
   const [emojiOpen, setEmojiOpen] = useState(false);
+  const [pollOpen, setPollOpen] = useState(false);
+  const [pollQuestion, setPollQuestion] = useState("");
+  const [pollOptions, setPollOptions] = useState<string[]>(["", ""]);
   const [emojiCat, setEmojiCat] =
     useState<(typeof EMOJI_CATEGORIES)[number]["id"]>("emotions");
 
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const emojiPopoverRef = useRef<HTMLDivElement>(null);
+  const pollPopoverRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [chat.length]);
 
   useEffect(() => {
-    if (!emojiOpen) return;
+    if (!emojiOpen && !pollOpen) return;
     const onDown = (e: MouseEvent) => {
       if (
+        emojiOpen &&
         emojiPopoverRef.current &&
         !emojiPopoverRef.current.contains(e.target as Node)
       ) {
         setEmojiOpen(false);
       }
+      if (
+        pollOpen &&
+        pollPopoverRef.current &&
+        !pollPopoverRef.current.contains(e.target as Node)
+      ) {
+        setPollOpen(false);
+      }
     };
     window.addEventListener("mousedown", onDown);
     return () => window.removeEventListener("mousedown", onDown);
-  }, [emojiOpen]);
+  }, [emojiOpen, pollOpen]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -90,6 +112,18 @@ export const ChatPanel: React.FC = () => {
     inputRef.current?.focus();
   };
 
+  const handleCreatePoll = (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = pollQuestion.trim();
+    const opts = pollOptions.map((o) => o.trim()).filter(Boolean);
+    if (!q || opts.length < 2) return;
+    if (sendCreatePoll(q, opts)) {
+      setPollQuestion("");
+      setPollOptions(["", ""]);
+      setPollOpen(false);
+    }
+  };
+
   const getPeerColor = (senderId: string) => {
     const found = peers.find((p) => p.peer_id === senderId);
     return found?.avatar_color || "#FF4D4D";
@@ -97,6 +131,8 @@ export const ChatPanel: React.FC = () => {
 
   const activeCategory =
     EMOJI_CATEGORIES.find((c) => c.id === emojiCat) ?? EMOJI_CATEGORIES[0];
+
+  const activePolls = polls.slice(-2);
 
   return (
     <div className="flex flex-col flex-1 min-h-0">
@@ -111,6 +147,85 @@ export const ChatPanel: React.FC = () => {
         </span>
       </div>
 
+      {/* Pinned Active Polls */}
+      {activePolls.length > 0 && (
+        <div className="px-3 pt-2.5 pb-1 space-y-2 border-b border-white/[0.06] max-h-[42%] overflow-y-auto bg-black/15">
+          {activePolls.map((poll) => {
+            const totalVotes = poll.options.reduce(
+              (sum, opt) => sum + opt.votes.length,
+              0
+            );
+            return (
+              <div
+                key={poll.id}
+                className="rounded-2xl p-2.5 glass-card border border-white/[0.09] space-y-2 animate-fade-in"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[10px] uppercase tracking-wider accent-text font-semibold flex items-center gap-1">
+                      <BarChart3 className="w-3 h-3" />
+                      <span>Опрос · {poll.creator_nickname}</span>
+                    </div>
+                    <div className="text-xs font-semibold text-white mt-0.5 leading-snug">
+                      {poll.question}
+                    </div>
+                  </div>
+                  <span className="text-[10px] font-mono text-zinc-400 shrink-0">
+                    {totalVotes} гол.
+                  </span>
+                </div>
+
+                <div className="space-y-1">
+                  {poll.options.map((opt, idx) => {
+                    const count = opt.votes.length;
+                    const pct =
+                      totalVotes > 0
+                        ? Math.round((count / totalVotes) * 100)
+                        : 0;
+                    const votedByMe =
+                      selfPeerId !== null && opt.votes.includes(selfPeerId);
+
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => sendVotePoll(poll.id, idx)}
+                        className={`relative w-full overflow-hidden rounded-xl px-2.5 py-1.5 text-left text-[11px] border transition-all ${
+                          votedByMe
+                            ? "border-[var(--accent-border)] text-white"
+                            : "border-white/[0.07] text-zinc-200 hover:border-white/20"
+                        } bg-[#0F1219]`}
+                      >
+                        <div
+                          className="absolute inset-y-0 left-0 transition-all duration-300 ease-out pointer-events-none"
+                          style={{
+                            width: `${pct}%`,
+                            background: votedByMe
+                              ? "var(--accent-soft)"
+                              : "rgba(255,255,255,0.08)",
+                          }}
+                        />
+                        <div className="relative z-10 flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-1.5 truncate font-medium">
+                            {votedByMe && (
+                              <Check className="w-3 h-3 accent-solid-text shrink-0" />
+                            )}
+                            <span className="truncate">{opt.text}</span>
+                          </span>
+                          <span className="font-mono text-[10px] text-zinc-300 shrink-0">
+                            {pct}% ({count})
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* Messages */}
       <div className="flex-1 overflow-y-auto px-3.5 py-3 space-y-2.5">
         {chat.length === 0 ? (
@@ -118,7 +233,7 @@ export const ChatPanel: React.FC = () => {
             <MessageSquare className="w-7 h-7 mb-2 opacity-30" />
             <p className="text-xs">Пока нет сообщений</p>
             <p className="text-[11px] text-zinc-500/80 mt-0.5">
-              Напишите что-нибудь или отправьте эмодзи
+              Напишите что-нибудь, отправьте эмодзи или создайте опрос
             </p>
           </div>
         ) : (
@@ -141,9 +256,17 @@ export const ChatPanel: React.FC = () => {
                 key={msg.id}
                 className={`rounded-2xl px-3 py-2 border transition-colors ${
                   isSelf
-                    ? "bg-[#FF4D4D]/12 border-[#FF4D4D]/25 ml-3"
-                    : "bg-[#1A1D24] border-white/[0.06] mr-2"
+                    ? "ml-3"
+                    : "bg-[#1A1D26] border-white/[0.06] mr-2"
                 }`}
+                style={
+                  isSelf
+                    ? {
+                        background: "var(--accent-soft)",
+                        borderColor: "var(--accent-border)",
+                      }
+                    : undefined
+                }
               >
                 <div className="flex items-center justify-between gap-2 mb-0.5">
                   <div className="flex items-center gap-1.5 min-w-0">
@@ -169,18 +292,22 @@ export const ChatPanel: React.FC = () => {
         <div ref={endRef} />
       </div>
 
-      {/* Input + Emoji Picker */}
+      {/* Input + Emoji Picker + Quick Poll Creator */}
       <form
         onSubmit={handleSubmit}
         className="relative p-3 border-t border-white/[0.07] flex items-center gap-1.5"
       >
+        {/* Emoji Button */}
         <div className="relative" ref={emojiPopoverRef}>
           <button
             type="button"
-            onClick={() => setEmojiOpen((v) => !v)}
+            onClick={() => {
+              setPollOpen(false);
+              setEmojiOpen((v) => !v);
+            }}
             className={`p-2 rounded-xl border transition-colors ${
               emojiOpen
-                ? "bg-[#F5A623]/20 border-[#F5A623]/50 text-[#F5A623]"
+                ? "accent-pill-active"
                 : "bg-white/[0.04] border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.08]"
             }`}
             title="Эмодзи (Shift+клик — отправить сразу)"
@@ -191,7 +318,6 @@ export const ChatPanel: React.FC = () => {
 
           {emojiOpen && (
             <div className="absolute bottom-full left-0 mb-2 w-64 glass-panel glow-border rounded-2xl p-2.5 z-40 animate-modal-in">
-              {/* Category tabs */}
               <div className="grid grid-cols-3 gap-1 mb-2 p-0.5 rounded-xl bg-black/40 border border-white/[0.07]">
                 {EMOJI_CATEGORIES.map((cat) => {
                   const active = cat.id === emojiCat;
@@ -202,7 +328,7 @@ export const ChatPanel: React.FC = () => {
                       onClick={() => setEmojiCat(cat.id)}
                       className={`py-1 px-1 rounded-lg text-[10px] font-semibold truncate transition-colors ${
                         active
-                          ? "bg-[#FF4D4D]/25 text-white border border-[#FF4D4D]/40"
+                          ? "accent-pill-active"
                           : "text-zinc-400 hover:text-zinc-200"
                       }`}
                     >
@@ -212,7 +338,6 @@ export const ChatPanel: React.FC = () => {
                 })}
               </div>
 
-              {/* Emoji grid */}
               <div className="grid grid-cols-8 gap-1">
                 {activeCategory.emojis.map((emoji) => (
                   <button
@@ -228,6 +353,112 @@ export const ChatPanel: React.FC = () => {
 
               <div className="mt-2 pt-1.5 border-t border-white/[0.06] text-[10px] text-zinc-500 text-center">
                 Shift + клик — отправить сразу
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Quick Poll Creator Button */}
+        <div className="relative" ref={pollPopoverRef}>
+          <button
+            type="button"
+            onClick={() => {
+              setEmojiOpen(false);
+              setPollOpen((v) => !v);
+            }}
+            className={`p-2 rounded-xl border transition-colors ${
+              pollOpen
+                ? "accent-pill-active"
+                : "bg-white/[0.04] border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.08]"
+            }`}
+            title="📊 Создать быстрый опрос"
+            aria-label="Создать опрос"
+          >
+            <BarChart3 className="w-4 h-4" />
+          </button>
+
+          {pollOpen && (
+            <div className="absolute bottom-full left-0 mb-2 w-72 glass-panel glow-border rounded-2xl p-3.5 z-40 animate-modal-in space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-white">
+                  📊 Новый опрос
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPollOpen(false)}
+                  className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <input
+                type="text"
+                value={pollQuestion}
+                onChange={(e) => setPollQuestion(e.target.value)}
+                placeholder="Что смотрим следующим?"
+                maxLength={120}
+                className="glass-input py-1.5 px-2.5 text-xs rounded-xl"
+              />
+
+              <div className="space-y-1.5">
+                {pollOptions.map((opt, idx) => (
+                  <div key={idx} className="flex items-center gap-1">
+                    <input
+                      type="text"
+                      value={opt}
+                      onChange={(e) => {
+                        const next = [...pollOptions];
+                        next[idx] = e.target.value;
+                        setPollOptions(next);
+                      }}
+                      placeholder={`Вариант ${idx + 1}`}
+                      maxLength={60}
+                      className="glass-input py-1.5 px-2.5 text-xs rounded-xl flex-1"
+                    />
+                    {pollOptions.length > 2 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPollOptions((prev) =>
+                            prev.filter((_, i) => i !== idx)
+                          )
+                        }
+                        className="p-1.5 rounded-lg text-zinc-500 hover:text-red-300 hover:bg-white/10"
+                        aria-label="Удалить вариант"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                {pollOptions.length < 4 ? (
+                  <button
+                    type="button"
+                    onClick={() => setPollOptions((prev) => [...prev, ""])}
+                    className="inline-flex items-center gap-1 text-[11px] accent-text hover:underline"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>Добавить вариант</span>
+                  </button>
+                ) : (
+                  <span className="text-[10px] text-zinc-500">Макс. 4</span>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleCreatePoll}
+                  disabled={
+                    !pollQuestion.trim() ||
+                    pollOptions.filter((o) => o.trim()).length < 2
+                  }
+                  className="velvet-btn px-3 py-1.5 text-xs rounded-xl"
+                >
+                  Создать
+                </button>
               </div>
             </div>
           )}

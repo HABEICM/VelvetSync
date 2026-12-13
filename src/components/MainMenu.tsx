@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
+  Camera,
   Check,
   CheckCircle2,
   Cloud,
@@ -12,12 +13,16 @@ import {
   Film,
   Gamepad2,
   Globe,
+  Headphones,
   Home,
   KeyRound,
+  Layers,
   Loader2,
   Lock,
   LogOut,
+  MessageCircle,
   Music,
+  Palette,
   Play,
   Radio,
   RefreshCw,
@@ -25,6 +30,7 @@ import {
   Settings,
   Sparkles,
   Star,
+  Trash2,
   Users,
   Wifi,
 } from "lucide-react";
@@ -40,14 +46,20 @@ import {
   stopLocalServer,
   type UpdateInfo,
 } from "../hooks/useTauriApi";
-import type { DependenciesStatus, RoomMode } from "../types/protocol";
+import type {
+  DependenciesStatus,
+  RoomMode,
+  ThemePreset,
+} from "../types/protocol";
 import {
   AVATAR_SWATCHES,
   saveAuthSession,
   wsToHttpOrigin,
   type AuthSession,
+  type AuthUser,
 } from "./AuthScreen";
 import { MiniGame } from "./MiniGame";
+import { FriendsPanel } from "./FriendsPanel";
 
 const logoUrl = new URL("../assets/velvetsync-logo.png", import.meta.url).href;
 const cinemaBgUrl = new URL("../assets/cinema-bg.png", import.meta.url).href;
@@ -60,7 +72,14 @@ interface ActiveRoomSummary {
   current_title?: string | null;
 }
 
-type NavTab = "home" | "cinema" | "music" | "game" | "settings";
+type NavTab =
+  | "home"
+  | "lounge"
+  | "cinema"
+  | "music"
+  | "friends"
+  | "game"
+  | "settings";
 
 type RouletteGenre =
   | "Любой"
@@ -77,6 +96,57 @@ interface MoviePick {
   rating: string;
   hook: string;
 }
+
+const THEME_OPTIONS: Array<{
+  id: ThemePreset;
+  name: string;
+  subtitle: string;
+  c1: string;
+  c2: string;
+}> = [
+  {
+    id: "cinema-coral",
+    name: "Cinema Coral",
+    subtitle: "Тёплый кинотеатр",
+    c1: "#FF4D4D",
+    c2: "#FF6B4A",
+  },
+  {
+    id: "habeicm-lime",
+    name: "HABEICM Lime",
+    subtitle: "Кислотный неон",
+    c1: "#C8FF00",
+    c2: "#84CC16",
+  },
+  {
+    id: "ocean-pulse",
+    name: "Ocean Pulse",
+    subtitle: "Глубокий циан",
+    c1: "#0EA5E9",
+    c2: "#06B6D4",
+  },
+  {
+    id: "amber-gold",
+    name: "Amber Gold",
+    subtitle: "Янтарный свет",
+    c1: "#F59E0B",
+    c2: "#EA580C",
+  },
+  {
+    id: "midnight-rose",
+    name: "Midnight Rose",
+    subtitle: "Ночной рубин",
+    c1: "#EC4899",
+    c2: "#E11D48",
+  },
+];
+
+const STATUS_SUGGESTIONS = [
+  "Смотрю сериалы 🍿",
+  "Слушаю музыку 🎧",
+  "Готов к киносеансу 🎬",
+  "Чилю в голосе 🎙️",
+];
 
 const ROULETTE_GENRES: RouletteGenre[] = [
   "Любой",
@@ -231,21 +301,54 @@ const CURATED_PICKS: MoviePick[] = [
 ];
 
 function generateRoomCode(mode: RoomMode): string {
-  const prefix = mode === "video" ? "KINO" : "BEAT";
+  const prefix =
+    mode === "lounge" ? "SYNC" : mode === "video" ? "KINO" : "BEAT";
   const num = Math.floor(1000 + Math.random() * 9000);
   return `${prefix}-${num}`;
+}
+
+function compressAvatarToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error("Неподдерживаемый формат изображения"));
+      img.onload = () => {
+        const size = 160;
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          reject(new Error("Canvas недоступен"));
+          return;
+        }
+        const side = Math.min(img.width, img.height);
+        const sx = (img.width - side) / 2;
+        const sy = (img.height - side) / 2;
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+        resolve(dataUrl);
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
 interface MainMenuProps {
   session: AuthSession;
   onLogout: () => void;
   onUpdateProfile: (next: AuthSession) => void;
+  onRequestAutoVoice?: () => void;
 }
 
 export const MainMenu: React.FC<MainMenuProps> = ({
   session,
   onLogout,
   onUpdateProfile,
+  onRequestAutoVoice,
 }) => {
   const connecting = useRoomStore((s) => s.connecting);
   const error = useRoomStore((s) => s.error);
@@ -256,21 +359,25 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const lastServerUrl = useSettingsStore((s) => s.lastServerUrl);
   const setLastServerUrl = useSettingsStore((s) => s.setLastServerUrl);
   const setLastNickname = useSettingsStore((s) => s.setLastNickname);
+  const themePreset = useSettingsStore((s) => s.themePreset);
+  const setThemePreset = useSettingsStore((s) => s.setThemePreset);
+  const personalRatings = useSettingsStore((s) => s.personalRatings);
 
   const { connect } = useRoomSocket();
 
   const [activeTab, setActiveTab] = useState<NavTab>("home");
+  const [loungeCode, setLoungeCode] = useState(() => generateRoomCode("lounge"));
   const [cinemaCode, setCinemaCode] = useState(() => generateRoomCode("video"));
   const [musicCode, setMusicCode] = useState(() => generateRoomCode("music"));
-  // Default to PRIVATE rooms (isPublic = false) so random people cannot join
   const [createIsPublic, setCreateIsPublic] = useState(false);
 
   const [joinOpen, setJoinOpen] = useState(false);
   const [joinCode, setJoinCode] = useState("");
-  const [joinMode, setJoinMode] = useState<RoomMode>("video");
+  const [joinMode, setJoinMode] = useState<RoomMode>("lounge");
 
   const [rooms, setRooms] = useState<ActiveRoomSummary[]>([]);
   const [roomsLoading, setRoomsLoading] = useState(false);
+  const [incomingFriendsCount, setIncomingFriendsCount] = useState(0);
 
   // Movie Roulette state
   const [rouletteGenre, setRouletteGenre] = useState<RouletteGenre>("Любой");
@@ -292,7 +399,16 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateCheckedOnce, setUpdateCheckedOnce] = useState(false);
 
+  // Profile editor state
   const [editName, setEditName] = useState(session.user.display_name);
+  const [editStatus, setEditStatus] = useState(session.user.status_text || "");
+  const [savingProfile, setSavingProfile] = useState(false);
+  const avatarFileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setEditName(session.user.display_name);
+    setEditStatus(session.user.status_text || "");
+  }, [session.user.display_name, session.user.status_text]);
 
   const activeWsUrl = (lastServerUrl || "ws://127.0.0.1:7878/ws").trim();
   const isLocalTarget =
@@ -324,9 +440,29 @@ export const MainMenu: React.FC<MainMenuProps> = ({
     }
   }, [activeWsUrl]);
 
+  // Background poll for incoming friend request badge
+  const pollIncomingRequests = useCallback(async () => {
+    if (!session.token) return;
+    try {
+      const origin = wsToHttpOrigin(activeWsUrl);
+      const res = await fetch(`${origin}/api/friends`, {
+        headers: { Authorization: `Bearer ${session.token}` },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { incoming?: unknown[] };
+      if (Array.isArray(data.incoming)) {
+        setIncomingFriendsCount(data.incoming.length);
+      }
+    } catch {
+      // Ignore offline errors
+    }
+  }, [activeWsUrl, session.token]);
+
   useEffect(() => {
     let mounted = true;
     void fetchRooms();
+    void pollIncomingRequests();
+    const badgeTimer = setInterval(() => void pollIncomingRequests(), 12000);
 
     checkDependencies()
       .then((d) => {
@@ -346,7 +482,6 @@ export const MainMenu: React.FC<MainMenuProps> = ({
       })
       .catch(() => {});
 
-    // Silent background check for GitHub Releases updates
     checkForUpdates()
       .then((info) => {
         if (mounted && info) {
@@ -358,8 +493,9 @@ export const MainMenu: React.FC<MainMenuProps> = ({
 
     return () => {
       mounted = false;
+      clearInterval(badgeTimer);
     };
-  }, [fetchRooms, setLocalServerInfo]);
+  }, [fetchRooms, pollIncomingRequests, setLocalServerInfo]);
 
   const handleManualCheckUpdates = async () => {
     setCheckingUpdate(true);
@@ -404,7 +540,8 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const ensureServerAndConnect = async (
     roomId: string,
     mode: RoomMode,
-    isPublic: boolean
+    isPublic: boolean,
+    autoVoice = false
   ) => {
     const cleanCode = roomId.trim().toUpperCase();
     if (!cleanCode) {
@@ -423,10 +560,14 @@ export const MainMenu: React.FC<MainMenuProps> = ({
         setLastServerUrl(targetUrl);
         setServerUrlDraft(targetUrl);
       } catch {
-        // Might be running outside Tauri or server already bound externally
+        // Ignore if running outside Tauri
       } finally {
         setServerBusy(false);
       }
+    }
+
+    if (autoVoice) {
+      onRequestAutoVoice?.();
     }
 
     connect({
@@ -435,6 +576,8 @@ export const MainMenu: React.FC<MainMenuProps> = ({
       mode,
       nickname: session.user.display_name,
       avatarColor: session.user.avatar_color || "#FF4D4D",
+      avatarUrl: session.user.avatar_url ?? null,
+      statusText: session.user.status_text ?? null,
       isPublic,
     });
   };
@@ -516,18 +659,89 @@ export const MainMenu: React.FC<MainMenuProps> = ({
     }
   };
 
-  const handleSaveProfile = (nextName?: string, nextColor?: string) => {
-    const updated: AuthSession = {
-      ...session,
-      user: {
-        ...session.user,
-        display_name: (nextName ?? editName).trim() || session.user.display_name,
-        avatar_color: nextColor ?? session.user.avatar_color,
-      },
+  const persistProfilePatch = async (patch: {
+    display_name?: string;
+    avatar_color?: string;
+    avatar_url?: string | null;
+    status_text?: string | null;
+  }) => {
+    const nextUser: AuthUser = {
+      ...session.user,
+      display_name:
+        patch.display_name !== undefined
+          ? patch.display_name.trim() || session.user.display_name
+          : session.user.display_name,
+      avatar_color:
+        patch.avatar_color !== undefined
+          ? patch.avatar_color
+          : session.user.avatar_color,
+      avatar_url:
+        patch.avatar_url !== undefined
+          ? patch.avatar_url
+          : session.user.avatar_url,
+      status_text:
+        patch.status_text !== undefined
+          ? patch.status_text
+          : session.user.status_text,
     };
-    saveAuthSession(updated);
-    setLastNickname(updated.user.display_name);
-    onUpdateProfile(updated);
+
+    const localUpdated: AuthSession = { ...session, user: nextUser };
+    saveAuthSession(localUpdated);
+    setLastNickname(nextUser.display_name);
+    onUpdateProfile(localUpdated);
+
+    setSavingProfile(true);
+    try {
+      const origin = wsToHttpOrigin(activeWsUrl);
+      const res = await fetch(`${origin}/api/auth/profile`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.token}`,
+        },
+        body: JSON.stringify({
+          display_name: nextUser.display_name,
+          avatar_color: nextUser.avatar_color,
+          avatar_url: nextUser.avatar_url ?? "",
+          status_text: nextUser.status_text ?? "",
+        }),
+      });
+      if (res.ok) {
+        const serverUser = (await res.json().catch(() => null)) as
+          | AuthUser
+          | { user?: AuthUser }
+          | null;
+        const resolved =
+          serverUser && "user" in serverUser && serverUser.user
+            ? serverUser.user
+            : (serverUser as AuthUser | null);
+        if (resolved && resolved.id) {
+          const synced: AuthSession = { ...session, user: resolved };
+          saveAuthSession(synced);
+          onUpdateProfile(synced);
+        }
+      }
+    } catch {
+      // Keep local profile updates even if server is temporarily unreachable
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleAvatarFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const dataUrl = await compressAvatarToDataUrl(file);
+      await persistProfilePatch({ avatar_url: dataUrl });
+      pushToast("Фото профиля обновлено!", "success");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Ошибка обработки фото";
+      pushToast(msg, "error");
+    }
   };
 
   const avatarGradient =
@@ -541,11 +755,23 @@ export const MainMenu: React.FC<MainMenuProps> = ({
     id: NavTab;
     label: string;
     icon: React.ReactNode;
+    badge?: number;
   }> = [
     { id: "home", label: "Главная", icon: <Home className="w-4 h-4" /> },
+    {
+      id: "lounge",
+      label: "Общая комната",
+      icon: <Layers className="w-4 h-4" />,
+    },
     { id: "cinema", label: "Кинозал", icon: <Film className="w-4 h-4" /> },
     { id: "music", label: "Музыка", icon: <Music className="w-4 h-4" /> },
-    { id: "game", label: "Мини-игра", icon: <Gamepad2 className="w-4 h-4" /> },
+    {
+      id: "friends",
+      label: "Друзья и Чат",
+      icon: <MessageCircle className="w-4 h-4" />,
+      badge: incomingFriendsCount,
+    },
+    { id: "game", label: "Мини-игры", icon: <Gamepad2 className="w-4 h-4" /> },
     {
       id: "settings",
       label: "Профиль и Сервер",
@@ -554,7 +780,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   ];
 
   const renderPrivacyToggle = () => (
-    <div className="flex items-center justify-between gap-3 rounded-2xl px-4 py-3 bg-[#101217] border border-white/[0.08]">
+    <div className="flex items-center justify-between gap-3 rounded-2xl px-4 py-3 bg-[#0F1219] border border-white/[0.08]">
       <div className="flex items-center gap-2.5 min-w-0">
         {createIsPublic ? (
           <Globe className="w-4 h-4 text-[#22C55E] shrink-0" />
@@ -579,7 +805,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
         type="button"
         onClick={() => setCreateIsPublic((v) => !v)}
         className={`w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 ${
-          createIsPublic ? "bg-[#22C55E]" : "bg-[#FF4D4D]"
+          createIsPublic ? "bg-[#22C55E]" : "velvet-gradient"
         }`}
         aria-label="Переключить приватность комнаты"
       >
@@ -594,12 +820,12 @@ export const MainMenu: React.FC<MainMenuProps> = ({
 
   return (
     <div className="relative h-screen w-screen overflow-hidden studio-backdrop flex p-3 gap-3">
-      {/* Left Matte Carbon Sidebar */}
+      {/* Left Obsidian Glass Sidebar */}
       <aside className="relative z-10 w-64 shrink-0 glass-panel rounded-3xl flex flex-col justify-between p-4">
-        <div className="space-y-6">
+        <div className="space-y-5">
           {/* Brand Header */}
           <div className="flex items-center gap-3 px-1">
-            <div className="relative w-10 h-10 rounded-2xl overflow-hidden bg-[#1A1D24] border border-white/10 shadow-md shrink-0">
+            <div className="relative w-10 h-10 rounded-2xl overflow-hidden bg-[#1A1D26] border border-white/10 shadow-md shrink-0">
               <img
                 src={logoUrl}
                 alt="VelvetSync"
@@ -608,7 +834,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             </div>
             <div className="min-w-0">
               <div className="text-base font-bold tracking-tight text-white leading-tight">
-                Velvet<span className="text-[#FF4D4D]">Sync</span>
+                Velvet<span className="accent-solid-text">Sync</span>
               </div>
               <div className="flex items-center gap-1.5 mt-0.5">
                 <span className="relative flex h-2 w-2">
@@ -640,16 +866,23 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   key={item.id}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-2xl text-sm font-medium transition-all duration-150 ${
+                  className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl text-sm font-medium transition-all duration-150 ${
                     active
-                      ? "bg-[#FF4D4D]/15 text-white border border-[#FF4D4D]/40"
+                      ? "accent-pill-active"
                       : "text-zinc-400 hover:text-white hover:bg-white/[0.05] border border-transparent"
                   }`}
                 >
-                  <span className={active ? "text-[#FF6B4A]" : "text-zinc-500"}>
-                    {item.icon}
-                  </span>
-                  <span className="truncate">{item.label}</span>
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className={active ? "accent-text" : "text-zinc-500"}>
+                      {item.icon}
+                    </span>
+                    <span className="truncate">{item.label}</span>
+                  </div>
+                  {item.badge !== undefined && item.badge > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold velvet-gradient shrink-0">
+                      {item.badge}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -659,17 +892,30 @@ export const MainMenu: React.FC<MainMenuProps> = ({
         {/* Bottom Mini-Profile Bar */}
         <div className="glass-card rounded-2xl p-2.5 flex items-center gap-2.5">
           <div
-            className="w-9 h-9 rounded-xl flex items-center justify-center text-xs font-bold text-white shrink-0 shadow-md"
+            onClick={() => setActiveTab("settings")}
+            className="w-9 h-9 rounded-xl overflow-hidden flex items-center justify-center text-xs font-bold text-white shrink-0 shadow-md cursor-pointer ring-1 ring-white/15"
             style={{ background: avatarGradient }}
+            title="Настройки профиля"
           >
-            {initials}
+            {session.user.avatar_url ? (
+              <img
+                src={session.user.avatar_url}
+                alt={session.user.display_name}
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              initials
+            )}
           </div>
-          <div className="min-w-0 flex-1">
+          <div
+            onClick={() => setActiveTab("settings")}
+            className="min-w-0 flex-1 cursor-pointer"
+          >
             <div className="text-xs font-semibold text-white truncate">
               {session.user.display_name}
             </div>
             <div className="text-[11px] text-zinc-400 truncate">
-              @{session.user.username}
+              {session.user.status_text || `@${session.user.username}`}
             </div>
           </div>
           <button
@@ -688,10 +934,10 @@ export const MainMenu: React.FC<MainMenuProps> = ({
       <main className="relative z-10 flex-1 min-w-0 glass-panel rounded-3xl overflow-y-auto p-6 sm:p-8">
         {/* Auto-Update Available Banner */}
         {updateInfo?.has_update && (
-          <div className="mb-5 rounded-2xl px-4 py-3.5 bg-gradient-to-r from-[#FF4D4D]/15 via-[#1A1D24] to-[#F5A623]/12 border border-[#FF4D4D]/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-fade-slide-up">
+          <div className="mb-5 rounded-2xl px-4 py-3.5 glass-card glow-border flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-fade-slide-up">
             <div className="flex items-start gap-3 min-w-0">
               <div className="w-9 h-9 rounded-xl velvet-gradient flex items-center justify-center shrink-0 shadow-md mt-0.5">
-                <Download className="w-4 h-4 text-white" />
+                <Download className="w-4 h-4" />
               </div>
               <div className="min-w-0">
                 <div className="text-sm font-bold text-white flex items-center gap-2 flex-wrap">
@@ -750,30 +996,73 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             className="space-y-6 animate-fade-slide-up max-w-5xl mx-auto"
           >
             {/* Hero Greeting */}
-            <div className="relative overflow-hidden rounded-3xl p-6 sm:p-7 border border-white/[0.08] bg-gradient-to-br from-[#1C1E26] via-[#15171D] to-[#1A1617]">
+            <div className="relative overflow-hidden rounded-3xl p-6 sm:p-7 border border-white/[0.08] bg-gradient-to-br from-[#1C202B] via-[#151822] to-[#13151E]">
               <div className="relative z-10 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-[#FF4D4D]/15 border border-[#FF4D4D]/25 text-[#FF8066] mb-2.5">
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium accent-pill mb-2.5">
                     <Sparkles className="w-3 h-3" />
-                    <span>Вечерний киносеанс готов</span>
+                    <span>VelvetSync v0.6.0 · Cinema Pro Edition</span>
                   </div>
                   <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
                     Привет, {session.user.display_name}!
                   </h1>
                   <p className="text-xs sm:text-sm text-zinc-400 mt-1">
-                    Выберите кинозал, музыкальную комнату или подключитесь к
-                    друзьям.
+                    Запустите общую комнату в стиле Discord, кинозал, музыку или
+                    позовите друзей в 1 клик.
                   </p>
                 </div>
 
                 {connecting && (
-                  <div className="inline-flex items-center gap-2 px-4 py-2 rounded-2xl glass-card text-xs text-[#FF8066]">
+                  <div className="inline-flex items-center gap-2 px-4 py-2 rounded-2xl glass-card text-xs accent-text">
                     <Loader2 className="w-4 h-4 animate-spin" />
                     <span>Подключение...</span>
                   </div>
                 )}
               </div>
             </div>
+
+            {/* Prominent All-in-One Discord-style Room Card */}
+            <button
+              type="button"
+              disabled={connecting || serverBusy}
+              onClick={() =>
+                void ensureServerAndConnect(
+                  generateRoomCode("lounge"),
+                  "lounge",
+                  createIsPublic
+                )
+              }
+              className="w-full group glass-card-interactive glow-border rounded-3xl p-6 text-left relative overflow-hidden flex flex-col sm:flex-row sm:items-center justify-between gap-5"
+            >
+              <div className="flex items-start sm:items-center gap-4 relative z-10">
+                <div className="w-14 h-14 rounded-2xl velvet-gradient flex items-center justify-center shadow-lg shrink-0">
+                  <Layers className="w-7 h-7" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-lg font-bold text-white">
+                      Общая комната (Всё в одном)
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider accent-pill">
+                      NEW · Discord-режим
+                    </span>
+                  </div>
+                  <p className="text-xs sm:text-sm text-zinc-300 mt-1 max-w-2xl leading-relaxed">
+                    Как в Discord: голос, демонстрация экрана, музыкальный
+                    плейлист и видео в одной комнате — музыка продолжает играть
+                    фоном во время просмотра экрана!
+                  </p>
+                </div>
+              </div>
+
+              <div className="relative z-10 flex items-center gap-2 shrink-0">
+                <span className="velvet-btn px-4 py-2.5 text-xs rounded-xl">
+                  <Headphones className="w-4 h-4" />
+                  <span>Создать</span>
+                  <ArrowRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
+                </span>
+              </div>
+            </button>
 
             {/* 3 Interactive Action Cards */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -797,7 +1086,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 <div className="absolute inset-0 bg-gradient-to-t from-[#14161B] via-[#14161B]/75 to-transparent" />
                 <div className="relative z-10 flex items-center justify-between">
                   <div className="w-11 h-11 rounded-2xl velvet-gradient flex items-center justify-center shadow-md">
-                    <Film className="w-5 h-5 text-white" />
+                    <Film className="w-5 h-5" />
                   </div>
                   <span className="px-2 py-0.5 rounded-lg text-[10px] font-medium bg-black/50 border border-white/10 text-zinc-300">
                     {createIsPublic ? "🌐 Открытая" : "🔒 Закрытая"}
@@ -806,10 +1095,10 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 <div className="relative z-10 mt-6">
                   <div className="text-base font-bold text-white flex items-center justify-between">
                     <span>Создать Кинозал</span>
-                    <ArrowRight className="w-4 h-4 text-[#FF6B4A] group-hover:translate-x-1 transition-transform" />
+                    <ArrowRight className="w-4 h-4 accent-text group-hover:translate-x-1 transition-transform" />
                   </div>
                   <p className="text-xs text-zinc-400 mt-1">
-                    YouTube, VK, Zona, LordFilm, HLS и экран
+                    YouTube API Sync, VK, Zona, LordFilm, HLS и экран
                   </p>
                 </div>
               </button>
@@ -833,8 +1122,8 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-[#14161B] via-[#14161B]/75 to-transparent" />
                 <div className="relative z-10 flex items-center justify-between">
-                  <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#F5A623] to-[#FF6B4A] flex items-center justify-center shadow-md">
-                    <Music className="w-5 h-5 text-white" />
+                  <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#F5A623] to-[#FF6B4A] flex items-center justify-center shadow-md text-white">
+                    <Music className="w-5 h-5" />
                   </div>
                   <span className="px-2 py-0.5 rounded-lg text-[10px] font-medium bg-black/50 border border-white/10 text-zinc-300">
                     {createIsPublic ? "🌐 Открытая" : "🔒 Закрытая"}
@@ -846,7 +1135,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     <ArrowRight className="w-4 h-4 text-[#F5A623] group-hover:translate-x-1 transition-transform" />
                   </div>
                   <p className="text-xs text-zinc-400 mt-1">
-                    Плейлисты до 50 треков и живой визуализатор
+                    Spotify, VK, YouTube, Яндекс и поиск песен по названию
                   </p>
                 </div>
               </button>
@@ -856,7 +1145,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 type="button"
                 onClick={() => setJoinOpen((v) => !v)}
                 className={`group glass-card-interactive rounded-3xl p-5 text-left flex flex-col justify-between min-h-[168px] relative overflow-hidden ${
-                  joinOpen ? "border-[#FF4D4D]/55" : ""
+                  joinOpen ? "glow-border" : ""
                 }`}
               >
                 <div className="relative z-10 w-11 h-11 rounded-2xl bg-white/[0.07] border border-white/10 flex items-center justify-center text-zinc-200 group-hover:text-white transition-colors">
@@ -887,33 +1176,31 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   type="text"
                   value={joinCode}
                   onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
-                  placeholder="Код комнаты (например, KINO-4821)"
+                  placeholder="Код комнаты (например, SYNC-4821)"
                   className="glass-input font-mono text-sm uppercase tracking-wider flex-1"
                   autoFocus
                 />
-                <div className="flex items-center gap-1.5 p-1 rounded-2xl bg-[#0C0D10] border border-white/[0.08] shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setJoinMode("video")}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-medium transition-colors ${
-                      joinMode === "video"
-                        ? "bg-[#FF4D4D]/25 text-white"
-                        : "text-zinc-400 hover:text-white"
-                    }`}
-                  >
-                    Видео
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setJoinMode("music")}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-medium transition-colors ${
-                      joinMode === "music"
-                        ? "bg-[#F5A623]/25 text-white"
-                        : "text-zinc-400 hover:text-white"
-                    }`}
-                  >
-                    Музыка
-                  </button>
+                <div className="flex items-center gap-1 p-1 rounded-2xl bg-[#0B0D12] border border-white/[0.08] shrink-0">
+                  {(
+                    [
+                      { id: "lounge", label: "Общая" },
+                      { id: "video", label: "Видео" },
+                      { id: "music", label: "Музыка" },
+                    ] as const
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setJoinMode(m.id)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-medium transition-colors ${
+                        joinMode === m.id
+                          ? "accent-pill-active"
+                          : "text-zinc-400 hover:text-white"
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
                 </div>
                 <button
                   type="submit"
@@ -926,7 +1213,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               </form>
             )}
 
-            {/* 🎲 Кино-рулетка: что посмотреть? */}
+            {/* 🎲 Кино-рулетка */}
             <section className="glass-card rounded-3xl p-5 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
@@ -958,7 +1245,6 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 </button>
               </div>
 
-              {/* Genre / Mood Pills */}
               <div className="flex items-center gap-1.5 flex-wrap">
                 {ROULETTE_GENRES.map((genre) => {
                   const active = genre === rouletteGenre;
@@ -969,8 +1255,8 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                       onClick={() => setRouletteGenre(genre)}
                       className={`px-3 py-1 rounded-full text-xs font-medium border transition-colors ${
                         active
-                          ? "bg-[#FF4D4D]/20 border-[#FF4D4D]/50 text-white"
-                          : "bg-[#101217] border-white/[0.07] text-zinc-400 hover:text-zinc-200 hover:border-white/15"
+                          ? "accent-pill-active"
+                          : "bg-[#0F1219] border-white/[0.07] text-zinc-400 hover:text-zinc-200 hover:border-white/15"
                       }`}
                     >
                       {genre}
@@ -979,13 +1265,12 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 })}
               </div>
 
-              {/* Roulette Result Card */}
               {roulettePick && (
                 <div
-                  className={`rounded-2xl p-4 bg-[#101217] border transition-all duration-200 ${
+                  className={`rounded-2xl p-4 bg-[#0F1219] border transition-all duration-200 ${
                     rouletteSpinning
                       ? "border-[#F5A623]/50 opacity-80"
-                      : "border-[#FF4D4D]/40 shadow-md"
+                      : "glow-border"
                   }`}
                 >
                   <div className="flex items-start justify-between gap-3 flex-wrap">
@@ -1061,12 +1346,16 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                         <div className="flex items-center gap-2.5 min-w-0">
                           <div
                             className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                              room.mode === "video"
+                              room.mode === "lounge"
+                                ? "accent-pill"
+                                : room.mode === "video"
                                 ? "bg-[#FF4D4D]/20 text-[#FF6B4A]"
                                 : "bg-[#F5A623]/20 text-[#F5A623]"
                             }`}
                           >
-                            {room.mode === "video" ? (
+                            {room.mode === "lounge" ? (
+                              <Layers className="w-4 h-4" />
+                            ) : room.mode === "video" ? (
                               <Film className="w-4 h-4" />
                             ) : (
                               <Music className="w-4 h-4" />
@@ -1077,7 +1366,11 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                               {room.room_id}
                             </div>
                             <div className="text-[11px] text-zinc-400">
-                              {room.mode === "video" ? "Кинозал" : "Музыка"}
+                              {room.mode === "lounge"
+                                ? "Общая комната"
+                                : room.mode === "video"
+                                ? "Кинозал"
+                                : "Музыка"}
                             </div>
                           </div>
                         </div>
@@ -1089,7 +1382,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                       </div>
 
                       {room.current_title && (
-                        <div className="text-xs text-zinc-300 truncate bg-[#101217] rounded-xl px-2.5 py-1.5 border border-white/[0.06]">
+                        <div className="text-xs text-zinc-300 truncate bg-[#0F1219] rounded-xl px-2.5 py-1.5 border border-white/[0.06]">
                           ▶ {room.current_title}
                         </div>
                       )}
@@ -1106,7 +1399,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                         }
                         className="velvet-btn w-full py-2 text-xs rounded-xl"
                       >
-                        <Play className="w-3.5 h-3.5 fill-white" />
+                        <Play className="w-3.5 h-3.5 fill-current" />
                         <span>Подключиться</span>
                       </button>
                     </div>
@@ -1117,7 +1410,100 @@ export const MainMenu: React.FC<MainMenuProps> = ({
           </div>
         )}
 
-        {/* TAB 2: CINEMA LAUNCH */}
+        {/* TAB 2: ALL-IN-ONE LOUNGE LAUNCH */}
+        {activeTab === "lounge" && (
+          <div
+            key="lounge"
+            className="space-y-6 animate-fade-slide-up max-w-4xl mx-auto"
+          >
+            <div className="relative rounded-3xl overflow-hidden border border-white/10 shadow-lg p-7 bg-gradient-to-br from-[#1D2130] via-[#141722] to-[#0E1018]">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold accent-pill mb-3">
+                <Layers className="w-3.5 h-3.5" />
+                <span>All-in-One · Как в Discord</span>
+              </span>
+              <h2 className="text-2xl sm:text-3xl font-bold text-white">
+                Общая комната (Всё в одном)
+              </h2>
+              <p className="text-xs sm:text-sm text-zinc-300 mt-1.5 max-w-2xl leading-relaxed">
+                Голосовой чат, 60 FPS демонстрация экрана, синхронный кинозал и
+                музыкальный бот с плейлистами в одном пространстве. Переключайте
+                сцены в шапке без потери музыки!
+              </p>
+            </div>
+
+            <div className="glass-card rounded-3xl p-6 space-y-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                    Код общей комнаты
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={loungeCode}
+                      onChange={(e) => setLoungeCode(e.target.value.toUpperCase())}
+                      className="glass-input font-mono text-sm tracking-wider uppercase"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setLoungeCode(generateRoomCode("lounge"))}
+                      className="glass-btn p-2.5 shrink-0"
+                      title="Новый код"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                    Активный сервер
+                  </label>
+                  <div className="glass-input flex items-center justify-between gap-2 text-xs font-mono text-zinc-300">
+                    <span className="truncate">{activeWsUrl}</span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("settings")}
+                      className="accent-text hover:underline shrink-0"
+                    >
+                      Изменить
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {renderPrivacyToggle()}
+
+              <button
+                type="button"
+                disabled={connecting || serverBusy}
+                onClick={() =>
+                  void ensureServerAndConnect(
+                    loungeCode,
+                    "lounge",
+                    createIsPublic
+                  )
+                }
+                className="velvet-btn w-full sm:w-auto px-7 py-3.5 text-sm rounded-2xl"
+              >
+                {connecting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Запуск...</span>
+                  </>
+                ) : (
+                  <>
+                    <Layers className="w-4 h-4" />
+                    <span>Запустить Общую комнату</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3: CINEMA LAUNCH */}
         {activeTab === "cinema" && (
           <div
             key="cinema"
@@ -1129,9 +1515,9 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 alt="Кинозал"
                 className="w-full h-full object-cover"
               />
-              <div className="absolute inset-0 bg-gradient-to-t from-[#0C0D10] via-[#0C0D10]/55 to-transparent" />
+              <div className="absolute inset-0 bg-gradient-to-t from-[#0B0D12] via-[#0B0D12]/55 to-transparent" />
               <div className="absolute bottom-5 left-6 right-6">
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#FF4D4D]/25 border border-[#FF4D4D]/45 text-red-100 mb-2">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold accent-pill mb-2">
                   <Film className="w-3.5 h-3.5" />
                   <span>Синхронный кинотеатр</span>
                 </span>
@@ -1139,8 +1525,8 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   Кинозал VelvetSync
                 </h2>
                 <p className="text-xs sm:text-sm text-zinc-300 mt-1">
-                  YouTube, VK Видео, встроенный кино-браузер для Zona/LordFilm и
-                  демонстрация экрана в 60 FPS.
+                  YouTube IFrame API Sync, VK Видео, встроенный кино-браузер для
+                  Zona/LordFilm и демонстрация экрана в 60 FPS.
                 </p>
               </div>
             </div>
@@ -1178,7 +1564,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     <button
                       type="button"
                       onClick={() => setActiveTab("settings")}
-                      className="text-[#FF6B4A] hover:underline shrink-0"
+                      className="accent-text hover:underline shrink-0"
                     >
                       Изменить
                     </button>
@@ -1217,7 +1603,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
           </div>
         )}
 
-        {/* TAB 3: MUSIC LAUNCH */}
+        {/* TAB 4: MUSIC LAUNCH */}
         {activeTab === "music" && (
           <div
             key="music"
@@ -1229,7 +1615,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 alt="Музыкальная комната"
                 className="w-full h-full object-cover"
               />
-              <div className="absolute inset-0 bg-gradient-to-t from-[#0C0D10] via-[#0C0D10]/55 to-transparent" />
+              <div className="absolute inset-0 bg-gradient-to-t from-[#0B0D12] via-[#0B0D12]/55 to-transparent" />
               <div className="absolute bottom-5 left-6 right-6">
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#F5A623]/25 border border-[#F5A623]/45 text-amber-100 mb-2">
                   <Music className="w-3.5 h-3.5" />
@@ -1239,8 +1625,8 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   Музыкальная комната
                 </h2>
                 <p className="text-xs sm:text-sm text-zinc-300 mt-1">
-                  Общий плейлист до 50 треков, синхронный бит, живой
-                  визуализатор и индивидуальная громкость.
+                  Общий плейлист до 50 треков (Spotify, VK, YouTube, Яндекс),
+                  поиск песен по названию и живой визуализатор.
                 </p>
               </div>
             </div>
@@ -1317,14 +1703,26 @@ export const MainMenu: React.FC<MainMenuProps> = ({
           </div>
         )}
 
-        {/* TAB 4: MINI-GAME */}
+        {/* TAB 5: FRIENDS & DM */}
+        {activeTab === "friends" && (
+          <div key="friends" className="h-full">
+            <FriendsPanel
+              session={session}
+              serverWsUrl={activeWsUrl}
+              onJoinRoom={ensureServerAndConnect}
+              onIncomingCountChange={setIncomingFriendsCount}
+            />
+          </div>
+        )}
+
+        {/* TAB 6: MINI-GAMES */}
         {activeTab === "game" && (
           <div key="game" className="py-2">
             <MiniGame />
           </div>
         )}
 
-        {/* TAB 5: PROFILE & SERVER */}
+        {/* TAB 7: PROFILE & SERVER */}
         {activeTab === "settings" && (
           <div
             key="settings"
@@ -1333,27 +1731,76 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             <div>
               <h2 className="text-xl font-bold text-white">Профиль и Сервер</h2>
               <p className="text-xs text-zinc-400 mt-0.5">
-                Управляйте аккаунтом, встроенным Rust-сервером или подключением к
-                облаку
+                Фото профиля, статус, оформление приложения, оценки фильмов и
+                настройки сервера
               </p>
             </div>
 
-            {/* User Profile Card */}
-            <div className="glass-card rounded-3xl p-5 space-y-4">
+            {/* User Profile & Photo Upload Card */}
+            <div className="glass-card rounded-3xl p-5 space-y-5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="flex items-center gap-3.5">
-                  <div
-                    className="w-14 h-14 rounded-2xl flex items-center justify-center text-lg font-bold text-white shadow-md shrink-0"
+                <div className="flex items-center gap-4">
+                  {/* Clickable Photo Avatar */}
+                  <button
+                    type="button"
+                    onClick={() => avatarFileInputRef.current?.click()}
+                    className="relative group w-16 h-16 rounded-2xl overflow-hidden flex items-center justify-center text-lg font-bold text-white shadow-lg shrink-0 ring-2 ring-white/15 hover:ring-[var(--accent-1)] transition-all"
                     style={{ background: avatarGradient }}
+                    title="Нажмите, чтобы загрузить фото профиля"
                   >
-                    {initials}
-                  </div>
-                  <div>
-                    <div className="text-base font-bold text-white">
-                      {session.user.display_name}
+                    {session.user.avatar_url ? (
+                      <img
+                        src={session.user.avatar_url}
+                        alt={session.user.display_name}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      initials
+                    )}
+                    <div className="absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                      <Camera className="w-5 h-5 text-white" />
+                    </div>
+                  </button>
+                  <input
+                    ref={avatarFileInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => void handleAvatarFileChange(e)}
+                    className="hidden"
+                  />
+
+                  <div className="min-w-0">
+                    <div className="text-base font-bold text-white flex items-center gap-2">
+                      <span className="truncate">{session.user.display_name}</span>
+                      {savingProfile && (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin accent-text shrink-0" />
+                      )}
                     </div>
                     <div className="text-xs text-zinc-400">
                       @{session.user.username}
+                    </div>
+                    <div className="flex items-center gap-2 mt-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => avatarFileInputRef.current?.click()}
+                        className="glass-btn px-3 py-1 text-[11px] rounded-xl"
+                      >
+                        <Camera className="w-3.5 h-3.5 accent-text" />
+                        <span>Загрузить фото</span>
+                      </button>
+                      {session.user.avatar_url && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await persistProfilePatch({ avatar_url: null });
+                            pushToast("Фото профиля удалено", "info");
+                          }}
+                          className="glass-btn px-2.5 py-1 text-[11px] rounded-xl text-zinc-400 hover:text-red-300"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Убрать фото</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1361,14 +1808,14 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 <button
                   type="button"
                   onClick={onLogout}
-                  className="glass-btn px-4 py-2 text-xs text-red-300 border-[#FF4D4D]/30 hover:bg-[#FF4D4D]/20"
+                  className="glass-btn px-4 py-2 text-xs text-red-300 border-[#FF4D4D]/30 hover:bg-[#FF4D4D]/20 self-start sm:self-center"
                 >
                   <LogOut className="w-3.5 h-3.5" />
                   <span>Выйти из аккаунта</span>
                 </button>
               </div>
 
-              <div className="pt-3 border-t border-white/[0.07] grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+              <div className="pt-4 border-t border-white/[0.07] grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-[11px] text-zinc-400 mb-1.5">
                     Отображаемое имя
@@ -1383,9 +1830,9 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     />
                     <button
                       type="button"
-                      onClick={() => {
-                        handleSaveProfile(editName);
-                        pushToast("Профиль обновлён", "success");
+                      onClick={async () => {
+                        await persistProfilePatch({ display_name: editName });
+                        pushToast("Имя сохранено", "success");
                       }}
                       className="glass-btn px-3 py-2 text-xs rounded-xl shrink-0"
                     >
@@ -1395,29 +1842,190 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-zinc-400 mb-2">
-                    Цвет аватара
+                  <label className="block text-[11px] text-zinc-400 mb-1.5">
+                    Статус (виден друзьям и в комнате)
                   </label>
-                  <div className="flex items-center gap-2">
-                    {AVATAR_SWATCHES.map((sw) => {
-                      const active = sw.color === session.user.avatar_color;
-                      return (
-                        <button
-                          key={sw.color}
-                          type="button"
-                          onClick={() => handleSaveProfile(undefined, sw.color)}
-                          className={`w-6 h-6 rounded-full transition-transform ${
-                            active
-                              ? "scale-115 ring-2 ring-white ring-offset-2 ring-offset-[#1A1D24]"
-                              : "opacity-75 hover:opacity-100 hover:scale-110"
-                          }`}
-                          style={{ background: sw.gradient }}
-                        />
-                      );
-                    })}
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={editStatus}
+                      onChange={(e) => setEditStatus(e.target.value)}
+                      placeholder="Смотрю сериалы 🍿"
+                      maxLength={60}
+                      className="glass-input py-2 px-3 text-xs rounded-xl"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await persistProfilePatch({
+                          status_text: editStatus.trim() || null,
+                        });
+                        pushToast("Статус обновлён", "success");
+                      }}
+                      className="glass-btn px-3 py-2 text-xs rounded-xl shrink-0"
+                    >
+                      Сохранить
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
+                    {STATUS_SUGGESTIONS.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={async () => {
+                          setEditStatus(s);
+                          await persistProfilePatch({ status_text: s });
+                          pushToast("Статус обновлён", "success");
+                        }}
+                        className="px-2 py-0.5 rounded-lg text-[10px] bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.07] text-zinc-300 transition-colors"
+                      >
+                        {s}
+                      </button>
+                    ))}
                   </div>
                 </div>
               </div>
+
+              {/* Avatar Color Swatches */}
+              <div className="pt-3 border-t border-white/[0.07] flex items-center justify-between gap-3 flex-wrap">
+                <span className="text-[11px] text-zinc-400">
+                  Цвет фона аватара (если нет фото)
+                </span>
+                <div className="flex items-center gap-2">
+                  {AVATAR_SWATCHES.map((sw) => {
+                    const active = sw.color === session.user.avatar_color;
+                    return (
+                      <button
+                        key={sw.color}
+                        type="button"
+                        onClick={() =>
+                          void persistProfilePatch({ avatar_color: sw.color })
+                        }
+                        className={`w-6 h-6 rounded-full transition-transform ${
+                          active
+                            ? "scale-115 ring-2 ring-white ring-offset-2 ring-offset-[#1A1D26]"
+                            : "opacity-75 hover:opacity-100 hover:scale-110"
+                        }`}
+                        style={{ background: sw.gradient }}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Theme Selector Card */}
+            <div className="glass-card rounded-3xl p-5 space-y-4">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl accent-pill flex items-center justify-center shrink-0">
+                  <Palette className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-white">
+                    Оформление приложения
+                  </h3>
+                  <p className="text-[11px] text-zinc-400">
+                    Переключайте цветовую палитру интерфейса в реальном времени
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                {THEME_OPTIONS.map((t) => {
+                  const active = themePreset === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => {
+                        setThemePreset(t.id);
+                        pushToast(`Тема «${t.name}» применена`, "success");
+                      }}
+                      className={`group rounded-2xl p-3 text-left border transition-all duration-150 ${
+                        active
+                          ? "glow-border bg-white/[0.07]"
+                          : "bg-[#0F1219] border-white/[0.08] hover:border-white/20 hover:bg-white/[0.04]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between mb-2.5">
+                        <div
+                          className="w-9 h-9 rounded-xl shadow-md border border-white/20"
+                          style={{
+                            background: `linear-gradient(135deg, ${t.c1} 0%, ${t.c2} 100%)`,
+                          }}
+                        />
+                        {active && (
+                          <span className="w-5 h-5 rounded-full velvet-gradient flex items-center justify-center">
+                            <Check className="w-3 h-3" />
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs font-bold text-white leading-tight">
+                        {t.name}
+                      </div>
+                      <div className="text-[10px] text-zinc-400 mt-0.5">
+                        {t.subtitle}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Personal Movie Ratings Card */}
+            <div className="glass-card rounded-3xl p-5 space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-[#F5A623]/15 border border-[#F5A623]/30 text-[#F5A623] flex items-center justify-center shrink-0">
+                    <Star className="w-4 h-4 fill-[#F5A623]" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-white">
+                      Мои оценки фильмов
+                    </h3>
+                    <p className="text-[11px] text-zinc-400">
+                      История фильмов и видео, которые вы оценили в комнатах
+                    </p>
+                  </div>
+                </div>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono bg-white/5 text-zinc-400">
+                  {personalRatings.length}
+                </span>
+              </div>
+
+              {personalRatings.length === 0 ? (
+                <div className="rounded-2xl p-5 bg-[#0F1219] border border-white/[0.06] text-center text-xs text-zinc-500">
+                  Вы ещё не оценивали фильмы. Нажмите «⭐ Оценить» в плеере во
+                  время просмотра!
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-64 overflow-y-auto pr-1">
+                  {personalRatings.map((r) => (
+                    <div
+                      key={r.id}
+                      className="rounded-2xl p-3 bg-[#0F1219] border border-white/[0.07] flex flex-col justify-between gap-1.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="text-xs font-semibold text-white line-clamp-2">
+                          {r.title}
+                        </div>
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#F5A623]/15 border border-[#F5A623]/30 text-[11px] font-mono font-bold text-[#F5A623] shrink-0">
+                          <Star className="w-3 h-3 fill-[#F5A623]" />
+                          {r.score}/10
+                        </span>
+                      </div>
+                      {r.comment && (
+                        <p className="text-[11px] text-zinc-400 leading-snug">
+                          «{r.comment}»
+                        </p>
+                      )}
+                      <div className="text-[10px] text-zinc-500 font-mono">
+                        {new Date(r.ratedAt).toLocaleDateString("ru-RU")}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Local Rust Server vs Cloud Hosting Card */}
@@ -1426,7 +2034,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               <div className="glass-card rounded-3xl p-5 space-y-4">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5">
-                    <div className="w-9 h-9 rounded-xl bg-[#FF4D4D]/15 text-[#FF6B4A] flex items-center justify-center">
+                    <div className="w-9 h-9 rounded-xl accent-pill flex items-center justify-center">
                       <Server className="w-4 h-4" />
                     </div>
                     <div>
@@ -1497,7 +2105,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                           key={addr}
                           type="button"
                           onClick={() => void handleCopy(addr)}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-mono bg-[#101217] border border-white/10 hover:border-[#FF4D4D]/50 text-[#FF8066] transition-colors"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-mono bg-[#0F1219] border border-white/10 hover:border-[var(--accent-border)] accent-text transition-colors"
                         >
                           <span>{addr}</span>
                           {copiedText === addr ? (
@@ -1538,7 +2146,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                       type="text"
                       value={serverUrlDraft}
                       onChange={(e) => setServerUrlDraft(e.target.value)}
-                      placeholder="wss://velvetsync.onrender.com/ws"
+                      placeholder="wss://velvetsync-server.onrender.com/ws"
                       className="glass-input pl-9 py-2 text-xs font-mono"
                     />
                   </div>
@@ -1571,19 +2179,19 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             {/* App Auto-Updater Card */}
             <div className="glass-card rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-[#FF4D4D]/15 border border-[#FF4D4D]/30 text-[#FF6B4A] flex items-center justify-center shrink-0">
+                <div className="w-10 h-10 rounded-xl accent-pill flex items-center justify-center shrink-0">
                   <Download className="w-4 h-4" />
                 </div>
                 <div>
                   <div className="text-sm font-semibold text-white flex items-center gap-2">
                     <span>Обновления приложения</span>
-                    <span className="px-2 py-0.5 rounded-lg text-[11px] font-mono bg-[#101217] border border-white/[0.08] text-zinc-300">
-                      v{updateInfo?.current_version || "0.5.0"}
+                    <span className="px-2 py-0.5 rounded-lg text-[11px] font-mono bg-[#0F1219] border border-white/[0.08] text-zinc-300">
+                      v{updateInfo?.current_version || "0.6.0"}
                     </span>
                   </div>
                   <div className="text-xs text-zinc-400 mt-0.5">
                     {updateInfo?.has_update ? (
-                      <span className="text-[#FF8066] font-medium">
+                      <span className="accent-text font-medium">
                         Доступна v{updateInfo.latest_version}
                       </span>
                     ) : updateCheckedOnce ? (

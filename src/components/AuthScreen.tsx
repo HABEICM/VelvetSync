@@ -23,6 +23,8 @@ export interface AuthUser {
   username: string;
   display_name: string;
   avatar_color: string;
+  avatar_url?: string | null;
+  status_text?: string | null;
   created_at_ms: number;
 }
 
@@ -236,7 +238,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
             )}
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-white">
-            Velvet<span className="text-[#FF4D4D]">Sync</span>
+            Velvet<span className="accent-solid-text">Sync</span>
           </h1>
           <p className="text-xs text-zinc-400 mt-1">
             Войдите или создайте аккаунт для совместного просмотра

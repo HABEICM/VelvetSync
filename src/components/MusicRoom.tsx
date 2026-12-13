@@ -279,9 +279,12 @@ export const MusicRoom: React.FC = () => {
       const gap = 4;
       const barWidth = (width - gap * (barCount - 1)) / barCount;
 
+      const style = getComputedStyle(document.documentElement);
+      const c1 = style.getPropertyValue("--accent-1").trim() || "#FF4D4D";
+      const c2 = style.getPropertyValue("--accent-2").trim() || "#FF6B4A";
       const grad = ctx.createLinearGradient(0, height, width, 0);
-      grad.addColorStop(0, "#FF4D4D");
-      grad.addColorStop(0.55, "#FF6B4A");
+      grad.addColorStop(0, c1);
+      grad.addColorStop(0.55, c2);
       grad.addColorStop(1, "#F5A623");
       ctx.fillStyle = grad;
 
@@ -480,7 +483,7 @@ export const MusicRoom: React.FC = () => {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Трек или целый плейлист (YouTube, Spotify, VK, Яндекс Музыка, SoundCloud)..."
+            placeholder="Ссылка на плейлист (Spotify, VK, YouTube, Яндекс) или название песни..."
             className="glass-input pl-10 pr-3 py-2 text-xs sm:text-sm rounded-xl"
           />
         </div>
@@ -685,7 +688,7 @@ export const MusicRoom: React.FC = () => {
                   onClick={() => setShuffle((s) => !s)}
                   className={`p-2 rounded-xl border transition-colors ${
                     shuffle
-                      ? "bg-[#FF4D4D]/20 border-[#FF4D4D]/45 text-[#FF8585]"
+                      ? "accent-pill-active"
                       : "bg-white/[0.04] border-transparent text-zinc-400 hover:text-white hover:bg-white/[0.08]"
                   }`}
                   title={shuffle ? "Перемешивание вкл." : "Перемешивание выкл."}
@@ -715,7 +718,7 @@ export const MusicRoom: React.FC = () => {
                   ) : media.is_playing ? (
                     <Pause className="w-5 h-5" />
                   ) : (
-                    <Play className="w-5 h-5 fill-white ml-0.5" />
+                    <Play className="w-5 h-5 fill-current ml-0.5" />
                   )}
                 </button>
 

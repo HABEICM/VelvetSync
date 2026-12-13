@@ -47,10 +47,10 @@ export const VoicePanel: React.FC = () => {
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/[0.06]">
         <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-300">
-          <Users className="w-3.5 h-3.5 text-[#FF6B4A]" />
+          <Users className="w-3.5 h-3.5 accent-text" />
           <span>Участники и голос</span>
         </div>
-        <span className="px-2 py-0.5 rounded-full text-[11px] font-mono bg-[#FF4D4D]/15 text-[#FF8585] border border-[#FF4D4D]/25">
+        <span className="px-2 py-0.5 rounded-full text-[11px] font-mono accent-pill">
           {peers.length}
         </span>
       </div>
@@ -79,7 +79,7 @@ export const VoicePanel: React.FC = () => {
                   : "hover:bg-white/[0.06] cursor-context-menu"
               }`}
             >
-              {/* Avatar with speaking ring */}
+              {/* Avatar with speaking ring & optional photo */}
               <div
                 className={`relative w-8 h-8 rounded-full flex items-center justify-center text-[11px] font-bold text-white shrink-0 transition-shadow ${
                   peer.speaking
@@ -88,29 +88,43 @@ export const VoicePanel: React.FC = () => {
                 }`}
                 style={{ backgroundColor: peer.avatar_color || "#FF4D4D" }}
               >
-                {initials}
+                {peer.avatar_url ? (
+                  <img
+                    src={peer.avatar_url}
+                    alt={peer.nickname}
+                    className="w-full h-full object-cover rounded-full"
+                  />
+                ) : (
+                  initials
+                )}
                 {peer.speaking && (
                   <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#22C55E] ring-2 ring-[#14161B]" />
                 )}
               </div>
 
-              {/* Name & badges */}
+              {/* Name, custom status & badges */}
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5">
                   <span className="text-xs font-medium text-zinc-100 truncate">
                     {peer.nickname}
                   </span>
                   {isSelf && (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-white/10 text-zinc-300">
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-white/10 text-zinc-300 shrink-0">
                       Вы
                     </span>
                   )}
                 </div>
 
+                {peer.status_text && (
+                  <div className="text-[10px] text-zinc-400 truncate leading-tight mt-0.5">
+                    {peer.status_text}
+                  </div>
+                )}
+
                 {(peer.screen_sharing || showVolumePill) && (
                   <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
                     {peer.screen_sharing && (
-                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-bold tracking-wide bg-[#FF4D4D]/20 text-[#FF8585] border border-[#FF4D4D]/35">
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-bold tracking-wide accent-pill">
                         <Monitor className="w-2.5 h-2.5" />
                         ЭКРАН
                       </span>
@@ -164,7 +178,7 @@ export const VoicePanel: React.FC = () => {
                   <button
                     type="button"
                     onClick={(e) => openMenuForPeer(e, peer)}
-                    className="p-1 rounded-lg text-zinc-400 opacity-60 group-hover:opacity-100 hover:text-white hover:bg-white/10 transition-all"
+                    className="p-1 rounded-lg text-zinc-400 opacity-65 group-hover:opacity-100 hover:text-white hover:bg-white/10 transition-all"
                     title="Настроить громкость"
                     aria-label={`Громкость ${peer.nickname}`}
                   >

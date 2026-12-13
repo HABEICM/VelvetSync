@@ -8,11 +8,22 @@ const ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
   { urls: "stun:stun.cloudflare.com:3478" },
+  {
+    urls: [
+      "turn:openrelay.metered.ca:80",
+      "turn:openrelay.metered.ca:443",
+      "turn:openrelay.metered.ca:443?transport=tcp",
+      "turns:openrelay.metered.ca:443?transport=tcp",
+    ],
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
 ];
 
+const MAX_ICE_RESTART_RETRIES = 2;
 const SPEAKING_RMS_THRESHOLD = 0.02;
 const SPEAKING_HOLD_MS = 280;
-const SPEAKING_POLL_MS = 80;
+const SPEAKING_POLL_MS = 60;
 
 interface RemoteVoicePipeline {
   streamId: string;
@@ -28,8 +39,10 @@ interface PeerConnectionEntry {
   pc: RTCPeerConnection;
   polite: boolean;
   makingOffer: boolean;
+  needsNegotiation: boolean;
   ignoreOffer: boolean;
   isSettingRemoteAnswerPending: boolean;
+  iceRestartCount: number;
   pendingIce: RTCIceCandidateInit[];
   micSender: RTCRtpSender | null;
   screenSenders: RTCRtpSender[];
@@ -39,6 +52,7 @@ interface PeerConnectionEntry {
 
 export interface UseWebRTCReturn {
   voiceActive: boolean;
+  localMicLevel: number;
   startVoice: () => Promise<void>;
   stopVoice: () => void;
   toggleMic: () => void;
@@ -50,7 +64,7 @@ export interface UseWebRTCReturn {
   stopScreenShare: () => void;
   audioDevices: MediaDeviceInfo[];
   speakerDevices: MediaDeviceInfo[];
-  refreshAudioDevices: () => Promise<void>;
+  refreshAudioDevices: (requestPermission?: boolean) => Promise<void>;
 }
 
 type SinkableAudioContext = AudioContext & {
@@ -64,6 +78,32 @@ type SinkableAudioElement = HTMLAudioElement & {
 function getPeerNickname(peerId: string): string {
   const peer = useRoomStore.getState().peers.find((p) => p.peer_id === peerId);
   return peer?.nickname || peerId;
+}
+
+function filterAudioDevices(
+  devices: MediaDeviceInfo[],
+  kind: "audioinput" | "audiooutput"
+): MediaDeviceInfo[] {
+  const byKind = devices.filter((d) => d.kind === kind);
+  const realDevices = byKind.filter(
+    (d) =>
+      d.deviceId &&
+      d.deviceId !== "default" &&
+      d.deviceId !== "communications"
+  );
+  const source =
+    realDevices.length > 0
+      ? realDevices
+      : byKind.filter((d) => d.deviceId !== "communications");
+  const seen = new Set<string>();
+  const result: MediaDeviceInfo[] = [];
+  for (const d of source) {
+    const key = d.deviceId || `${d.kind}:${d.label}:${result.length}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(d);
+  }
+  return result;
 }
 
 async function applyScreenVideoEncoding(
@@ -85,6 +125,7 @@ async function applyScreenVideoEncoding(
 
 export function useWebRTC(): UseWebRTCReturn {
   const connected = useRoomStore((s) => s.connected);
+  const roomId = useRoomStore((s) => s.roomId);
   const selfPeerId = useRoomStore((s) => s.selfPeerId);
   const peers = useRoomStore((s) => s.peers);
 
@@ -96,6 +137,7 @@ export function useWebRTC(): UseWebRTCReturn {
   const selectedSpeakerId = useSettingsStore((s) => s.selectedSpeakerId);
 
   const [voiceActive, setVoiceActive] = useState(false);
+  const [localMicLevel, setLocalMicLevel] = useState(0);
   const [screenSharing, setScreenSharing] = useState(false);
   const [localScreenStream, setLocalScreenStream] =
     useState<MediaStream | null>(null);
@@ -106,6 +148,7 @@ export function useWebRTC(): UseWebRTCReturn {
   const [speakerDevices, setSpeakerDevices] = useState<MediaDeviceInfo[]>([]);
 
   const peersMapRef = useRef<Map<string, PeerConnectionEntry>>(new Map());
+  const prevRoomIdRef = useRef<string>("");
   const audioCtxRef = useRef<AudioContext | null>(null);
   const localMicStreamRef = useRef<MediaStream | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
@@ -118,6 +161,7 @@ export function useWebRTC(): UseWebRTCReturn {
     null
   );
   const speakingStateRef = useRef(false);
+  const micLevelRef = useRef(0);
   const lastSpokeAtRef = useRef(0);
   const screenSharingRef = useRef(false);
 
@@ -174,6 +218,30 @@ export function useWebRTC(): UseWebRTCReturn {
     applySpeakerSink(selectedSpeakerId);
   }, [selectedSpeakerId, applySpeakerSink]);
 
+  // Global user gesture unlock: ensure Web AudioContext resumes if suspended
+  // and remote muted <audio> pump elements are playing in Chromium/WebView2.
+  useEffect(() => {
+    const unlockAudio = () => {
+      const ctx = audioCtxRef.current;
+      if (ctx && ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
+      for (const entry of peersMapRef.current.values()) {
+        const audioEl = entry.remoteVoice?.audioEl;
+        if (audioEl && audioEl.paused) {
+          audioEl.play().catch(() => {});
+        }
+      }
+    };
+
+    window.addEventListener("pointerdown", unlockAudio, { passive: true });
+    window.addEventListener("keydown", unlockAudio, { passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", unlockAudio);
+      window.removeEventListener("keydown", unlockAudio);
+    };
+  }, []);
+
   const broadcastVoiceState = useCallback(
     (overrides?: {
       muted?: boolean;
@@ -203,25 +271,23 @@ export function useWebRTC(): UseWebRTCReturn {
 
     const nickname = getPeerNickname(peerId);
     const isMuted =
-      settings.peerMuted[nickname] ?? settings.peerMuted[peerId] ?? false;
+      settings.peerMuted[peerId] ?? settings.peerMuted[nickname] ?? false;
     if (isMuted) return 0;
 
     const vol =
-      settings.peerVolumes[nickname] ?? settings.peerVolumes[peerId] ?? 100;
+      settings.peerVolumes[peerId] ?? settings.peerVolumes[nickname] ?? 100;
     return Math.min(2, Math.max(0, vol / 100));
   }, []);
 
   const updateAllRemoteGains = useCallback(() => {
     const ctx = audioCtxRef.current;
+    if (ctx && ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
     for (const [peerId, entry] of peersMapRef.current.entries()) {
       if (!entry.remoteVoice) continue;
       const targetGain = computeGainForPeer(peerId);
-      const gainParam = entry.remoteVoice.gainNode.gain;
-      if (ctx && ctx.state === "running") {
-        gainParam.setTargetAtTime(targetGain, ctx.currentTime, 0.015);
-      } else {
-        gainParam.value = targetGain;
-      }
+      entry.remoteVoice.gainNode.gain.value = targetGain;
     }
   }, [computeGainForPeer]);
 
@@ -236,6 +302,7 @@ export function useWebRTC(): UseWebRTCReturn {
     try {
       audioEl.pause();
       audioEl.srcObject = null;
+      audioEl.remove();
     } catch {
       // Ignore cleanup errors
     }
@@ -262,12 +329,17 @@ export function useWebRTC(): UseWebRTCReturn {
       const ctx = ensureAudioContext();
 
       // Chromium / WebView2 workaround: remote WebRTC MediaStreamAudioSourceNode
-      // only pumps audio frames if the stream is also attached to a muted <audio> element.
+      // only pumps audio frames reliably if the stream is also attached to a muted
+      // <audio> element mounted in the DOM.
       const audioEl = document.createElement("audio") as SinkableAudioElement;
       audioEl.srcObject = stream;
       audioEl.muted = true;
+      audioEl.volume = 0;
       audioEl.autoplay = true;
+      audioEl.style.display = "none";
       audioEl.setAttribute("playsinline", "true");
+      document.body.appendChild(audioEl);
+
       const sinkId = useSettingsStore.getState().selectedSpeakerId;
       if (sinkId && typeof audioEl.setSinkId === "function") {
         try {
@@ -321,6 +393,7 @@ export function useWebRTC(): UseWebRTCReturn {
         entry.pc.ontrack = null;
         entry.pc.onnegotiationneeded = null;
         entry.pc.oniceconnectionstatechange = null;
+        entry.pc.onsignalingstatechange = null;
         entry.pc.close();
       } catch {
         // Ignore close errors
@@ -350,8 +423,10 @@ export function useWebRTC(): UseWebRTCReturn {
         pc,
         polite,
         makingOffer: false,
+        needsNegotiation: false,
         ignoreOffer: false,
         isSettingRemoteAnswerPending: false,
+        iceRestartCount: 0,
         pendingIce: [],
         micSender: null,
         screenSenders: [],
@@ -360,6 +435,28 @@ export function useWebRTC(): UseWebRTCReturn {
       };
 
       peersMapRef.current.set(remotePeerId, entry);
+
+      const runNegotiation = async () => {
+        if (entry.makingOffer || pc.signalingState !== "stable") {
+          entry.needsNegotiation = true;
+          return;
+        }
+        try {
+          entry.makingOffer = true;
+          entry.needsNegotiation = false;
+          await pc.setLocalDescription();
+          if (pc.localDescription) {
+            roomSocket.sendRtcSignal(remotePeerId, "offer", {
+              type: pc.localDescription.type,
+              sdp: pc.localDescription.sdp,
+            });
+          }
+        } catch {
+          // Negotiation errors can happen during simultaneous teardown
+        } finally {
+          entry.makingOffer = false;
+        }
+      };
 
       // Keepalive data channel created by the offerer ensures negotiation runs
       // immediately even before either side enables mic/screen.
@@ -381,20 +478,17 @@ export function useWebRTC(): UseWebRTCReturn {
         }
       };
 
-      pc.onnegotiationneeded = async () => {
-        try {
-          entry.makingOffer = true;
-          await pc.setLocalDescription();
-          if (pc.localDescription) {
-            roomSocket.sendRtcSignal(remotePeerId, "offer", {
-              type: pc.localDescription.type,
-              sdp: pc.localDescription.sdp,
-            });
-          }
-        } catch {
-          // Negotiation errors can happen during simultaneous teardown
-        } finally {
-          entry.makingOffer = false;
+      pc.onnegotiationneeded = () => {
+        void runNegotiation();
+      };
+
+      pc.onsignalingstatechange = () => {
+        if (
+          pc.signalingState === "stable" &&
+          entry.needsNegotiation &&
+          !entry.makingOffer
+        ) {
+          void runNegotiation();
         }
       };
 
@@ -467,7 +561,16 @@ export function useWebRTC(): UseWebRTCReturn {
       };
 
       pc.oniceconnectionstatechange = () => {
-        if (pc.iceConnectionState === "failed") {
+        if (
+          pc.iceConnectionState === "connected" ||
+          pc.iceConnectionState === "completed"
+        ) {
+          entry.iceRestartCount = 0;
+        } else if (
+          pc.iceConnectionState === "failed" &&
+          entry.iceRestartCount < MAX_ICE_RESTART_RETRIES
+        ) {
+          entry.iceRestartCount += 1;
           try {
             pc.restartIce();
           } catch {
@@ -503,14 +606,24 @@ export function useWebRTC(): UseWebRTCReturn {
     [attachRemoteVoice, removeRemoteScreenStream, teardownRemoteVoice]
   );
 
-  // Sync PeerConnections with current room peers list
+  // Sync PeerConnections with current room peers list (with clean teardown on room switch)
   useEffect(() => {
     if (!connected || !selfPeerId) {
+      prevRoomIdRef.current = "";
       for (const peerId of Array.from(peersMapRef.current.keys())) {
         closePeerConnection(peerId);
       }
+      setRemoteScreenStreams({});
       return;
     }
+
+    if (prevRoomIdRef.current && prevRoomIdRef.current !== roomId) {
+      for (const peerId of Array.from(peersMapRef.current.keys())) {
+        closePeerConnection(peerId);
+      }
+      setRemoteScreenStreams({});
+    }
+    prevRoomIdRef.current = roomId;
 
     const activePeerIds = new Set(
       peers.filter((p) => p.peer_id !== selfPeerId).map((p) => p.peer_id)
@@ -523,9 +636,18 @@ export function useWebRTC(): UseWebRTCReturn {
       }
     }
 
-    // Create connections for new peers
+    // Create connections for new peers (attaching mic/screen tracks immediately if active)
     for (const peerId of activePeerIds) {
-      getOrCreatePeer(peerId);
+      const entry = getOrCreatePeer(peerId);
+      if (entry && localMicStreamRef.current && !entry.micSender) {
+        const audioTrack = localMicStreamRef.current.getAudioTracks()[0];
+        if (audioTrack) {
+          entry.micSender = entry.pc.addTrack(
+            audioTrack,
+            localMicStreamRef.current
+          );
+        }
+      }
     }
 
     // Keep nicknames up-to-date in remoteScreenStreams
@@ -541,7 +663,7 @@ export function useWebRTC(): UseWebRTCReturn {
       }
       return changed ? next : prev;
     });
-  }, [connected, selfPeerId, peers, closePeerConnection, getOrCreatePeer]);
+  }, [connected, roomId, selfPeerId, peers, closePeerConnection, getOrCreatePeer]);
 
   // Subscribe to incoming WebRTC signaling messages
   useEffect(() => {
@@ -638,6 +760,11 @@ export function useWebRTC(): UseWebRTCReturn {
     localSourceRef.current = null;
     localAnalyserRef.current = null;
 
+    if (micLevelRef.current !== 0) {
+      micLevelRef.current = 0;
+      setLocalMicLevel(0);
+    }
+
     if (speakingStateRef.current) {
       speakingStateRef.current = false;
       broadcastVoiceState({ speaking: false });
@@ -662,6 +789,10 @@ export function useWebRTC(): UseWebRTCReturn {
       speakingIntervalRef.current = setInterval(() => {
         const settings = useSettingsStore.getState();
         if (settings.micMuted || settings.deafened) {
+          if (micLevelRef.current !== 0) {
+            micLevelRef.current = 0;
+            setLocalMicLevel(0);
+          }
           if (speakingStateRef.current) {
             speakingStateRef.current = false;
             broadcastVoiceState({ speaking: false });
@@ -676,6 +807,21 @@ export function useWebRTC(): UseWebRTCReturn {
         }
         const rms = Math.sqrt(sumSq / data.length);
         const now = Date.now();
+
+        // Smooth live microphone level (0..100) for UI mic test meter
+        const rawLevel = Math.min(
+          100,
+          Math.round(Math.pow(Math.min(1, rms * 5), 0.75) * 100)
+        );
+        const prevLevel = micLevelRef.current;
+        const smoothedLevel =
+          rawLevel >= prevLevel
+            ? rawLevel
+            : Math.round(prevLevel * 0.65 + rawLevel * 0.35);
+        if (smoothedLevel !== prevLevel) {
+          micLevelRef.current = smoothedLevel;
+          setLocalMicLevel(smoothedLevel);
+        }
 
         if (rms >= SPEAKING_RMS_THRESHOLD) {
           lastSpokeAtRef.current = now;
@@ -719,12 +865,27 @@ export function useWebRTC(): UseWebRTCReturn {
     });
   }, []);
 
-  const refreshAudioDevices = useCallback(async () => {
+  const refreshAudioDevices = useCallback(async (requestPermission = false) => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
     try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      setAudioDevices(devices.filter((d) => d.kind === "audioinput"));
-      setSpeakerDevices(devices.filter((d) => d.kind === "audiooutput"));
+      let devices = await navigator.mediaDevices.enumerateDevices();
+      const needsPermission =
+        requestPermission &&
+        !localMicStreamRef.current &&
+        devices.filter((d) => d.kind === "audioinput").every((d) => !d.label);
+
+      if (needsPermission && navigator.mediaDevices.getUserMedia) {
+        try {
+          const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
+          tmp.getTracks().forEach((t) => t.stop());
+          devices = await navigator.mediaDevices.enumerateDevices();
+        } catch {
+          // User denied mic permission or no mic present; fall back to enumerated list
+        }
+      }
+
+      setAudioDevices(filterAudioDevices(devices, "audioinput"));
+      setSpeakerDevices(filterAudioDevices(devices, "audiooutput"));
     } catch {
       // Ignore permission errors before mic grant
     }
@@ -765,6 +926,15 @@ export function useWebRTC(): UseWebRTCReturn {
       ensureAudioContext();
       startSpeakingDetector(stream);
 
+      const roomState = useRoomStore.getState();
+      if (roomState.connected && roomState.selfPeerId) {
+        for (const p of roomState.peers) {
+          if (p.peer_id !== roomState.selfPeerId) {
+            getOrCreatePeer(p.peer_id);
+          }
+        }
+      }
+
       for (const entry of peersMapRef.current.values()) {
         if (entry.micSender) {
           await entry.micSender.replaceTrack(audioTrack).catch(() => {});
@@ -787,6 +957,7 @@ export function useWebRTC(): UseWebRTCReturn {
     broadcastVoiceState,
     captureMicStream,
     ensureAudioContext,
+    getOrCreatePeer,
     refreshAudioDevices,
     startSpeakingDetector,
   ]);
@@ -1021,6 +1192,7 @@ export function useWebRTC(): UseWebRTCReturn {
 
   return {
     voiceActive,
+    localMicLevel,
     startVoice,
     stopVoice,
     toggleMic,

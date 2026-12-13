@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
     sync::Arc,
@@ -10,7 +10,7 @@ use axum::{
     body::Body,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State,
+        Path, Query, State,
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -19,9 +19,10 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use protocol::{
-    ChatMessageItem, ClientMessage, MediaAction, MediaPlaybackState, PeerInfo, RoomMode,
-    ServerMessage,
+    ChatMessageItem, ClientMessage, MediaAction, MediaItem, MediaPlaybackState, MediaRatingEntry,
+    MediaSourceType, PeerInfo, RoomMode, RoomPoll, RoomPollOption, ServerMessage,
 };
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, RwLock};
@@ -33,6 +34,11 @@ use uuid::Uuid;
 const MAX_CHAT_HISTORY: usize = 100;
 const MAX_ROOMS: usize = 200;
 const MAX_PEERS_PER_ROOM: usize = 32;
+const MAX_POLLS_PER_ROOM: usize = 20;
+const MAX_POLL_OPTIONS: usize = 6;
+const MAX_DM_PER_PAIR: usize = 200;
+const MAX_AVATAR_URL_BYTES: usize = 120_000;
+const MAX_STATUS_TEXT_CHARS: usize = 60;
 const MAX_WS_MESSAGE_BYTES: usize = 256 * 1024;
 const AUTH_RATE_LIMIT_WINDOW_MS: u64 = 60_000;
 const AUTH_RATE_LIMIT_MAX_ATTEMPTS: usize = 10;
@@ -45,6 +51,10 @@ pub struct AuthUser {
     pub username: String,
     pub display_name: String,
     pub avatar_color: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub status_text: Option<String>,
     pub created_at_ms: u64,
 }
 
@@ -62,10 +72,92 @@ pub struct LoginRequest {
     pub password: String,
 }
 
+fn deserialize_optional_field<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateProfileRequest {
+    pub display_name: Option<String>,
+    pub avatar_color: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    pub avatar_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    pub status_text: Option<Option<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthResponse {
     pub token: String,
     pub user: AuthUser,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendSummary {
+    pub username: String,
+    pub display_name: String,
+    pub avatar_color: String,
+    pub avatar_url: Option<String>,
+    pub status_text: Option<String>,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendRequestItem {
+    pub id: String,
+    pub from_username: String,
+    pub from_display_name: String,
+    pub from_avatar_color: String,
+    pub from_avatar_url: Option<String>,
+    pub to_username: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectMessageItem {
+    pub id: String,
+    pub from_username: String,
+    pub to_username: String,
+    pub text: String,
+    pub room_invite_code: Option<String>,
+    pub room_invite_mode: Option<RoomMode>,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendsOverviewResponse {
+    pub friends: Vec<FriendSummary>,
+    pub incoming: Vec<FriendRequestItem>,
+    pub outgoing: Vec<FriendRequestItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FriendUsernameRequest {
+    username: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FriendRequestIdPayload {
+    request_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SendDmRequest {
+    text: String,
+    #[serde(default)]
+    room_invite_code: Option<String>,
+    #[serde(default)]
+    room_invite_mode: Option<RoomMode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaylistResolveResponse {
+    pub items: Vec<MediaItem>,
+    pub resolved_via: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,11 +175,25 @@ struct StoredUser {
     password_hash: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoredSocialData {
+    #[serde(default)]
+    friends: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    friend_requests: Vec<FriendRequestItem>,
+    #[serde(default)]
+    direct_messages: HashMap<String, VecDeque<DirectMessageItem>>,
+}
+
 struct AuthStore {
     users: HashMap<String, StoredUser>,
     sessions: HashMap<String, String>,
     rate_limits: HashMap<String, VecDeque<u64>>,
+    friends: HashMap<String, Vec<String>>,
+    friend_requests: Vec<FriendRequestItem>,
+    direct_messages: HashMap<String, VecDeque<DirectMessageItem>>,
     storage_path: Option<PathBuf>,
+    social_storage_path: Option<PathBuf>,
 }
 
 impl AuthStore {
@@ -109,6 +215,7 @@ impl AuthStore {
 
     fn load() -> Self {
         let storage_path = resolve_users_file_path();
+        let social_storage_path = resolve_social_file_path();
         let mut users = HashMap::new();
 
         if let Some(ref path) = storage_path {
@@ -121,11 +228,21 @@ impl AuthStore {
             }
         }
 
+        let social = social_storage_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|raw| serde_json::from_str::<StoredSocialData>(&raw).ok())
+            .unwrap_or_default();
+
         Self {
             users,
             sessions: HashMap::new(),
             rate_limits: HashMap::new(),
+            friends: social.friends,
+            friend_requests: social.friend_requests,
+            direct_messages: social.direct_messages,
             storage_path,
+            social_storage_path,
         }
     }
 
@@ -146,6 +263,28 @@ impl AuthStore {
             Err(err) => warn!("Failed to serialize users store: {err}"),
         }
     }
+
+    fn persist_social(&self) {
+        let Some(ref path) = self.social_storage_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let data = StoredSocialData {
+            friends: self.friends.clone(),
+            friend_requests: self.friend_requests.clone(),
+            direct_messages: self.direct_messages.clone(),
+        };
+        match serde_json::to_string_pretty(&data) {
+            Ok(json) => {
+                if let Err(err) = std::fs::write(path, json) {
+                    warn!("Failed to persist social file {:?}: {err}", path);
+                }
+            }
+            Err(err) => warn!("Failed to serialize social store: {err}"),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -153,6 +292,7 @@ struct AppState {
     rooms: Arc<RwLock<HashMap<String, Room>>>,
     auth: Arc<RwLock<AuthStore>>,
     http_client: reqwest::Client,
+    playlist_client: reqwest::Client,
 }
 
 struct PeerHandle {
@@ -167,6 +307,10 @@ struct Room {
     peers: HashMap<String, PeerHandle>,
     media: MediaPlaybackState,
     chat_history: VecDeque<ChatMessageItem>,
+    ready_peers: HashSet<String>,
+    ready_media_id: Option<String>,
+    ratings: HashMap<String, Vec<MediaRatingEntry>>,
+    polls: Vec<RoomPoll>,
 }
 
 impl Room {
@@ -178,6 +322,10 @@ impl Room {
             peers: HashMap::new(),
             media: MediaPlaybackState::default(),
             chat_history: VecDeque::with_capacity(MAX_CHAT_HISTORY),
+            ready_peers: HashSet::new(),
+            ready_media_id: None,
+            ratings: HashMap::new(),
+            polls: Vec::new(),
         }
     }
 
@@ -261,10 +409,18 @@ pub async fn start_embedded_server(port: u16) -> Result<EmbeddedServerHandle, St
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
+    let playlist_client = reqwest::Client::builder()
+        .user_agent(DESKTOP_USER_AGENT)
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|e| format!("Failed to build playlist HTTP client: {e}"))?;
+
     let state = AppState {
         rooms: Arc::new(RwLock::new(HashMap::new())),
         auth: Arc::new(RwLock::new(AuthStore::load())),
         http_client,
+        playlist_client,
     };
 
     let app = Router::new()
@@ -274,6 +430,17 @@ pub async fn start_embedded_server(port: u16) -> Result<EmbeddedServerHandle, St
         .route("/api/auth/register", post(register_handler))
         .route("/api/auth/login", post(login_handler))
         .route("/api/auth/me", get(me_handler))
+        .route("/api/auth/profile", post(update_profile_handler))
+        .route("/api/playlist", get(playlist_handler))
+        .route("/api/friends", get(friends_overview_handler))
+        .route("/api/friends/request", post(friend_request_handler))
+        .route("/api/friends/accept", post(friend_accept_handler))
+        .route("/api/friends/decline", post(friend_decline_handler))
+        .route("/api/friends/remove", post(friend_remove_handler))
+        .route(
+            "/api/dm/:username",
+            get(get_dm_handler).post(send_dm_handler),
+        )
         .route("/api/rooms", get(rooms_handler))
         .layer(CorsLayer::permissive())
         .with_state(state);
@@ -402,6 +569,8 @@ async fn handle_client_message(
             room_id,
             nickname,
             avatar_color,
+            avatar_url,
+            status_text,
             mode,
             is_public,
         } => {
@@ -426,10 +595,28 @@ async fn handle_client_message(
                 }
             };
 
+            let clean_avatar_url = avatar_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= MAX_AVATAR_URL_BYTES
+                        && (s.starts_with("data:image/") || s.starts_with("https://"))
+                })
+                .map(str::to_string);
+
+            let clean_status_text = status_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(MAX_STATUS_TEXT_CHARS).collect::<String>());
+
             let peer_info = PeerInfo {
                 peer_id: peer_id.to_string(),
                 nickname: clean_nick,
                 avatar_color,
+                avatar_url: clean_avatar_url,
+                status_text: clean_status_text,
                 muted: false,
                 deafened: false,
                 speaking: false,
@@ -578,23 +765,44 @@ async fn handle_client_message(
                     .map(|p| p.info.nickname.clone())
                     .unwrap_or_else(|| "Guest".to_string());
 
+                let multi_peer = room.peers.len() > 1;
+                let initial_playing = if multi_peer { false } else { autoplay };
+
+                room.ready_peers.clear();
+                room.ready_media_id = Some(item.id.clone());
+
                 room.media.current = Some(item.clone());
-                room.media.is_playing = autoplay;
+                room.media.is_playing = initial_playing;
                 room.media.position_sec = 0.0;
                 room.media.playback_rate = 1.0;
                 room.media.updated_at_ms = ts;
                 room.media.last_actor = Some(actor_nickname.clone());
 
+                let media_id = item.id.clone();
+                let total_peers = room.peers.len();
+
                 room.broadcast(
                     &ServerMessage::MediaLoaded {
                         item,
-                        is_playing: autoplay,
+                        is_playing: initial_playing,
                         position_sec: 0.0,
                         actor_nickname,
                         server_ts_ms: ts,
                     },
                     None,
                 );
+
+                if multi_peer {
+                    room.broadcast(
+                        &ServerMessage::RoomReadiness {
+                            media_id,
+                            ready_peer_ids: Vec::new(),
+                            total_peers,
+                            all_ready: false,
+                        },
+                        None,
+                    );
+                }
             }
         }
         ClientMessage::QueueAdd { items } => {
@@ -652,6 +860,8 @@ async fn handle_client_message(
                     .unwrap_or_else(|| "Guest".to_string());
 
                 let selected = room.media.queue[index].clone();
+                room.ready_peers.clear();
+                room.ready_media_id = Some(selected.id.clone());
                 room.media.queue_index = index;
                 room.media.current = Some(selected.clone());
                 room.media.is_playing = true;
@@ -859,12 +1069,213 @@ async fn handle_client_message(
                 }
             }
         }
+        ClientMessage::MediaReady { media_id, ready } => {
+            let Some(room_id) = current_room_id.as_deref() else {
+                return;
+            };
+
+            let mut rooms = state.rooms.write().await;
+            if let Some(room) = rooms.get_mut(room_id) {
+                if room.ready_media_id.as_deref() != Some(media_id.as_str()) {
+                    return;
+                }
+
+                if ready {
+                    room.ready_peers.insert(peer_id.to_string());
+                } else {
+                    room.ready_peers.remove(peer_id);
+                }
+
+                room.ready_peers.retain(|pid| room.peers.contains_key(pid));
+
+                let mut ready_peer_ids: Vec<String> = room.ready_peers.iter().cloned().collect();
+                ready_peer_ids.sort();
+                let total_peers = room.peers.len();
+                let all_ready = !room.peers.is_empty() && ready_peer_ids.len() >= total_peers;
+
+                room.broadcast(
+                    &ServerMessage::RoomReadiness {
+                        media_id,
+                        ready_peer_ids,
+                        total_peers,
+                        all_ready,
+                    },
+                    None,
+                );
+
+                if all_ready && !room.media.is_playing {
+                    let ts = now_ms();
+                    room.media.is_playing = true;
+                    room.media.updated_at_ms = ts;
+                    room.media.last_actor = Some("Все готовы".to_string());
+
+                    room.broadcast(
+                        &ServerMessage::MediaSync {
+                            action: MediaAction::Play,
+                            position_sec: room.media.position_sec,
+                            playback_rate: room.media.playback_rate,
+                            is_playing: true,
+                            actor_nickname: "Все готовы".to_string(),
+                            server_ts_ms: ts,
+                            reason: Some("Все участники загрузили видео".to_string()),
+                        },
+                        None,
+                    );
+                }
+            }
+        }
+        ClientMessage::RateMedia {
+            media_id,
+            title,
+            score,
+            comment,
+        } => {
+            let clean_media_id = media_id.trim().to_string();
+            if clean_media_id.is_empty() {
+                return;
+            }
+            let Some(room_id) = current_room_id.as_deref() else {
+                return;
+            };
+
+            let mut rooms = state.rooms.write().await;
+            if let Some(room) = rooms.get_mut(room_id) {
+                let nickname = room
+                    .peers
+                    .get(peer_id)
+                    .map(|p| p.info.nickname.clone())
+                    .unwrap_or_else(|| "Guest".to_string());
+
+                let clamped_score = score.clamp(1, 10);
+                let clean_comment = comment
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(240).collect::<String>());
+                let ts = now_ms();
+
+                let entries = room.ratings.entry(clean_media_id.clone()).or_default();
+                if let Some(existing) = entries.iter_mut().find(|r| r.peer_id == peer_id) {
+                    existing.nickname = nickname;
+                    existing.score = clamped_score;
+                    existing.comment = clean_comment;
+                    existing.updated_at_ms = ts;
+                } else {
+                    entries.push(MediaRatingEntry {
+                        peer_id: peer_id.to_string(),
+                        nickname,
+                        score: clamped_score,
+                        comment: clean_comment,
+                        updated_at_ms: ts,
+                    });
+                }
+
+                let sum: f32 = entries.iter().map(|r| f32::from(r.score)).sum();
+                let average = if entries.is_empty() {
+                    0.0
+                } else {
+                    sum / (entries.len() as f32)
+                };
+                let ratings = entries.clone();
+
+                room.broadcast(
+                    &ServerMessage::MediaRatings {
+                        media_id: clean_media_id,
+                        title: title.trim().to_string(),
+                        ratings,
+                        average,
+                    },
+                    None,
+                );
+            }
+        }
+        ClientMessage::CreatePoll { question, options } => {
+            let clean_question: String = question.trim().chars().take(160).collect();
+            let clean_options: Vec<String> = options
+                .into_iter()
+                .map(|o| o.trim().chars().take(100).collect::<String>())
+                .filter(|o| !o.is_empty())
+                .take(MAX_POLL_OPTIONS)
+                .collect();
+            if clean_question.is_empty() || clean_options.len() < 2 {
+                let _ = tx.send(ServerMessage::Error {
+                    message: "Опрос должен содержать вопрос и минимум 2 варианта ответа".to_string(),
+                });
+                return;
+            }
+            let Some(room_id) = current_room_id.as_deref() else {
+                return;
+            };
+
+            let mut rooms = state.rooms.write().await;
+            if let Some(room) = rooms.get_mut(room_id) {
+                let creator_nickname = room
+                    .peers
+                    .get(peer_id)
+                    .map(|p| p.info.nickname.clone())
+                    .unwrap_or_else(|| "Guest".to_string());
+
+                let poll = RoomPoll {
+                    id: Uuid::new_v4().to_string(),
+                    question: clean_question,
+                    creator_nickname,
+                    options: clean_options
+                        .into_iter()
+                        .map(|text| RoomPollOption {
+                            text,
+                            votes: Vec::new(),
+                        })
+                        .collect(),
+                    created_at_ms: now_ms(),
+                };
+
+                if room.polls.len() >= MAX_POLLS_PER_ROOM {
+                    room.polls.remove(0);
+                }
+                room.polls.push(poll.clone());
+                room.broadcast(&ServerMessage::PollUpdated { poll }, None);
+            }
+        }
+        ClientMessage::VotePoll {
+            poll_id,
+            option_index,
+        } => {
+            let Some(room_id) = current_room_id.as_deref() else {
+                return;
+            };
+
+            let mut rooms = state.rooms.write().await;
+            if let Some(room) = rooms.get_mut(room_id) {
+                let updated_poll = if let Some(poll) = room.polls.iter_mut().find(|p| p.id == poll_id) {
+                    if option_index >= poll.options.len() {
+                        None
+                    } else {
+                        let already_voted_here =
+                            poll.options[option_index].votes.iter().any(|p| p == peer_id);
+                        for opt in &mut poll.options {
+                            opt.votes.retain(|p| p != peer_id);
+                        }
+                        if !already_voted_here {
+                            poll.options[option_index].votes.push(peer_id.to_string());
+                        }
+                        Some(poll.clone())
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(poll) = updated_poll {
+                    room.broadcast(&ServerMessage::PollUpdated { poll }, None);
+                }
+            }
+        }
     }
 }
 
 async fn remove_peer_from_room(state: &AppState, room_id: &str, peer_id: &str) {
     let mut rooms = state.rooms.write().await;
     let should_remove_room = if let Some(room) = rooms.get_mut(room_id) {
+        room.ready_peers.remove(peer_id);
         if let Some(removed) = room.peers.remove(peer_id) {
             room.broadcast(
                 &ServerMessage::PeerLeft {
@@ -1141,6 +1552,36 @@ fn resolve_users_file_path() -> Option<PathBuf> {
     Some(std::env::temp_dir().join("velvetsync_users.json"))
 }
 
+fn resolve_social_file_path() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("VELVETSYNC_DATA_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("velvetsync_social.json"));
+        }
+    }
+    Some(std::env::temp_dir().join("velvetsync_social.json"))
+}
+
+fn dm_pair_key(a: &str, b: &str) -> String {
+    let a_low = a.to_ascii_lowercase();
+    let b_low = b.to_ascii_lowercase();
+    if a_low <= b_low {
+        format!("{a_low}::{b_low}")
+    } else {
+        format!("{b_low}::{a_low}")
+    }
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn hash_password(salt: &str, password: &str) -> String {
     let mut digest = Sha256::digest(format!("{salt}:{password}").as_bytes());
     for _ in 1..PASSWORD_HASH_ROUNDS {
@@ -1233,6 +1674,8 @@ async fn register_handler(
         username,
         display_name,
         avatar_color,
+        avatar_url: None,
+        status_text: None,
         created_at_ms: now_ms(),
     };
     let salt = Uuid::new_v4().to_string();
@@ -1292,21 +1735,14 @@ async fn login_handler(
 }
 
 async fn me_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let Some(token) = token else {
+    let Some(token) = extract_bearer_token(&headers) else {
         return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
     };
 
     let auth = state.auth.read().await;
     let user = auth
         .sessions
-        .get(token)
+        .get(&token)
         .and_then(|user_key| auth.users.get(user_key))
         .map(|stored| stored.user.clone());
 
@@ -1314,6 +1750,784 @@ async fn me_handler(State(state): State<AppState>, headers: HeaderMap) -> Respon
         Some(u) => (StatusCode::OK, Json(u)).into_response(),
         None => json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна"),
     }
+}
+
+async fn update_profile_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<UpdateProfileRequest>,
+) -> Response {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let validated_avatar_url = match payload.avatar_url {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else if trimmed.len() > MAX_AVATAR_URL_BYTES {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Размер аватара не должен превышать 120 КБ",
+                );
+            } else if !trimmed.starts_with("data:image/") && !trimmed.starts_with("https://") {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Аватар должен быть data:image/ или https:// ссылкой",
+                );
+            } else {
+                Some(Some(trimmed.to_string()))
+            }
+        }
+    };
+
+    let validated_status_text = match payload.status_text {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else if trimmed.chars().count() > MAX_STATUS_TEXT_CHARS {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Статус не должен превышать 60 символов",
+                );
+            } else {
+                Some(Some(trimmed.to_string()))
+            }
+        }
+    };
+
+    let mut auth = state.auth.write().await;
+    let Some(user_key) = auth.sessions.get(&token).cloned() else {
+        return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+    };
+
+    let updated_user = {
+        let Some(stored) = auth.users.get_mut(&user_key) else {
+            return json_error(StatusCode::UNAUTHORIZED, "Пользователь не найден");
+        };
+        if let Some(dn) = payload
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            stored.user.display_name = dn.chars().take(40).collect();
+        }
+        if let Some(color) = payload
+            .avatar_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            stored.user.avatar_color = color.chars().take(32).collect();
+        }
+        if let Some(avatar_opt) = validated_avatar_url {
+            stored.user.avatar_url = avatar_opt;
+        }
+        if let Some(status_opt) = validated_status_text {
+            stored.user.status_text = status_opt;
+        }
+        stored.user.clone()
+    };
+
+    auth.persist();
+    (StatusCode::OK, Json(updated_user)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaylistQuery {
+    url: String,
+}
+
+fn parse_spotify_collection_url(url: &str) -> Option<(&'static str, String)> {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !host.contains("open.spotify.com") {
+        return None;
+    }
+    let segments: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .collect();
+    for pair in segments.windows(2) {
+        let kind = match pair[0].to_ascii_lowercase().as_str() {
+            "playlist" => "playlist",
+            "album" => "album",
+            _ => continue,
+        };
+        let id = pair[1].trim();
+        if !id.is_empty() {
+            return Some((kind, id.to_string()));
+        }
+    }
+    None
+}
+
+fn is_yandex_music_collection_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+    (host.contains("music.yandex.ru") || host.contains("music.yandex.com"))
+        && (path.contains("/playlists/") || (path.contains("/album/") && !path.contains("/track/")))
+}
+
+fn find_json_array_by_key<'a>(
+    value: &'a serde_json::Value,
+    target_key: &str,
+) -> Option<&'a Vec<serde_json::Value>> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Array(arr)) = map.get(target_key) {
+                if !arr.is_empty() {
+                    return Some(arr);
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_json_array_by_key(child, target_key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => {
+            for child in arr {
+                if let Some(found) = find_json_array_by_key(child, target_key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_og_image(html: &str) -> Option<String> {
+    let re1 = Regex::new(
+        r#"(?i)<meta[^>]+(?:property|name)=["']og:image["'][^>]+content=["']([^"']+)["']"#,
+    )
+    .ok()?;
+    if let Some(caps) = re1.captures(html) {
+        let val = caps[1].trim();
+        if !val.is_empty() {
+            return Some(val.to_string());
+        }
+    }
+    let re2 = Regex::new(
+        r#"(?i)<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']og:image["']"#,
+    )
+    .ok()?;
+    if let Some(caps) = re2.captures(html) {
+        let val = caps[1].trim();
+        if !val.is_empty() {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+pub fn extract_spotify_playlist_tracks(html: &str, original_url: &str) -> Vec<MediaItem> {
+    let mut items = Vec::new();
+    let cover = extract_og_image(html);
+
+    if let Ok(re) =
+        Regex::new(r#"(?is)<script[^>]+id=["']__NEXT_DATA__["'][^>]*>(.*?)</script>"#)
+    {
+        if let Some(caps) = re.captures(html) {
+            if let Some(raw_json) = caps.get(1) {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw_json.as_str()) {
+                    if let Some(track_list) = find_json_array_by_key(&value, "trackList") {
+                        for track in track_list.iter().take(100) {
+                            let Some(title) = track
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            let subtitle = track
+                                .get("subtitle")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let duration_sec = track
+                                .get("duration")
+                                .and_then(|v| v.as_f64())
+                                .map(|ms| if ms > 1000.0 { ms / 1000.0 } else { ms });
+                            let url = match subtitle.as_deref() {
+                                Some(sub) => format!("lazy:ytsearch1:{sub} {title}"),
+                                None => format!("lazy:ytsearch1:{title}"),
+                            };
+                            items.push(MediaItem {
+                                id: Uuid::new_v4().to_string(),
+                                url,
+                                original_url: original_url.to_string(),
+                                title: title.to_string(),
+                                artist: subtitle,
+                                thumbnail: cover.clone(),
+                                duration_sec,
+                                source_type: MediaSourceType::Direct,
+                                qualities: Vec::new(),
+                                needs_proxy: false,
+                            });
+                        }
+                        if !items.is_empty() {
+                            return items;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(re) = Regex::new(
+        r#""title"\s*:\s*"([^"\\]{1,160})"\s*,\s*"subtitle"\s*:\s*"([^"\\]{1,160})""#,
+    ) {
+        for caps in re.captures_iter(html).take(100) {
+            let title = caps[1].trim();
+            let subtitle = caps[2].trim();
+            if title.is_empty() {
+                continue;
+            }
+            let url = if subtitle.is_empty() {
+                format!("lazy:ytsearch1:{title}")
+            } else {
+                format!("lazy:ytsearch1:{subtitle} {title}")
+            };
+            items.push(MediaItem {
+                id: Uuid::new_v4().to_string(),
+                url,
+                original_url: original_url.to_string(),
+                title: title.to_string(),
+                artist: if subtitle.is_empty() {
+                    None
+                } else {
+                    Some(subtitle.to_string())
+                },
+                thumbnail: cover.clone(),
+                duration_sec: None,
+                source_type: MediaSourceType::Direct,
+                qualities: Vec::new(),
+                needs_proxy: false,
+            });
+        }
+    }
+
+    items
+}
+
+pub fn extract_yandex_playlist_tracks(html: &str, original_url: &str) -> Vec<MediaItem> {
+    let mut items = Vec::new();
+    let cover = extract_og_image(html);
+
+    if let Ok(re) = Regex::new(
+        r#"(?is)<script[^>]+type=["']application/ld\+json["'][^>]*>(.*?)</script>"#,
+    ) {
+        for caps in re.captures_iter(html) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&caps[1]) {
+                if let Some(tracks) = find_json_array_by_key(&val, "track")
+                    .or_else(|| find_json_array_by_key(&val, "itemListElement"))
+                {
+                    for entry in tracks.iter().take(100) {
+                        let node = entry.get("item").unwrap_or(entry);
+                        let Some(title) = node
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        let artist = node
+                            .get("byArtist")
+                            .and_then(|a| {
+                                a.get("name")
+                                    .and_then(|n| n.as_str())
+                                    .or_else(|| {
+                                        a.as_array()
+                                            .and_then(|arr| arr.first())
+                                            .and_then(|first| first.get("name"))
+                                            .and_then(|n| n.as_str())
+                                    })
+                            })
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let url = match artist.as_deref() {
+                            Some(a) => format!("lazy:ytsearch1:{a} {title}"),
+                            None => format!("lazy:ytsearch1:{title}"),
+                        };
+                        items.push(MediaItem {
+                            id: Uuid::new_v4().to_string(),
+                            url,
+                            original_url: original_url.to_string(),
+                            title: title.to_string(),
+                            artist,
+                            thumbnail: cover.clone(),
+                            duration_sec: None,
+                            source_type: MediaSourceType::Direct,
+                            qualities: Vec::new(),
+                            needs_proxy: false,
+                        });
+                    }
+                    if !items.is_empty() {
+                        return items;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(re) = Regex::new(
+        r#""title"\s*:\s*"([^"\\]{1,160})"[^\{\[\]]{0,300}"artists"\s*:\s*\[\s*\{[^\}]*?"name"\s*:\s*"([^"\\]{1,120})""#,
+    ) {
+        for caps in re.captures_iter(html).take(100) {
+            let title = caps[1].trim();
+            let artist = caps[2].trim();
+            if title.is_empty() {
+                continue;
+            }
+            let url = if artist.is_empty() {
+                format!("lazy:ytsearch1:{title}")
+            } else {
+                format!("lazy:ytsearch1:{artist} {title}")
+            };
+            items.push(MediaItem {
+                id: Uuid::new_v4().to_string(),
+                url,
+                original_url: original_url.to_string(),
+                title: title.to_string(),
+                artist: if artist.is_empty() {
+                    None
+                } else {
+                    Some(artist.to_string())
+                },
+                thumbnail: cover.clone(),
+                duration_sec: None,
+                source_type: MediaSourceType::Direct,
+                qualities: Vec::new(),
+                needs_proxy: false,
+            });
+        }
+    }
+
+    items
+}
+
+async fn playlist_handler(
+    State(state): State<AppState>,
+    Query(params): Query<PlaylistQuery>,
+) -> Response {
+    let raw_url = params.url.trim();
+    if raw_url.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Параметр url обязателен");
+    }
+
+    if let Some((kind, id)) = parse_spotify_collection_url(raw_url) {
+        let embed_url = format!("https://open.spotify.com/embed/{kind}/{id}");
+        let html = match state.playlist_client.get(&embed_url).send().await {
+            Ok(resp) => match resp.text().await {
+                Ok(text) => text,
+                Err(err) => {
+                    return json_error(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("Не удалось прочитать ответ Spotify: {err}"),
+                    );
+                }
+            },
+            Err(err) => {
+                return json_error(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("Не удалось загрузить Spotify embed: {err}"),
+                );
+            }
+        };
+
+        let items = extract_spotify_playlist_tracks(&html, raw_url);
+        return (
+            StatusCode::OK,
+            Json(PlaylistResolveResponse {
+                items,
+                resolved_via: "cloud-spotify".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    if is_yandex_music_collection_url(raw_url) {
+        let html = match state.playlist_client.get(raw_url).send().await {
+            Ok(resp) => match resp.text().await {
+                Ok(text) => text,
+                Err(err) => {
+                    return json_error(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("Не удалось прочитать ответ Яндекс Музыки: {err}"),
+                    );
+                }
+            },
+            Err(err) => {
+                return json_error(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("Не удалось загрузить Яндекс Музыку: {err}"),
+                );
+            }
+        };
+
+        let items = extract_yandex_playlist_tracks(&html, raw_url);
+        return (
+            StatusCode::OK,
+            Json(PlaylistResolveResponse {
+                items,
+                resolved_via: "cloud-yandex".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    json_error(
+        StatusCode::BAD_REQUEST,
+        "Поддерживаются только плейлисты и альбомы Spotify и Яндекс Музыки",
+    )
+}
+
+async fn friends_overview_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let active_room_nicks: HashSet<String> = {
+        let rooms = state.rooms.read().await;
+        rooms
+            .values()
+            .flat_map(|room| room.peers.values())
+            .map(|p| p.info.nickname.to_ascii_lowercase())
+            .collect()
+    };
+
+    let auth = state.auth.read().await;
+    let Some(current_key) = auth.sessions.get(&token).cloned() else {
+        return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+    };
+
+    let active_session_keys: HashSet<&str> = auth.sessions.values().map(String::as_str).collect();
+
+    let friends: Vec<FriendSummary> = auth
+        .friends
+        .get(&current_key)
+        .into_iter()
+        .flatten()
+        .filter_map(|friend_key| auth.users.get(friend_key))
+        .map(|stored| {
+            let key = stored.user.username.to_ascii_lowercase();
+            let display_low = stored.user.display_name.to_ascii_lowercase();
+            let online = active_session_keys.contains(key.as_str())
+                || active_room_nicks.contains(&key)
+                || active_room_nicks.contains(&display_low);
+            FriendSummary {
+                username: stored.user.username.clone(),
+                display_name: stored.user.display_name.clone(),
+                avatar_color: stored.user.avatar_color.clone(),
+                avatar_url: stored.user.avatar_url.clone(),
+                status_text: stored.user.status_text.clone(),
+                online,
+            }
+        })
+        .collect();
+
+    let incoming: Vec<FriendRequestItem> = auth
+        .friend_requests
+        .iter()
+        .filter(|req| req.to_username.eq_ignore_ascii_case(&current_key))
+        .cloned()
+        .collect();
+
+    let outgoing: Vec<FriendRequestItem> = auth
+        .friend_requests
+        .iter()
+        .filter(|req| req.from_username.eq_ignore_ascii_case(&current_key))
+        .cloned()
+        .collect();
+
+    (
+        StatusCode::OK,
+        Json(FriendsOverviewResponse {
+            friends,
+            incoming,
+            outgoing,
+        }),
+    )
+        .into_response()
+}
+
+fn add_mutual_friendship(friends: &mut HashMap<String, Vec<String>>, a_key: &str, b_key: &str) {
+    let a_list = friends.entry(a_key.to_string()).or_default();
+    if !a_list.iter().any(|u| u == b_key) {
+        a_list.push(b_key.to_string());
+    }
+    let b_list = friends.entry(b_key.to_string()).or_default();
+    if !b_list.iter().any(|u| u == a_key) {
+        b_list.push(a_key.to_string());
+    }
+}
+
+async fn friend_request_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<FriendUsernameRequest>,
+) -> Response {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let target_key = payload.username.trim().to_ascii_lowercase();
+    if target_key.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Укажите логин пользователя");
+    }
+
+    let mut auth = state.auth.write().await;
+    let Some(current_key) = auth.sessions.get(&token).cloned() else {
+        return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+    };
+
+    if target_key == current_key {
+        return json_error(StatusCode::BAD_REQUEST, "Нельзя добавить себя в друзья");
+    }
+
+    let Some(current_user) = auth.users.get(&current_key).map(|s| s.user.clone()) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Пользователь не найден");
+    };
+    let Some(target_user) = auth.users.get(&target_key).map(|s| s.user.clone()) else {
+        return json_error(StatusCode::NOT_FOUND, "Пользователь с таким логином не найден");
+    };
+
+    let already_friends = auth
+        .friends
+        .get(&current_key)
+        .map(|list| list.iter().any(|u| u == &target_key))
+        .unwrap_or(false);
+    if already_friends {
+        return json_error(StatusCode::CONFLICT, "Вы уже друзья");
+    }
+
+    // If reverse friend request exists, auto-accept
+    if let Some(pos) = auth.friend_requests.iter().position(|req| {
+        req.from_username.eq_ignore_ascii_case(&target_key)
+            && req.to_username.eq_ignore_ascii_case(&current_key)
+    }) {
+        auth.friend_requests.remove(pos);
+        add_mutual_friendship(&mut auth.friends, &current_key, &target_key);
+        auth.persist_social();
+        return (StatusCode::OK, Json(serde_json::json!({ "status": "accepted" }))).into_response();
+    }
+
+    // Idempotent check for duplicate outgoing request
+    let already_sent = auth.friend_requests.iter().any(|req| {
+        req.from_username.eq_ignore_ascii_case(&current_key)
+            && req.to_username.eq_ignore_ascii_case(&target_key)
+    });
+    if !already_sent {
+        auth.friend_requests.push(FriendRequestItem {
+            id: Uuid::new_v4().to_string(),
+            from_username: current_user.username,
+            from_display_name: current_user.display_name,
+            from_avatar_color: current_user.avatar_color,
+            from_avatar_url: current_user.avatar_url,
+            to_username: target_user.username,
+            created_at_ms: now_ms(),
+        });
+        auth.persist_social();
+    }
+
+    (StatusCode::OK, Json(serde_json::json!({ "status": "sent" }))).into_response()
+}
+
+async fn friend_accept_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<FriendRequestIdPayload>,
+) -> Response {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let mut auth = state.auth.write().await;
+    let Some(current_key) = auth.sessions.get(&token).cloned() else {
+        return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+    };
+
+    let Some(pos) = auth
+        .friend_requests
+        .iter()
+        .position(|req| req.id == payload.request_id)
+    else {
+        return json_error(StatusCode::NOT_FOUND, "Заявка в друзья не найдена");
+    };
+
+    if !auth.friend_requests[pos]
+        .to_username
+        .eq_ignore_ascii_case(&current_key)
+    {
+        return json_error(StatusCode::FORBIDDEN, "Нет прав для принятия этой заявки");
+    }
+
+    let req = auth.friend_requests.remove(pos);
+    let from_key = req.from_username.to_ascii_lowercase();
+    add_mutual_friendship(&mut auth.friends, &current_key, &from_key);
+    auth.persist_social();
+
+    (StatusCode::OK, Json(serde_json::json!({ "status": "accepted" }))).into_response()
+}
+
+async fn friend_decline_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<FriendRequestIdPayload>,
+) -> Response {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let mut auth = state.auth.write().await;
+    let Some(current_key) = auth.sessions.get(&token).cloned() else {
+        return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+    };
+
+    let Some(pos) = auth.friend_requests.iter().position(|req| {
+        req.id == payload.request_id
+            && (req.to_username.eq_ignore_ascii_case(&current_key)
+                || req.from_username.eq_ignore_ascii_case(&current_key))
+    }) else {
+        return json_error(StatusCode::NOT_FOUND, "Заявка в друзья не найдена");
+    };
+
+    auth.friend_requests.remove(pos);
+    auth.persist_social();
+
+    (StatusCode::OK, Json(serde_json::json!({ "status": "declined" }))).into_response()
+}
+
+async fn friend_remove_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<FriendUsernameRequest>,
+) -> Response {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let target_key = payload.username.trim().to_ascii_lowercase();
+    let mut auth = state.auth.write().await;
+    let Some(current_key) = auth.sessions.get(&token).cloned() else {
+        return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+    };
+
+    if let Some(list) = auth.friends.get_mut(&current_key) {
+        list.retain(|u| u != &target_key);
+    }
+    if let Some(list) = auth.friends.get_mut(&target_key) {
+        list.retain(|u| u != &current_key);
+    }
+    auth.persist_social();
+
+    (StatusCode::OK, Json(serde_json::json!({ "status": "removed" }))).into_response()
+}
+
+async fn get_dm_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> Response {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let target_key = username.trim().to_ascii_lowercase();
+    let auth = state.auth.read().await;
+    let Some(current_key) = auth.sessions.get(&token).cloned() else {
+        return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+    };
+
+    if !auth.users.contains_key(&target_key) {
+        return json_error(StatusCode::NOT_FOUND, "Пользователь не найден");
+    }
+
+    let pair = dm_pair_key(&current_key, &target_key);
+    let messages: Vec<DirectMessageItem> = auth
+        .direct_messages
+        .get(&pair)
+        .map(|q| q.iter().cloned().collect())
+        .unwrap_or_default();
+
+    (StatusCode::OK, Json(messages)).into_response()
+}
+
+async fn send_dm_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(payload): Json<SendDmRequest>,
+) -> Response {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let clean_text = payload.text.trim().to_string();
+    if clean_text.chars().count() > 1000 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Сообщение не должно превышать 1000 символов",
+        );
+    }
+    let clean_invite_code = payload
+        .room_invite_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect::<String>());
+    if clean_text.is_empty() && clean_invite_code.is_none() {
+        return json_error(StatusCode::BAD_REQUEST, "Сообщение не может быть пустым");
+    }
+
+    let target_key = username.trim().to_ascii_lowercase();
+    let mut auth = state.auth.write().await;
+    let Some(current_key) = auth.sessions.get(&token).cloned() else {
+        return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+    };
+
+    let Some(current_user) = auth.users.get(&current_key).map(|s| s.user.clone()) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Пользователь не найден");
+    };
+    let Some(target_user) = auth.users.get(&target_key).map(|s| s.user.clone()) else {
+        return json_error(StatusCode::NOT_FOUND, "Пользователь не найден");
+    };
+
+    let item = DirectMessageItem {
+        id: Uuid::new_v4().to_string(),
+        from_username: current_user.username,
+        to_username: target_user.username,
+        text: clean_text,
+        room_invite_code: clean_invite_code,
+        room_invite_mode: payload.room_invite_mode,
+        timestamp_ms: now_ms(),
+    };
+
+    let pair = dm_pair_key(&current_key, &target_key);
+    let queue = auth.direct_messages.entry(pair).or_default();
+    queue.push_back(item.clone());
+    while queue.len() > MAX_DM_PER_PAIR {
+        queue.pop_front();
+    }
+    auth.persist_social();
+
+    (StatusCode::OK, Json(item)).into_response()
 }
 
 async fn rooms_handler(State(state): State<AppState>) -> Json<Vec<ActiveRoomSummary>> {
@@ -1351,5 +2565,62 @@ mod unit_tests {
         assert!(rewritten.contains("/proxy?url=https%3A%2F%2Fstream.example.com%2Flive%2Fseg01.ts"));
         assert!(rewritten.contains("/proxy?url=https%3A%2F%2Fcdn.example.com%2Fseg02.ts"));
         assert!(rewritten.contains("&referer=https%3A%2F%2Fcinema.example.com"));
+    }
+
+    #[test]
+    fn extracts_cloud_spotify_and_yandex_playlists() {
+        let spotify_html = r#"
+            <html>
+                <head><meta property="og:image" content="https://i.scdn.co/image/cover.jpg"></head>
+                <body>
+                    <script id="__NEXT_DATA__" type="application/json">
+                    {
+                        "props": {
+                            "pageProps": {
+                                "state": {
+                                    "data": {
+                                        "entity": {
+                                            "trackList": [
+                                                {"title": "Midnight City", "subtitle": "M83", "duration": 243000}
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    </script>
+                </body>
+            </html>
+        "#;
+        let sp = extract_spotify_playlist_tracks(
+            spotify_html,
+            "https://open.spotify.com/playlist/abc123",
+        );
+        assert_eq!(sp.len(), 1);
+        assert_eq!(sp[0].url, "lazy:ytsearch1:M83 Midnight City");
+        assert_eq!(sp[0].artist.as_deref(), Some("M83"));
+
+        let yandex_html = r#"
+            <html>
+                <body>
+                    <script type="application/ld+json">
+                    {
+                        "@type": "MusicPlaylist",
+                        "track": [
+                            {"name": "Группа крови", "byArtist": {"name": "Кино"}}
+                        ]
+                    }
+                    </script>
+                </body>
+            </html>
+        "#;
+        let ym = extract_yandex_playlist_tracks(
+            yandex_html,
+            "https://music.yandex.ru/users/test/playlists/1000",
+        );
+        assert_eq!(ym.len(), 1);
+        assert_eq!(ym[0].title, "Группа крови");
+        assert_eq!(ym[0].url, "lazy:ytsearch1:Кино Группа крови");
     }
 }

@@ -4,8 +4,11 @@ import type {
   FloatingReaction,
   MediaItem,
   MediaPlaybackState,
+  MediaRatingEntry,
   PeerInfo,
   RoomMode,
+  RoomPoll,
+  RoomReadinessState,
   ServerInfo,
   ServerMessage,
   ToastItem,
@@ -54,6 +57,12 @@ export interface MediaSyncUpdate {
   reason?: string | null;
 }
 
+export interface MediaRatingsSummary {
+  title: string;
+  ratings: MediaRatingEntry[];
+  average: number;
+}
+
 export interface RoomState {
   connected: boolean;
   connecting: boolean;
@@ -72,6 +81,9 @@ export interface RoomState {
   toasts: ToastItem[];
   reactions: FloatingReaction[];
   lastPauseReason: string | null;
+  readiness: RoomReadinessState | null;
+  mediaRatings: Record<string, MediaRatingsSummary>;
+  polls: RoomPoll[];
   clockOffsetMs: number;
   localServerInfo: ServerInfo | null;
   lastSyncEventId: number;
@@ -90,6 +102,9 @@ export interface RoomState {
   setMediaLoaded: (payload: MediaLoadedUpdate) => void;
   setQueueUpdated: (queue: MediaItem[], queueIndex: number) => void;
   applyMediaSync: (payload: MediaSyncUpdate) => void;
+  setReadiness: (readiness: RoomReadinessState | null) => void;
+  setMediaRatings: (mediaId: string, summary: MediaRatingsSummary) => void;
+  upsertPoll: (poll: RoomPoll) => void;
   pushToast: (text: string, kind?: ToastItem["kind"]) => void;
   dismissToast: (id: string) => void;
   pushReaction: (peer_id: string, nickname: string, emoji: string) => void;
@@ -163,6 +178,9 @@ export const useRoomStore = create<RoomState>((set, get) => ({
   toasts: [],
   reactions: [],
   lastPauseReason: null,
+  readiness: null,
+  mediaRatings: {},
+  polls: [],
   clockOffsetMs: 0,
   localServerInfo: null,
   lastSyncEventId: 0,
@@ -195,6 +213,9 @@ export const useRoomStore = create<RoomState>((set, get) => ({
       peers: payload.peers,
       media: payload.media,
       chat: payload.chat_history.slice(-MAX_CHAT_MESSAGES),
+      readiness: payload.readiness ?? null,
+      mediaRatings: {},
+      polls: payload.polls ?? [],
       clockOffsetMs: payload.server_ts_ms - Date.now(),
       lastSyncEventId: state.lastSyncEventId + 1,
     })),
@@ -256,6 +277,8 @@ export const useRoomStore = create<RoomState>((set, get) => ({
         updated_at_ms: payload.server_ts_ms,
         last_actor: payload.actor_nickname,
       },
+      readiness:
+        state.readiness?.media_id === payload.item.id ? state.readiness : null,
       lastSyncEventId: state.lastSyncEventId + 1,
     })),
 
@@ -285,6 +308,29 @@ export const useRoomStore = create<RoomState>((set, get) => ({
           : state.lastPauseReason,
       lastSyncEventId: state.lastSyncEventId + 1,
     })),
+
+  setReadiness: (readiness) => set({ readiness }),
+
+  setMediaRatings: (mediaId, summary) =>
+    set((state) => ({
+      mediaRatings: {
+        ...state.mediaRatings,
+        [mediaId]: summary,
+      },
+    })),
+
+  upsertPoll: (poll) =>
+    set((state) => {
+      const exists = state.polls.some((p) => p.id === poll.id);
+      if (exists) {
+        return {
+          polls: state.polls.map((p) => (p.id === poll.id ? poll : p)),
+        };
+      }
+      return {
+        polls: [poll, ...state.polls].slice(0, 50),
+      };
+    }),
 
   pushToast: (text, kind = "info") => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -390,6 +436,9 @@ export const useRoomStore = create<RoomState>((set, get) => ({
       toasts: [],
       reactions: [],
       lastPauseReason: null,
+      readiness: null,
+      mediaRatings: {},
+      polls: [],
       clockOffsetMs: 0,
       lastSyncEventId: 0,
       // Keep localServerInfo, serverUrl, nickname, avatarColor, roomMode intact

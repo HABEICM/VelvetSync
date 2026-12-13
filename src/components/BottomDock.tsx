@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  Activity,
   Bell,
   Check,
   Copy,
@@ -50,6 +51,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
 
   const [audioMenuOpen, setAudioMenuOpen] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
+  const [refreshingDevices, setRefreshingDevices] = useState(false);
   const audioPopoverRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -66,6 +68,15 @@ export const BottomDock: React.FC<BottomDockProps> = ({
     return () => window.removeEventListener("mousedown", onDown);
   }, [audioMenuOpen]);
 
+  const handleRefreshDevices = async () => {
+    setRefreshingDevices(true);
+    try {
+      await webrtc.refreshAudioDevices(true);
+    } finally {
+      setRefreshingDevices(false);
+    }
+  };
+
   const handleCopyInvite = async () => {
     const shareUrl =
       localServerInfo?.running && localServerInfo.local_ips.length > 0
@@ -81,6 +92,8 @@ export const BottomDock: React.FC<BottomDockProps> = ({
       pushToast("Не удалось скопировать приглашение", "warning");
     }
   };
+
+  const micLevel = Math.min(100, Math.max(0, Math.round(webrtc.localMicLevel)));
 
   return (
     <div className="shrink-0 flex justify-center pt-1 pb-1">
@@ -156,12 +169,14 @@ export const BottomDock: React.FC<BottomDockProps> = ({
           <button
             type="button"
             onClick={() => {
-              if (!audioMenuOpen) void webrtc.refreshAudioDevices();
+              if (!audioMenuOpen) {
+                void handleRefreshDevices();
+              }
               setAudioMenuOpen((v) => !v);
             }}
             className={`p-2.5 rounded-xl border transition-all ${
               audioMenuOpen
-                ? "bg-[#F5A623]/20 border-[#F5A623]/50 text-[#F5A623]"
+                ? "accent-pill-active"
                 : "bg-white/[0.05] border-white/[0.09] text-zinc-300 hover:text-white hover:bg-white/[0.11]"
             }`}
             title="Настройки микрофона, наушников и звуков UI"
@@ -178,11 +193,16 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                 </span>
                 <button
                   type="button"
-                  onClick={() => void webrtc.refreshAudioDevices()}
+                  onClick={() => void handleRefreshDevices()}
+                  disabled={refreshingDevices}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-zinc-400 hover:text-white hover:bg-white/10 transition-colors"
-                  title="Обновить устройства"
+                  title="Обновить устройства (с запросом доступа к микрофону)"
                 >
-                  <RefreshCw className="w-3 h-3" />
+                  <RefreshCw
+                    className={`w-3 h-3 ${
+                      refreshingDevices ? "animate-spin" : ""
+                    }`}
+                  />
                   <span>Обновить</span>
                 </button>
               </div>
@@ -190,13 +210,13 @@ export const BottomDock: React.FC<BottomDockProps> = ({
               {/* Microphone Input */}
               <div className="space-y-1.5">
                 <label className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
-                  <Mic className="w-3.5 h-3.5 text-[#FF6B4A]" />
+                  <Mic className="w-3.5 h-3.5 accent-text" />
                   <span>Микрофон (Ввод)</span>
                 </label>
                 <select
                   value={selectedMicId}
                   onChange={(e) => setSelectedMicId(e.target.value)}
-                  className="glass-input py-2 px-3 text-xs rounded-xl bg-[#101217]"
+                  className="glass-input py-2 px-3 text-xs rounded-xl bg-[#0F1219]"
                 >
                   <option value="">По умолчанию (Системный)</option>
                   {webrtc.audioDevices.map((dev, i) => (
@@ -205,6 +225,39 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                     </option>
                   ))}
                 </select>
+
+                {/* Real-time Mic Input Level Meter */}
+                <div className="pt-1.5 space-y-1">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="inline-flex items-center gap-1 text-zinc-400">
+                      <Activity className="w-3 h-3 text-[#22C55E]" />
+                      <span>Уровень микрофона</span>
+                    </span>
+                    <span className="font-mono text-zinc-300">
+                      {webrtc.voiceActive
+                        ? micMuted || deafened
+                          ? "Выкл."
+                          : `${micLevel}%`
+                        : "Войдите в голос"}
+                    </span>
+                  </div>
+                  <div className="h-2 w-full rounded-full bg-white/[0.08] overflow-hidden border border-white/[0.06]">
+                    <div
+                      className="h-full rounded-full transition-all duration-75"
+                      style={{
+                        width: `${
+                          webrtc.voiceActive && !micMuted && !deafened
+                            ? micLevel
+                            : 0
+                        }%`,
+                        background:
+                          micLevel > 78
+                            ? "linear-gradient(90deg, #22C55E 0%, #F59E0B 65%, #EF4444 100%)"
+                            : "linear-gradient(90deg, #22C55E 0%, var(--accent-1) 100%)",
+                      }}
+                    />
+                  </div>
+                </div>
               </div>
 
               {/* Speaker / Headphones Output */}
@@ -217,7 +270,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                   <button
                     type="button"
                     onClick={() => playUiSound("test")}
-                    className="text-[11px] font-medium text-[#FF6B4A] hover:text-[#FF8585] transition-colors"
+                    className="text-[11px] font-medium accent-text hover:underline transition-colors"
                   >
                     Проверить звук
                   </button>
@@ -225,7 +278,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                 <select
                   value={selectedSpeakerId}
                   onChange={(e) => setSelectedSpeakerId(e.target.value)}
-                  className="glass-input py-2 px-3 text-xs rounded-xl bg-[#101217]"
+                  className="glass-input py-2 px-3 text-xs rounded-xl bg-[#0F1219]"
                 >
                   <option value="">По умолчанию (Системный)</option>
                   {webrtc.speakerDevices.map((dev, i) => (
@@ -275,7 +328,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
           }
           className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium border transition-all ${
             webrtc.screenSharing
-              ? "bg-[#FF4D4D]/25 border-[#FF4D4D]/55 text-red-100 hover:bg-[#FF4D4D]/35"
+              ? "accent-pill-active"
               : "bg-white/[0.05] border-white/[0.09] text-zinc-100 hover:bg-white/[0.11]"
           }`}
           title={
@@ -307,7 +360,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
           {copiedInvite ? (
             <Check className="w-4 h-4 text-[#22C55E]" />
           ) : (
-            <Copy className="w-4 h-4 text-[#FF6B4A]" />
+            <Copy className="w-4 h-4 accent-text" />
           )}
           <span className="hidden md:inline">Пригласить</span>
         </button>

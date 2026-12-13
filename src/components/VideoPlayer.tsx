@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Hls from "hls.js";
 import {
+  CheckCircle2,
   ExternalLink,
   Film,
   Gauge,
@@ -15,6 +16,7 @@ import {
   Play,
   RotateCw,
   Settings2,
+  Star,
   Volume2,
   VolumeX,
   X,
@@ -45,6 +47,115 @@ interface VideoPlayerProps {
 type SinkableMediaElement = HTMLMediaElement & {
   setSinkId?: (id: string) => Promise<void>;
 };
+
+/* Minimal YouTube IFrame Player API typings */
+interface YTPlayerInstance {
+  playVideo: () => void;
+  pauseVideo: () => void;
+  seekTo: (seconds: number, allowSeekAhead: boolean) => void;
+  getCurrentTime: () => number;
+  getPlaybackRate: () => number;
+  setPlaybackRate: (rate: number) => void;
+  getPlayerState: () => number;
+  setVolume: (volume: number) => void;
+  mute: () => void;
+  unMute: () => void;
+  destroy: () => void;
+}
+
+interface YTNamespace {
+  Player: new (
+    el: HTMLElement | string,
+    opts: {
+      videoId: string;
+      width?: string | number;
+      height?: string | number;
+      playerVars?: Record<string, string | number>;
+      events?: {
+        onReady?: (ev: { target: YTPlayerInstance }) => void;
+        onStateChange?: (ev: {
+          target: YTPlayerInstance;
+          data: number;
+        }) => void;
+      };
+    }
+  ) => YTPlayerInstance;
+  PlayerState?: {
+    PLAYING: number;
+    PAUSED: number;
+    BUFFERING: number;
+    ENDED: number;
+  };
+}
+
+declare global {
+  interface Window {
+    YT?: YTNamespace;
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+let ytApiPromise: Promise<YTNamespace> | null = null;
+
+function loadYouTubeIframeApi(): Promise<YTNamespace> {
+  if (typeof window === "undefined") {
+    return Promise.reject(new Error("No window"));
+  }
+  if (window.YT?.Player) {
+    return Promise.resolve(window.YT);
+  }
+  if (ytApiPromise) {
+    return ytApiPromise;
+  }
+
+  ytApiPromise = new Promise<YTNamespace>((resolve, reject) => {
+    const prevCallback = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      try {
+        prevCallback?.();
+      } catch {
+        // Ignore previous callback errors
+      }
+      if (window.YT?.Player) {
+        resolve(window.YT);
+      } else {
+        reject(new Error("YouTube IFrame API недоступен"));
+      }
+    };
+
+    const existingScript = document.querySelector(
+      'script[src="https://www.youtube.com/iframe_api"]'
+    );
+    if (!existingScript) {
+      const script = document.createElement("script");
+      script.src = "https://www.youtube.com/iframe_api";
+      script.async = true;
+      script.onerror = () => {
+        ytApiPromise = null;
+        reject(new Error("Не удалось загрузить YouTube IFrame API"));
+      };
+      document.head.appendChild(script);
+    }
+  });
+
+  return ytApiPromise;
+}
+
+function extractYoutubeVideoId(url: string): string | null {
+  if (!url) return null;
+  const patterns = [
+    /(?:youtube-nocookie\.com|youtube\.com)\/embed\/([a-zA-Z0-9_-]{11})/,
+    /youtu\.be\/([a-zA-Z0-9_-]{11})/,
+    /[?&]v=([a-zA-Z0-9_-]{11})/,
+    /youtube\.com\/shorts\/([a-zA-Z0-9_-]{11})/,
+    /youtube\.com\/live\/([a-zA-Z0-9_-]{11})/,
+  ];
+  for (const re of patterns) {
+    const m = url.match(re);
+    if (m?.[1]) return m[1];
+  }
+  return null;
+}
 
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 const QUICK_REACTIONS = ["🔥", "😂", "😱", "💀", "❤️", "🍿", "👑", "👏"];
@@ -83,6 +194,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   hasOpenModal = false,
 }) => {
   const media = useRoomStore((s) => s.media);
+  const peers = useRoomStore((s) => s.peers);
+  const readiness = useRoomStore((s) => s.readiness);
+  const mediaRatings = useRoomStore((s) => s.mediaRatings);
   const reactions = useRoomStore((s) => s.reactions);
   const lastPauseReason = useRoomStore((s) => s.lastPauseReason);
   const serverUrl = useRoomStore((s) => s.serverUrl);
@@ -96,13 +210,26 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const setScreenShareVolume = useSettingsStore((s) => s.setScreenShareVolume);
   const selectedSpeakerId = useSettingsStore((s) => s.selectedSpeakerId);
   const deafened = useSettingsStore((s) => s.deafened);
+  const savePersonalRating = useSettingsStore((s) => s.savePersonalRating);
 
-  const { sendMediaLoad, sendMediaControl, sendReaction } = useRoomSocket();
+  const {
+    sendMediaLoad,
+    sendMediaControl,
+    sendReaction,
+    sendMediaReady,
+    sendRateMedia,
+  } = useRoomSocket();
 
   const [urlInput, setUrlInput] = useState("");
   const [resolving, setResolving] = useState(false);
 
-  // Inline Embedded Cinema WebView state (for Zona, LordFilm, Kinogo, Rezka, AnimeGO, or manual)
+  // Rating popover state
+  const [ratingOpen, setRatingOpen] = useState(false);
+  const [ratingScore, setRatingScore] = useState(9);
+  const [ratingHover, setRatingHover] = useState<number | null>(null);
+  const [ratingComment, setRatingComment] = useState("");
+
+  // Inline Embedded Cinema WebView state
   const [manualInlineUrl, setManualInlineUrl] = useState<string | null>(null);
   const [dismissedInlineItemId, setDismissedInlineItemId] = useState<
     string | null
@@ -174,11 +301,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     el.play().catch(() => {});
   }, [activeScreen, screenShareVolume, deafened, selectedSpeakerId]);
 
-  // Video player refs & state
+  // Video & YouTube player refs
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const ytContainerRef = useRef<HTMLDivElement>(null);
+  const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
+  const ytReadyRef = useRef(false);
   const suppressSyncUntilRef = useRef<number>(0);
+  const readySentMediaIdRef = useRef<string | null>(null);
 
   const [selectedQualityIdx, setSelectedQualityIdx] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
@@ -191,15 +322,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     null
   );
   const [localMuted, setLocalMuted] = useState(false);
-  const hideControlsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [ytApiError, setYtApiError] = useState(false);
+  const hideControlsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
 
   const item = media.current;
 
   useEffect(() => {
     setSelectedQualityIdx(0);
     setOpenMenu(null);
+    setRatingOpen(false);
+    setRatingComment("");
     setManualInlineUrl(null);
     setDismissedInlineItemId(null);
+    setYtApiError(false);
+    readySentMediaIdRef.current = null;
   }, [item?.id]);
 
   const activeQuality: MediaQuality | null =
@@ -210,9 +348,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const rawPlayUrl = activeQuality?.url || item?.url || "";
   const activeSourceType =
     activeQuality?.source_type || item?.source_type || "direct";
-  const isYoutubeEmbed =
-    rawPlayUrl.includes("youtube-nocookie.com/embed/") ||
-    rawPlayUrl.includes("youtube.com/embed/");
+
+  const youtubeVideoId = useMemo(() => {
+    if (!item) return null;
+    const fromPlay = extractYoutubeVideoId(rawPlayUrl);
+    if (fromPlay) return fromPlay;
+    if (
+      activeSourceType === "embed" &&
+      (item.original_url.includes("youtube.com") ||
+        item.original_url.includes("youtu.be"))
+    ) {
+      return extractYoutubeVideoId(item.original_url);
+    }
+    return null;
+  }, [item, rawPlayUrl, activeSourceType]);
+
+  const isYoutubeEmbed = Boolean(youtubeVideoId);
   const isNonYoutubeEmbed =
     Boolean(item) && activeSourceType === "embed" && !isYoutubeEmbed;
 
@@ -230,9 +381,163 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return item.needs_proxy ? buildProxyUrl(serverUrl, rawPlayUrl) : rawPlayUrl;
   }, [rawPlayUrl, item, isYoutubeEmbed, activeSourceType, serverUrl]);
 
+  // Mount YouTube IFrame Player API when a YouTube video is active
+  useEffect(() => {
+    if (!isYoutubeEmbed || !youtubeVideoId || !item || showInlineCinema || activeScreen) {
+      ytReadyRef.current = false;
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy();
+        } catch {
+          // Ignore destroy errors
+        }
+        ytPlayerRef.current = null;
+      }
+      return;
+    }
+
+    let cancelled = false;
+    ytReadyRef.current = false;
+
+    const mountYt = async () => {
+      try {
+        const YT = await loadYouTubeIframeApi();
+        if (cancelled || !ytContainerRef.current) return;
+
+        // Clean container and insert mount target div so React owns outer wrapper
+        ytContainerRef.current.innerHTML = "";
+        const mountDiv = document.createElement("div");
+        mountDiv.style.width = "100%";
+        mountDiv.style.height = "100%";
+        ytContainerRef.current.appendChild(mountDiv);
+
+        const mediaId = item.id;
+
+        const player = new YT.Player(mountDiv, {
+          videoId: youtubeVideoId,
+          width: "100%",
+          height: "100%",
+          playerVars: {
+            autoplay: 0,
+            rel: 0,
+            modestbranding: 1,
+            playsinline: 1,
+            origin: window.location.origin,
+          },
+          events: {
+            onReady: (ev) => {
+              if (cancelled) return;
+              ytPlayerRef.current = ev.target;
+              ytReadyRef.current = true;
+              readySentMediaIdRef.current = mediaId;
+              sendMediaReady(mediaId, true);
+
+              // Apply local volume settings
+              const settings = useSettingsStore.getState();
+              try {
+                if (settings.deafened) {
+                  ev.target.mute();
+                } else {
+                  ev.target.unMute();
+                  ev.target.setVolume(settings.masterMediaVolume);
+                }
+              } catch {
+                // Ignore
+              }
+
+              // Apply current room sync state
+              const state = useRoomStore.getState();
+              const expected = computeExpectedPosition(
+                state.media,
+                state.clockOffsetMs
+              );
+              suppressSyncUntilRef.current = Date.now() + 650;
+              try {
+                if (expected > 0.7) {
+                  ev.target.seekTo(expected, true);
+                }
+                const rate = state.media.playback_rate || 1;
+                ev.target.setPlaybackRate(rate);
+                if (state.media.is_playing) {
+                  ev.target.playVideo();
+                } else {
+                  ev.target.pauseVideo();
+                }
+              } catch {
+                // Ignore initial YT sync errors
+              }
+            },
+            onStateChange: (ev) => {
+              if (cancelled || !ytReadyRef.current) return;
+              if (Date.now() <= suppressSyncUntilRef.current) return;
+
+              const playingState = YT.PlayerState?.PLAYING ?? 1;
+              const pausedState = YT.PlayerState?.PAUSED ?? 2;
+
+              if (ev.data === playingState) {
+                const pos = ev.target.getCurrentTime?.() ?? 0;
+                const rate = ev.target.getPlaybackRate?.() ?? 1;
+                sendMediaControl("play", pos, rate);
+              } else if (ev.data === pausedState) {
+                const pos = ev.target.getCurrentTime?.() ?? 0;
+                const rate = ev.target.getPlaybackRate?.() ?? 1;
+                sendMediaControl("pause", pos, rate);
+              }
+            },
+          },
+        });
+
+        ytPlayerRef.current = player;
+      } catch {
+        if (!cancelled) {
+          setYtApiError(true);
+        }
+      }
+    };
+
+    void mountYt();
+
+    return () => {
+      cancelled = true;
+      ytReadyRef.current = false;
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy();
+        } catch {
+          // Ignore
+        }
+        ytPlayerRef.current = null;
+      }
+    };
+  }, [
+    isYoutubeEmbed,
+    youtubeVideoId,
+    item?.id,
+    showInlineCinema,
+    activeScreen,
+    sendMediaReady,
+    sendMediaControl,
+  ]);
+
+  // Sync volume/mute changes to active YouTube player
+  useEffect(() => {
+    const yt = ytPlayerRef.current;
+    if (!yt || !ytReadyRef.current) return;
+    try {
+      if (localMuted || deafened) {
+        yt.mute();
+      } else {
+        yt.unMute();
+        yt.setVolume(masterMediaVolume);
+      }
+    } catch {
+      // Ignore
+    }
+  }, [masterMediaVolume, localMuted, deafened]);
+
   // Mount / resize / cleanup native inline Cinema WebView inside embedSlotRef
   useEffect(() => {
-    if (!showInlineCinema || !inlineCinemaUrl || hasOpenModal) {
+    if (!showInlineCinema || !inlineCinemaUrl || hasOpenModal || ratingOpen) {
       void closeCinemaWebview().catch(() => {});
       return;
     }
@@ -297,6 +602,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     showInlineCinema,
     inlineCinemaUrl,
     hasOpenModal,
+    ratingOpen,
     inlineReloadNonce,
     pushToast,
   ]);
@@ -388,7 +694,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     item?.id,
   ]);
 
-  // Apply local volume, deafen, and speaker sinkId
+  // Apply local volume, deafen, and speaker sinkId to HTML5 <video>
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -401,7 +707,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }, [masterMediaVolume, localMuted, deafened, selectedSpeakerId]);
 
-  // React to remote sync events (video + inline cinema webview)
+  // React to remote sync events (YouTube IFrame API + HTML5 <video> + inline cinema webview)
   useEffect(() => {
     const expected = computeExpectedPosition(media, clockOffsetMs);
 
@@ -412,6 +718,31 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       ).catch(() => {});
     }
 
+    // YouTube IFrame API sync
+    if (isYoutubeEmbed && ytPlayerRef.current && ytReadyRef.current) {
+      const yt = ytPlayerRef.current;
+      suppressSyncUntilRef.current = Date.now() + 500;
+      try {
+        const cur = yt.getCurrentTime?.() ?? 0;
+        if (Number.isFinite(expected) && Math.abs(cur - expected) > 0.7) {
+          yt.seekTo(expected, true);
+        }
+        const targetRate = media.playback_rate || 1;
+        if (Math.abs((yt.getPlaybackRate?.() ?? 1) - targetRate) > 0.01) {
+          yt.setPlaybackRate(targetRate);
+        }
+        if (media.is_playing) {
+          yt.playVideo();
+        } else {
+          yt.pauseVideo();
+        }
+      } catch {
+        // Ignore YT sync errors
+      }
+      return;
+    }
+
+    // HTML5 / HLS <video> sync
     const video = videoRef.current;
     if (!video || !item || isYoutubeEmbed || showInlineCinema || activeScreen) {
       return;
@@ -457,18 +788,33 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (
       !media.is_playing ||
       !item ||
-      isYoutubeEmbed ||
       showInlineCinema ||
       activeScreen
     ) {
       return;
     }
     const timer = setInterval(() => {
-      const video = videoRef.current;
-      if (!video || video.paused || video.readyState < 2 || isSeeking) return;
       const state = useRoomStore.getState();
       if (!state.media.is_playing) return;
       const expected = computeExpectedPosition(state.media, state.clockOffsetMs);
+
+      if (isYoutubeEmbed) {
+        const yt = ytPlayerRef.current;
+        if (!yt || !ytReadyRef.current) return;
+        try {
+          const cur = yt.getCurrentTime?.() ?? 0;
+          if (Math.abs(cur - expected) > 1.2) {
+            suppressSyncUntilRef.current = Date.now() + 500;
+            yt.seekTo(expected, true);
+          }
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+
+      const video = videoRef.current;
+      if (!video || video.paused || video.readyState < 2 || isSeeking) return;
       if (Math.abs(video.currentTime - expected) > 1.0) {
         suppressSyncUntilRef.current = Date.now() + 350;
         video.currentTime = expected;
@@ -589,6 +935,23 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     sendMediaControl("rate", video.currentTime || 0, rate);
   };
 
+  const handleSubmitRating = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!item) return;
+    const trimmed = ratingComment.trim();
+    sendRateMedia(item.id, item.title, ratingScore, trimmed || undefined);
+    savePersonalRating({
+      id: item.id,
+      title: item.title,
+      score: ratingScore,
+      comment: trimmed || undefined,
+      ratedAt: Date.now(),
+    });
+    pushToast(`Ваша оценка ${ratingScore}/10 сохранена!`, "success");
+    setRatingComment("");
+    setRatingOpen(false);
+  };
+
   const toggleFullscreen = async (target: HTMLElement | null) => {
     if (!target) return;
     try {
@@ -612,6 +975,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const screenVolPct = `${deafened ? 0 : screenShareVolume}%`;
 
   const browserTargetUrl = urlInput.trim() || item?.original_url || "";
+  const currentRatingSummary = item ? mediaRatings[item.id] : undefined;
+  const showReadinessBarrier =
+    Boolean(readiness) &&
+    readiness!.media_id === item?.id &&
+    !readiness!.all_ready &&
+    readiness!.total_peers > 1;
 
   const renderReactionsOverlay = () => (
     <div className="pointer-events-none absolute inset-0 overflow-hidden z-20">
@@ -631,6 +1000,188 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       ))}
     </div>
   );
+
+  const renderSyncReadyOverlay = () => {
+    if (!showReadinessBarrier || !readiness) return null;
+    const readySet = new Set(readiness.ready_peer_ids);
+    return (
+      <div className="absolute inset-0 z-30 bg-[#0B0D12]/72 backdrop-blur-md flex items-center justify-center p-4 animate-fade-in">
+        <div className="glass-panel glow-border rounded-3xl p-5 max-w-md w-full text-center space-y-4 animate-modal-in">
+          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full accent-pill text-xs font-semibold">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            <span>
+              Синхронизация загрузки: {readiness.ready_peer_ids.length} /{" "}
+              {readiness.total_peers} готовы
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            {peers.map((peer) => {
+              const isReady = readySet.has(peer.peer_id);
+              const initials = (peer.nickname || "?").slice(0, 2).toUpperCase();
+              return (
+                <div
+                  key={peer.peer_id}
+                  className={`flex items-center gap-2 px-2.5 py-1.5 rounded-2xl border text-xs ${
+                    isReady
+                      ? "bg-[#22C55E]/12 border-[#22C55E]/35 text-emerald-100"
+                      : "bg-white/[0.04] border-white/10 text-zinc-300"
+                  }`}
+                >
+                  <div
+                    className="w-6 h-6 rounded-full overflow-hidden flex items-center justify-center text-[10px] font-bold text-white shrink-0"
+                    style={{ backgroundColor: peer.avatar_color || "#FF4D4D" }}
+                  >
+                    {peer.avatar_url ? (
+                      <img
+                        src={peer.avatar_url}
+                        alt={peer.nickname}
+                        className="w-full h-full object-cover rounded-full"
+                      />
+                    ) : (
+                      initials
+                    )}
+                  </div>
+                  <span className="max-w-[96px] truncate font-medium">
+                    {peer.nickname}
+                  </span>
+                  {isReady ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[#22C55E] shrink-0" />
+                  ) : (
+                    <Loader2 className="w-3.5 h-3.5 text-zinc-400 animate-spin shrink-0" />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => sendMediaControl("play", 0, 1)}
+            className="velvet-btn px-5 py-2 text-xs rounded-xl"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" />
+            <span>Запустить сейчас</span>
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderRatingPopover = (positionClass: string) => {
+    if (!ratingOpen || !item) return null;
+    const displayStar = ratingHover ?? ratingScore;
+    return (
+      <div
+        className={`absolute ${positionClass} w-80 glass-panel glow-border rounded-2xl p-4 z-50 animate-modal-in space-y-3 text-left`}
+      >
+        <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.08]">
+          <div className="min-w-0">
+            <div className="text-xs font-bold text-white flex items-center gap-1.5">
+              <Star className="w-3.5 h-3.5 text-[#F5A623] fill-[#F5A623]" />
+              <span>Оценить просмотр</span>
+            </div>
+            <div className="text-[11px] text-zinc-400 truncate mt-0.5">
+              {item.title}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRatingOpen(false)}
+            className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmitRating} className="space-y-2.5">
+          {/* 1-10 Interactive Stars */}
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-zinc-400">Ваша оценка:</span>
+              <span className="font-mono font-bold text-[#F5A623]">
+                {displayStar} / 10
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-0.5 py-1">
+              {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((star) => {
+                const filled = star <= displayStar;
+                return (
+                  <button
+                    key={star}
+                    type="button"
+                    onMouseEnter={() => setRatingHover(star)}
+                    onMouseLeave={() => setRatingHover(null)}
+                    onClick={() => setRatingScore(star)}
+                    className="p-0.5 transition-transform hover:scale-125 active:scale-95"
+                    title={`${star} из 10`}
+                  >
+                    <Star
+                      className={`w-5 h-5 transition-colors ${
+                        filled
+                          ? "text-[#F5A623] fill-[#F5A623]"
+                          : "text-zinc-600 hover:text-zinc-400"
+                      }`}
+                    />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <input
+            type="text"
+            value={ratingComment}
+            onChange={(e) => setRatingComment(e.target.value)}
+            placeholder="Короткий отзыв (необязательно)..."
+            maxLength={140}
+            className="glass-input py-1.5 px-3 text-xs rounded-xl"
+          />
+
+          <button
+            type="submit"
+            className="velvet-btn w-full py-2 text-xs rounded-xl"
+          >
+            Сохранить оценку ({ratingScore}/10)
+          </button>
+        </form>
+
+        {/* Room Friends' Ratings */}
+        {currentRatingSummary && currentRatingSummary.ratings.length > 0 && (
+          <div className="pt-2.5 border-t border-white/[0.08] space-y-1.5 max-h-36 overflow-y-auto">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-zinc-400 font-medium">
+                Оценки комнаты ({currentRatingSummary.ratings.length})
+              </span>
+              <span className="font-mono font-bold text-[#F5A623]">
+                Средняя: ★ {currentRatingSummary.average.toFixed(1)}
+              </span>
+            </div>
+            {currentRatingSummary.ratings.map((entry) => (
+              <div
+                key={entry.peer_id}
+                className="rounded-xl px-2.5 py-1.5 bg-[#0F1219] border border-white/[0.06] text-[11px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-zinc-200 truncate">
+                    {entry.nickname}
+                  </span>
+                  <span className="font-mono font-bold text-[#F5A623] shrink-0">
+                    ★ {entry.score}
+                  </span>
+                </div>
+                {entry.comment && (
+                  <p className="text-zinc-400 mt-0.5 leading-snug break-words">
+                    {entry.comment}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="flex flex-col flex-1 min-h-0 gap-3">
@@ -653,10 +1204,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           <button
             type="button"
             onClick={() => handleOpenInlineCinema(browserTargetUrl)}
-            className="glass-btn px-3 py-2 text-xs rounded-xl shrink-0 border-[#FF4D4D]/30 hover:border-[#FF4D4D]/60 text-zinc-200"
+            className="glass-btn px-3 py-2 text-xs rounded-xl shrink-0 text-zinc-200"
             title="Открыть сайт прямо внутри окна плеера (Zona, LordFilm, Kinogo, Rezka)"
           >
-            <Globe className="w-3.5 h-3.5 text-[#FF6B4A]" />
+            <Globe className="w-3.5 h-3.5 accent-text" />
             <span className="hidden lg:inline">Кино-браузер</span>
           </button>
         )}
@@ -688,8 +1239,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 onClick={() => setActiveScreenId(active ? null : sc.id)}
                 className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium transition-all border ${
                   active
-                    ? "bg-[#FF4D4D]/20 border-[#FF4D4D]/60 text-white"
-                    : "bg-[#1A1D24] border-white/10 text-zinc-300 hover:bg-[#222630]"
+                    ? "accent-pill-active"
+                    : "bg-[#1A1D26] border-white/10 text-zinc-300 hover:bg-[#222633]"
                 }`}
               >
                 <span className="w-2 h-2 rounded-full bg-[#FF4D4D] animate-pulse" />
@@ -735,7 +1286,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             <div className="flex items-center gap-2.5">
               {!activeScreen.isLocal ? (
                 <>
-                  <Volume2 className="w-4 h-4 text-[#FF6B4A] shrink-0" />
+                  <Volume2 className="w-4 h-4 accent-text shrink-0" />
                   <span className="text-xs text-zinc-300 hidden sm:inline">
                     Звук экрана
                   </span>
@@ -788,11 +1339,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       ) : showInlineCinema && inlineCinemaUrl ? (
         /* INLINE EMBEDDED CINEMA WEBVIEW (Zona, LordFilm, Kinogo, Rezka, AnimeGO) */
-        <div className="relative flex-1 min-h-0 rounded-3xl overflow-hidden bg-[#0C0D10] border border-white/[0.08] shadow-lg flex flex-col">
-          {/* Compact Top Toolbar */}
+        <div className="relative flex-1 min-h-0 rounded-3xl overflow-hidden bg-[#0B0D12] border border-white/[0.08] shadow-lg flex flex-col">
           <div className="glass-panel px-3.5 py-2 flex items-center justify-between gap-2 border-b border-white/[0.08] flex-wrap shrink-0">
             <div className="flex items-center gap-2 min-w-0">
-              <Globe className="w-4 h-4 text-[#FF6B4A] shrink-0" />
+              <Globe className="w-4 h-4 accent-text shrink-0" />
               <span className="text-xs font-medium text-zinc-200 truncate max-w-[180px] sm:max-w-[260px]">
                 {item?.title || inlineCinemaUrl}
               </span>
@@ -857,16 +1407,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             </div>
           </div>
 
-          {/* Native Child WebView Slot */}
           <div
             ref={embedSlotRef}
             className="relative flex-1 min-h-0 w-full bg-[#090A0D] flex items-center justify-center"
           >
             {isTauriEnv() ? (
               <div className="flex flex-col items-center gap-2 text-zinc-500 text-xs select-none pointer-events-none">
-                <Loader2 className="w-5 h-5 animate-spin text-[#FF6B4A]" />
+                <Loader2 className="w-5 h-5 animate-spin accent-text" />
                 <span>
-                  {hasOpenModal
+                  {hasOpenModal || ratingOpen
                     ? "Встроенный кино-браузер временно скрыт..."
                     : "Загрузка встроенного кино-браузера..."}
                 </span>
@@ -886,8 +1435,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         /* Empty Cinema State */
         <div className="relative flex-1 min-h-0 rounded-3xl glass-card border border-white/[0.08] flex flex-col items-center justify-center p-8 text-center overflow-hidden">
           {renderReactionsOverlay()}
-          <div className="w-20 h-20 rounded-3xl bg-[#FF4D4D]/15 border border-[#FF4D4D]/30 flex items-center justify-center mb-4">
-            <Film className="w-9 h-9 text-[#FF6B4A]" />
+          <div className="w-20 h-20 rounded-3xl accent-pill flex items-center justify-center mb-4">
+            <Film className="w-9 h-9" />
           </div>
           <h3 className="text-lg font-semibold text-white">
             Кинозал готов к просмотру
@@ -900,52 +1449,85 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             <button
               type="button"
               onClick={onOpenScreenShare}
-              className="glass-btn px-4 py-2.5 text-xs sm:text-sm border-white/15 hover:border-[#FF4D4D]/50"
+              className="glass-btn px-4 py-2.5 text-xs sm:text-sm border-white/15"
             >
-              <MonitorUp className="w-4 h-4 text-[#FF6B4A]" />
+              <MonitorUp className="w-4 h-4 accent-text" />
               <span>Показать экран участникам</span>
             </button>
           </div>
         </div>
       ) : isYoutubeEmbed ? (
-        /* YouTube IFrame View */
+        /* TRUE YOUTUBE IFRAME PLAYER API SYNC VIEW */
         <div className="relative flex-1 min-h-0 rounded-3xl overflow-hidden bg-black border border-white/[0.08] shadow-lg flex flex-col">
           {renderReactionsOverlay()}
+          {renderSyncReadyOverlay()}
 
-          <div className="glass-panel px-4 py-2.5 flex items-center justify-between gap-2.5 border-b border-white/[0.08] flex-wrap">
+          <div className="glass-panel px-4 py-2.5 flex items-center justify-between gap-2.5 border-b border-white/[0.08] flex-wrap relative z-30">
             <div className="flex items-center gap-2 min-w-0">
               <ExternalLink className="w-4 h-4 text-[#F5A623] shrink-0" />
-              <span className="text-xs text-zinc-200 truncate font-medium">
+              <span className="text-xs text-zinc-200 truncate font-medium max-w-[220px] sm:max-w-[360px]">
                 {item.title}
               </span>
+              <span className="hidden md:inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#22C55E]/15 border border-[#22C55E]/35 text-emerald-300">
+                YT API Sync
+              </span>
             </div>
-            <div className="flex items-center gap-2 flex-wrap">
+
+            <div className="flex items-center gap-1.5 flex-wrap relative">
+              {/* Movie Rating Button */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setRatingOpen((v) => !v)}
+                  className={`glass-btn px-2.5 py-1.5 text-xs rounded-xl shrink-0 ${
+                    ratingOpen
+                      ? "accent-pill-active"
+                      : "text-amber-200 border-[#F5A623]/30 hover:border-[#F5A623]/60"
+                  }`}
+                >
+                  <Star className="w-3.5 h-3.5 text-[#F5A623] fill-[#F5A623]" />
+                  <span>
+                    {currentRatingSummary && currentRatingSummary.ratings.length > 0
+                      ? currentRatingSummary.average.toFixed(1)
+                      : "Оценить"}
+                  </span>
+                </button>
+                {renderRatingPopover("top-full right-0 mt-2")}
+              </div>
+
               <button
                 type="button"
                 onClick={() => handleOpenInlineCinema(item.original_url)}
-                className="glass-btn px-3 py-1.5 text-xs rounded-xl shrink-0"
+                className="glass-btn px-2.5 py-1.5 text-xs rounded-xl shrink-0"
               >
-                <Globe className="w-3.5 h-3.5 text-[#FF6B4A]" />
-                <span>В кино-браузере</span>
+                <Globe className="w-3.5 h-3.5 accent-text" />
+                <span className="hidden sm:inline">В кино-браузере</span>
               </button>
               <button
                 type="button"
                 onClick={onOpenScreenShare}
-                className="glass-btn px-3 py-1.5 text-xs rounded-xl shrink-0"
+                className="glass-btn px-2.5 py-1.5 text-xs rounded-xl shrink-0"
               >
                 <MonitorUp className="w-3.5 h-3.5 text-[#F5A623]" />
-                <span>Экран</span>
+                <span className="hidden sm:inline">Экран</span>
               </button>
             </div>
           </div>
 
-          <iframe
-            src={effectiveUrl}
-            title={item.title}
-            allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
-            allowFullScreen
-            className="w-full flex-1 border-0 bg-black"
-          />
+          {/* YouTube IFrame API Mount Slot (fallback iframe if API blocked) */}
+          <div className="relative flex-1 min-h-0 w-full bg-black">
+            {ytApiError ? (
+              <iframe
+                src={effectiveUrl}
+                title={item.title}
+                allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+                allowFullScreen
+                className="w-full h-full border-0 bg-black"
+              />
+            ) : (
+              <div ref={ytContainerRef} className="w-full h-full" />
+            )}
+          </div>
 
           <div className="glass-panel px-3 py-1.5 border-t border-white/[0.07] flex items-center justify-between gap-2">
             <span className="text-[11px] text-zinc-400">Реакции зала:</span>
@@ -969,7 +1551,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           ref={containerRef}
           onMouseMove={revealControls}
           onMouseLeave={() => {
-            if (media.is_playing) {
+            if (media.is_playing && !ratingOpen) {
               setControlsVisible(false);
               setOpenMenu(null);
             }
@@ -980,6 +1562,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             ref={videoRef}
             playsInline
             onClick={handleTogglePlay}
+            onCanPlay={() => {
+              if (item && readySentMediaIdRef.current !== item.id) {
+                readySentMediaIdRef.current = item.id;
+                sendMediaReady(item.id, true);
+              }
+            }}
             onTimeUpdate={(e) => {
               if (!isSeeking) {
                 setCurrentTime(e.currentTarget.currentTime);
@@ -1005,6 +1593,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           />
 
           {renderReactionsOverlay()}
+          {renderSyncReadyOverlay()}
 
           {/* Top Title & Pause Actor / Away Reason Badge */}
           <div
@@ -1036,7 +1625,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           </div>
 
           {/* Center Play Indicator when Paused */}
-          {!media.is_playing && (
+          {!media.is_playing && !showReadinessBarrier && (
             <button
               type="button"
               onClick={handleTogglePlay}
@@ -1050,7 +1639,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           {/* Bottom Custom Overlay Controls */}
           <div
             className={`absolute bottom-3 left-3 right-3 glass-panel rounded-2xl px-4 py-3 transition-all duration-200 z-30 ${
-              controlsVisible || !media.is_playing
+              controlsVisible || !media.is_playing || ratingOpen
                 ? "opacity-100 translate-y-0"
                 : "opacity-0 translate-y-2 pointer-events-none"
             }`}
@@ -1097,13 +1686,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 <button
                   type="button"
                   onClick={handleTogglePlay}
-                  className="p-2 rounded-xl bg-[#FF4D4D]/25 hover:bg-[#FF4D4D]/40 text-white border border-[#FF4D4D]/45 transition-colors"
+                  className="p-2 rounded-xl accent-pill-active transition-colors"
                   title={media.is_playing ? "Пауза" : "Воспроизвести"}
                 >
                   {media.is_playing ? (
                     <Pause className="w-4 h-4" />
                   ) : (
-                    <Play className="w-4 h-4 fill-white" />
+                    <Play className="w-4 h-4 fill-current" />
                   )}
                 </button>
 
@@ -1111,9 +1700,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 <div className="relative">
                   <button
                     type="button"
-                    onClick={() =>
-                      setOpenMenu((m) => (m === "away" ? null : "away"))
-                    }
+                    onClick={() => {
+                      setRatingOpen(false);
+                      setOpenMenu((m) => (m === "away" ? null : "away"));
+                    }}
                     className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
                       openMenu === "away"
                         ? "bg-[#F5A623]/20 border-[#F5A623]/50 text-amber-200"
@@ -1189,13 +1779,40 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               </div>
 
               <div className="flex items-center gap-1.5 relative">
+                {/* Movie Rating Button */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      setRatingOpen((v) => !v);
+                    }}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
+                      ratingOpen
+                        ? "accent-pill-active"
+                        : "bg-white/[0.06] hover:bg-white/[0.12] border-[#F5A623]/30 text-amber-200"
+                    }`}
+                    title="Оценить фильм / видео"
+                  >
+                    <Star className="w-3.5 h-3.5 text-[#F5A623] fill-[#F5A623]" />
+                    <span>
+                      {currentRatingSummary &&
+                      currentRatingSummary.ratings.length > 0
+                        ? currentRatingSummary.average.toFixed(1)
+                        : "Оценить"}
+                    </span>
+                  </button>
+                  {renderRatingPopover("bottom-full right-0 mb-2")}
+                </div>
+
                 {/* Speed Dropdown */}
                 <div className="relative">
                   <button
                     type="button"
-                    onClick={() =>
-                      setOpenMenu((m) => (m === "speed" ? null : "speed"))
-                    }
+                    onClick={() => {
+                      setRatingOpen(false);
+                      setOpenMenu((m) => (m === "speed" ? null : "speed"));
+                    }}
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-mono text-zinc-200 bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 transition-colors"
                     title="Скорость воспроизведения"
                   >
@@ -1212,7 +1829,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                           onClick={() => handleSpeedChange(rate)}
                           className={`w-full text-left px-2.5 py-1.5 rounded-xl text-xs font-mono transition-colors ${
                             media.playback_rate === rate
-                              ? "bg-[#FF4D4D]/25 text-white"
+                              ? "accent-pill-active"
                               : "text-zinc-300 hover:bg-white/10"
                           }`}
                         >
@@ -1228,13 +1845,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   <div className="relative">
                     <button
                       type="button"
-                      onClick={() =>
-                        setOpenMenu((m) => (m === "quality" ? null : "quality"))
-                      }
+                      onClick={() => {
+                        setRatingOpen(false);
+                        setOpenMenu((m) => (m === "quality" ? null : "quality"));
+                      }}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium text-zinc-200 bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 transition-colors"
                       title="Качество видео"
                     >
-                      <Settings2 className="w-3.5 h-3.5 text-[#FF6B4A]" />
+                      <Settings2 className="w-3.5 h-3.5 accent-text" />
                       <span>{activeQuality?.label || "Авто"}</span>
                     </button>
 
@@ -1250,7 +1868,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                             }}
                             className={`w-full text-left px-2.5 py-1.5 rounded-xl text-xs transition-colors ${
                               idx === selectedQualityIdx
-                                ? "bg-[#FF4D4D]/25 text-white font-semibold"
+                                ? "accent-pill-active font-semibold"
                                 : "text-zinc-300 hover:bg-white/10"
                             }`}
                           >

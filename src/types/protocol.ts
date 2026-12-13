@@ -1,4 +1,4 @@
-export type RoomMode = "video" | "music";
+export type RoomMode = "video" | "music" | "lounge";
 
 export type MediaSourceType = "direct" | "hls" | "embed";
 
@@ -37,10 +37,40 @@ export interface PeerInfo {
   peer_id: string;
   nickname: string;
   avatar_color: string;
+  avatar_url?: string | null;
+  status_text?: string | null;
   muted: boolean;
   deafened: boolean;
   speaking: boolean;
   screen_sharing: boolean;
+}
+
+export interface MediaRatingEntry {
+  peer_id: string;
+  nickname: string;
+  score: number;
+  comment?: string | null;
+  updated_at_ms: number;
+}
+
+export interface RoomPollOption {
+  text: string;
+  votes: string[];
+}
+
+export interface RoomPoll {
+  id: string;
+  question: string;
+  creator_nickname: string;
+  options: RoomPollOption[];
+  created_at_ms: number;
+}
+
+export interface RoomReadinessState {
+  media_id: string;
+  ready_peer_ids: string[];
+  total_peers: number;
+  all_ready: boolean;
 }
 
 export interface ChatMessageItem {
@@ -62,6 +92,8 @@ export type ClientMessage =
       room_id: string;
       nickname: string;
       avatar_color: string;
+      avatar_url?: string | null;
+      status_text?: string | null;
       mode: RoomMode;
       is_public: boolean;
     }
@@ -117,6 +149,28 @@ export type ClientMessage =
   | {
       type: "ping";
       client_ts_ms: number;
+    }
+  | {
+      type: "media_ready";
+      media_id: string;
+      ready: boolean;
+    }
+  | {
+      type: "rate_media";
+      media_id: string;
+      title: string;
+      score: number;
+      comment?: string | null;
+    }
+  | {
+      type: "create_poll";
+      question: string;
+      options: string[];
+    }
+  | {
+      type: "vote_poll";
+      poll_id: string;
+      option_index: number;
     };
 
 export type ServerMessage =
@@ -130,6 +184,8 @@ export type ServerMessage =
       peers: PeerInfo[];
       media: MediaPlaybackState;
       chat_history: ChatMessageItem[];
+      readiness?: RoomReadinessState | null;
+      polls?: RoomPoll[];
       server_ts_ms: number;
     }
   | {
@@ -199,6 +255,24 @@ export type ServerMessage =
       server_ts_ms: number;
     }
   | {
+      type: "room_readiness";
+      media_id: string;
+      ready_peer_ids: string[];
+      total_peers: number;
+      all_ready: boolean;
+    }
+  | {
+      type: "media_ratings";
+      media_id: string;
+      title: string;
+      ratings: MediaRatingEntry[];
+      average: number;
+    }
+  | {
+      type: "poll_updated";
+      poll: RoomPoll;
+    }
+  | {
       type: "error";
       message: string;
     };
@@ -247,4 +321,19 @@ export interface FloatingReaction {
   emoji: string;
   x: number;
   createdAt: number;
+}
+
+export type ThemePreset =
+  | "cinema-coral"
+  | "habeicm-lime"
+  | "ocean-pulse"
+  | "amber-gold"
+  | "midnight-rose";
+
+export interface PersonalRatingItem {
+  id: string;
+  title: string;
+  score: number;
+  comment?: string;
+  ratedAt: number;
 }

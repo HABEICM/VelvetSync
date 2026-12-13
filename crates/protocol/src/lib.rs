@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum RoomMode {
     Video,
     Music,
+    Lounge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,10 +70,38 @@ pub struct PeerInfo {
     pub peer_id: String,
     pub nickname: String,
     pub avatar_color: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub status_text: Option<String>,
     pub muted: bool,
     pub deafened: bool,
     pub speaking: bool,
     pub screen_sharing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaRatingEntry {
+    pub peer_id: String,
+    pub nickname: String,
+    pub score: u8,
+    pub comment: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomPollOption {
+    pub text: String,
+    pub votes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomPoll {
+    pub id: String,
+    pub question: String,
+    pub creator_nickname: String,
+    pub options: Vec<RoomPollOption>,
+    pub created_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +138,10 @@ pub enum ClientMessage {
         room_id: String,
         nickname: String,
         avatar_color: String,
+        #[serde(default)]
+        avatar_url: Option<String>,
+        #[serde(default)]
+        status_text: Option<String>,
         mode: RoomMode,
         #[serde(default)]
         is_public: bool,
@@ -154,6 +187,24 @@ pub enum ClientMessage {
     },
     Ping {
         client_ts_ms: u64,
+    },
+    MediaReady {
+        media_id: String,
+        ready: bool,
+    },
+    RateMedia {
+        media_id: String,
+        title: String,
+        score: u8,
+        comment: Option<String>,
+    },
+    CreatePoll {
+        question: String,
+        options: Vec<String>,
+    },
+    VotePoll {
+        poll_id: String,
+        option_index: usize,
     },
 }
 
@@ -229,6 +280,21 @@ pub enum ServerMessage {
         client_ts_ms: u64,
         server_ts_ms: u64,
     },
+    RoomReadiness {
+        media_id: String,
+        ready_peer_ids: Vec<String>,
+        total_peers: usize,
+        all_ready: bool,
+    },
+    MediaRatings {
+        media_id: String,
+        title: String,
+        ratings: Vec<MediaRatingEntry>,
+        average: f32,
+    },
+    PollUpdated {
+        poll: RoomPoll,
+    },
     Error {
         message: String,
     },
@@ -265,7 +331,9 @@ mod tests {
                 room_id: "VELVET-42".to_string(),
                 nickname: "Alice".to_string(),
                 avatar_color: "#e11d48".to_string(),
-                mode: RoomMode::Video,
+                avatar_url: Some("https://cdn.example.com/alice.png".to_string()),
+                status_text: Some("Смотрю кино".to_string()),
+                mode: RoomMode::Lounge,
                 is_public: true,
             },
             ClientMessage::CloseRoom,
@@ -305,6 +373,24 @@ mod tests {
             ClientMessage::Ping {
                 client_ts_ms: 1700000000123,
             },
+            ClientMessage::MediaReady {
+                media_id: "media-1".to_string(),
+                ready: true,
+            },
+            ClientMessage::RateMedia {
+                media_id: "media-1".to_string(),
+                title: "Sample Film".to_string(),
+                score: 9,
+                comment: Some("Отличный финал!".to_string()),
+            },
+            ClientMessage::CreatePoll {
+                question: "Что смотрим дальше?".to_string(),
+                options: vec!["Дюна".to_string(), "Интерстеллар".to_string()],
+            },
+            ClientMessage::VotePoll {
+                poll_id: "poll-1".to_string(),
+                option_index: 1,
+            },
         ];
 
         for msg in messages {
@@ -321,6 +407,8 @@ mod tests {
             peer_id: "peer-1".to_string(),
             nickname: "Alice".to_string(),
             avatar_color: "#6366f1".to_string(),
+            avatar_url: Some("https://cdn.example.com/avatar.png".to_string()),
+            status_text: Some("В эфире".to_string()),
             muted: false,
             deafened: false,
             speaking: true,
@@ -438,6 +526,51 @@ mod tests {
                 },
             ),
             (
+                "room_readiness",
+                ServerMessage::RoomReadiness {
+                    media_id: "media-1".to_string(),
+                    ready_peer_ids: vec!["peer-1".to_string()],
+                    total_peers: 2,
+                    all_ready: false,
+                },
+            ),
+            (
+                "media_ratings",
+                ServerMessage::MediaRatings {
+                    media_id: "media-1".to_string(),
+                    title: "Sample Film".to_string(),
+                    ratings: vec![MediaRatingEntry {
+                        peer_id: "peer-1".to_string(),
+                        nickname: "Alice".to_string(),
+                        score: 9,
+                        comment: Some("Шедевр".to_string()),
+                        updated_at_ms: 1700000003000,
+                    }],
+                    average: 9.0,
+                },
+            ),
+            (
+                "poll_updated",
+                ServerMessage::PollUpdated {
+                    poll: RoomPoll {
+                        id: "poll-1".to_string(),
+                        question: "Что дальше?".to_string(),
+                        creator_nickname: "Alice".to_string(),
+                        options: vec![
+                            RoomPollOption {
+                                text: "Фильм".to_string(),
+                                votes: vec!["peer-1".to_string()],
+                            },
+                            RoomPollOption {
+                                text: "Музыка".to_string(),
+                                votes: Vec::new(),
+                            },
+                        ],
+                        created_at_ms: 1700000004000,
+                    },
+                },
+            ),
+            (
                 "error",
                 ServerMessage::Error {
                     message: "Room not found".to_string(),
@@ -451,6 +584,36 @@ mod tests {
             let parsed: ServerMessage =
                 serde_json::from_value(value).expect("deserialize server message");
             assert_eq!(msg, parsed);
+        }
+    }
+
+    #[test]
+    fn lounge_mode_and_optional_profile_fields_deserialize() {
+        let mode: RoomMode = serde_json::from_str("\"lounge\"").expect("parse lounge mode");
+        assert_eq!(mode, RoomMode::Lounge);
+        assert_eq!(serde_json::to_string(&mode).unwrap(), "\"lounge\"");
+
+        let legacy_join = serde_json::json!({
+            "type": "join_room",
+            "room_id": "LEGACY-1",
+            "nickname": "Bob",
+            "avatar_color": "#3b82f6",
+            "mode": "video"
+        });
+        let parsed: ClientMessage =
+            serde_json::from_value(legacy_join).expect("parse legacy join_room");
+        match parsed {
+            ClientMessage::JoinRoom {
+                avatar_url,
+                status_text,
+                is_public,
+                ..
+            } => {
+                assert!(avatar_url.is_none());
+                assert!(status_text.is_none());
+                assert!(!is_public);
+            }
+            other => panic!("Unexpected variant: {other:?}"),
         }
     }
 }

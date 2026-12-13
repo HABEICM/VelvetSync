@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import type { PersonalRatingItem, ThemePreset } from "../types/protocol";
 
 export interface SettingsState {
   peerVolumes: Record<string, number>;
@@ -13,6 +14,8 @@ export interface SettingsState {
   soundEffectsEnabled: boolean;
   lastNickname: string;
   lastServerUrl: string;
+  themePreset: ThemePreset;
+  personalRatings: PersonalRatingItem[];
 
   setPeerVolume: (key: string, vol: number) => void;
   togglePeerMute: (key: string) => void;
@@ -26,6 +29,8 @@ export interface SettingsState {
   setSoundEffectsEnabled: (b: boolean) => void;
   setLastNickname: (n: string) => void;
   setLastServerUrl: (u: string) => void;
+  setThemePreset: (t: ThemePreset) => void;
+  savePersonalRating: (item: PersonalRatingItem) => void;
 }
 
 const clamp = (value: number, min: number, max: number): number =>
@@ -45,6 +50,8 @@ export const useSettingsStore = create<SettingsState>()(
       soundEffectsEnabled: true,
       lastNickname: "",
       lastServerUrl: "wss://velvetsync-server.onrender.com/ws",
+      themePreset: "cinema-coral",
+      personalRatings: [],
 
       setPeerVolume: (key, vol) =>
         set((state) => ({
@@ -93,6 +100,23 @@ export const useSettingsStore = create<SettingsState>()(
       setLastNickname: (n) => set({ lastNickname: n }),
 
       setLastServerUrl: (u) => set({ lastServerUrl: u }),
+
+      setThemePreset: (t) => set({ themePreset: t }),
+
+      savePersonalRating: (item) =>
+        set((state) => {
+          const normalized: PersonalRatingItem = {
+            ...item,
+            score: clamp(Math.round(item.score * 10) / 10, 0, 10),
+            ratedAt: item.ratedAt || Date.now(),
+          };
+          const filtered = state.personalRatings.filter(
+            (r) => r.id !== normalized.id
+          );
+          return {
+            personalRatings: [normalized, ...filtered].slice(0, 200),
+          };
+        }),
     }),
     {
       name: "velvetsync_settings_v2",
@@ -108,6 +132,8 @@ export const useSettingsStore = create<SettingsState>()(
         soundEffectsEnabled: state.soundEffectsEnabled,
         lastNickname: state.lastNickname,
         lastServerUrl: state.lastServerUrl,
+        themePreset: state.themePreset,
+        personalRatings: state.personalRatings,
       }),
     }
   )

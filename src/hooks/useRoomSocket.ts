@@ -17,6 +17,8 @@ export interface ConnectRoomParams {
   mode: RoomMode;
   nickname: string;
   avatarColor: string;
+  avatarUrl?: string | null;
+  statusText?: string | null;
   isPublic?: boolean;
 }
 
@@ -132,6 +134,12 @@ class RoomSocketManager {
         mode: params.mode,
         nickname: params.nickname.trim(),
         avatar_color: params.avatarColor,
+        ...(params.avatarUrl !== undefined
+          ? { avatar_url: params.avatarUrl }
+          : {}),
+        ...(params.statusText !== undefined
+          ? { status_text: params.statusText }
+          : {}),
         is_public: Boolean(params.isPublic),
       });
 
@@ -353,6 +361,42 @@ class RoomSocketManager {
         break;
       }
 
+      case "room_readiness": {
+        const prevReady = store.readiness;
+        const becameAllReady =
+          msg.all_ready &&
+          msg.total_peers > 1 &&
+          !(prevReady?.media_id === msg.media_id && prevReady.all_ready);
+        store.setReadiness({
+          media_id: msg.media_id,
+          ready_peer_ids: msg.ready_peer_ids,
+          total_peers: msg.total_peers,
+          all_ready: msg.all_ready,
+        });
+        if (becameAllReady) {
+          store.pushToast("Все участники готовы к просмотру!", "success");
+        }
+        break;
+      }
+
+      case "media_ratings": {
+        store.setMediaRatings(msg.media_id, {
+          title: msg.title,
+          ratings: msg.ratings,
+          average: msg.average,
+        });
+        break;
+      }
+
+      case "poll_updated": {
+        const isNewPoll = !store.polls.some((p) => p.id === msg.poll.id);
+        store.upsertPoll(msg.poll);
+        if (isNewPoll) {
+          store.pushToast(`Новый опрос: «${msg.poll.question}»`, "info");
+        }
+        break;
+      }
+
       case "error": {
         store.setError(msg.message);
         store.pushToast(msg.message, "error");
@@ -443,6 +487,57 @@ class RoomSocketManager {
     });
   }
 
+  public sendMediaReady(mediaId: string, ready: boolean): boolean {
+    const trimmed = mediaId.trim();
+    if (!trimmed) return false;
+    return this.send({
+      type: "media_ready",
+      media_id: trimmed,
+      ready,
+    });
+  }
+
+  public sendRateMedia(
+    mediaId: string,
+    title: string,
+    score: number,
+    comment?: string
+  ): boolean {
+    const trimmedId = mediaId.trim();
+    if (!trimmedId) return false;
+    const clampedScore = Math.min(10, Math.max(0, Math.round(score)));
+    const trimmedComment = comment?.trim();
+    return this.send({
+      type: "rate_media",
+      media_id: trimmedId,
+      title: title.trim() || trimmedId,
+      score: clampedScore,
+      comment: trimmedComment || null,
+    });
+  }
+
+  public sendCreatePoll(question: string, options: string[]): boolean {
+    const trimmedQuestion = question.trim();
+    const cleanedOptions = options.map((o) => o.trim()).filter(Boolean);
+    if (!trimmedQuestion || cleanedOptions.length < 2) return false;
+    return this.send({
+      type: "create_poll",
+      question: trimmedQuestion,
+      options: cleanedOptions,
+    });
+  }
+
+  public sendVotePoll(pollId: string, optionIndex: number): boolean {
+    const trimmedId = pollId.trim();
+    const idx = Math.floor(optionIndex);
+    if (!trimmedId || !Number.isFinite(idx) || idx < 0) return false;
+    return this.send({
+      type: "vote_poll",
+      poll_id: trimmedId,
+      option_index: idx,
+    });
+  }
+
   public subscribeRtcSignal(listener: RtcSignalListener): () => void {
     this.rtcListeners.add(listener);
     return () => {
@@ -530,6 +625,25 @@ export function useRoomSocket() {
     return roomSocket.subscribeRtcSignal(listener);
   }, []);
 
+  const sendMediaReady = useCallback((mediaId: string, ready: boolean) => {
+    return roomSocket.sendMediaReady(mediaId, ready);
+  }, []);
+
+  const sendRateMedia = useCallback(
+    (mediaId: string, title: string, score: number, comment?: string) => {
+      return roomSocket.sendRateMedia(mediaId, title, score, comment);
+    },
+    []
+  );
+
+  const sendCreatePoll = useCallback((question: string, options: string[]) => {
+    return roomSocket.sendCreatePoll(question, options);
+  }, []);
+
+  const sendVotePoll = useCallback((pollId: string, optionIndex: number) => {
+    return roomSocket.sendVotePoll(pollId, optionIndex);
+  }, []);
+
   return {
     connect,
     disconnect,
@@ -544,5 +658,9 @@ export function useRoomSocket() {
     sendVoiceState,
     sendRtcSignal,
     subscribeRtcSignal,
+    sendMediaReady,
+    sendRateMedia,
+    sendCreatePoll,
+    sendVotePoll,
   };
 }

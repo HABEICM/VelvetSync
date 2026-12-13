@@ -66,6 +66,8 @@ async fn room_sync_playback_and_rtc_signaling() {
             room_id: "MOVIE-NIGHT".to_string(),
             nickname: "Alice".to_string(),
             avatar_color: "#f43f5e".to_string(),
+            avatar_url: None,
+            status_text: None,
             mode: RoomMode::Video,
             is_public: false,
         },
@@ -94,6 +96,8 @@ async fn room_sync_playback_and_rtc_signaling() {
             room_id: "MOVIE-NIGHT".to_string(),
             nickname: "Bob".to_string(),
             avatar_color: "#3b82f6".to_string(),
+            avatar_url: None,
+            status_text: None,
             mode: RoomMode::Video,
             is_public: false,
         },
@@ -121,7 +125,7 @@ async fn room_sync_playback_and_rtc_signaling() {
         other => panic!("Expected PeerJoined on A, got {other:?}"),
     }
 
-    // Client A loads media with autoplay = true
+    // Client A loads media with autoplay = true (multi-peer starts paused with Ready Barrier)
     send_client(
         &mut client_a,
         &ClientMessage::MediaLoad {
@@ -140,10 +144,24 @@ async fn room_sync_playback_and_rtc_signaling() {
                 ..
             } => {
                 assert_eq!(item.title, "Test Movie");
-                assert!(is_playing);
+                assert!(!is_playing);
                 assert_eq!(actor_nickname, "Alice");
             }
             other => panic!("Expected MediaLoaded, got {other:?}"),
+        }
+        match recv_server(client).await {
+            ServerMessage::RoomReadiness {
+                media_id,
+                ready_peer_ids,
+                total_peers,
+                all_ready,
+            } => {
+                assert_eq!(media_id, "vid-1");
+                assert!(ready_peer_ids.is_empty());
+                assert_eq!(total_peers, 2);
+                assert!(!all_ready);
+            }
+            other => panic!("Expected RoomReadiness, got {other:?}"),
         }
     }
 
@@ -212,6 +230,8 @@ async fn room_sync_playback_and_rtc_signaling() {
             room_id: "MOVIE-NIGHT".to_string(),
             nickname: "Charlie".to_string(),
             avatar_color: "#10b981".to_string(),
+            avatar_url: None,
+            status_text: None,
             mode: RoomMode::Video,
             is_public: false,
         },
@@ -390,6 +410,8 @@ async fn auth_and_active_rooms_endpoints() {
             room_id: "PRIVATE-SECRET".to_string(),
             nickname: "Hidden Host".to_string(),
             avatar_color: "#ef4444".to_string(),
+            avatar_url: None,
+            status_text: None,
             mode: RoomMode::Video,
             is_public: false,
         },
@@ -415,6 +437,8 @@ async fn auth_and_active_rooms_endpoints() {
             room_id: "PUBLIC-CINEMA".to_string(),
             nickname: "Test Viewer".to_string(),
             avatar_color: "#8b5cf6".to_string(),
+            avatar_url: None,
+            status_text: None,
             mode: RoomMode::Video,
             is_public: true,
         },
@@ -484,6 +508,414 @@ async fn auth_and_active_rooms_endpoints() {
         rooms_after.iter().all(|r| r.room_id != "PUBLIC-CINEMA"),
         "Closed room must be removed immediately from /api/rooms"
     );
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn ready_barrier_ratings_and_polls() {
+    let mut server = start_embedded_server(0)
+        .await
+        .expect("start embedded server");
+    let ws_url = format!("ws://127.0.0.1:{}/ws", server.port);
+
+    let (mut client_a, _) = connect_async(&ws_url).await.expect("connect A");
+    send_client(
+        &mut client_a,
+        &ClientMessage::JoinRoom {
+            room_id: "LOUNGE-SYNC".to_string(),
+            nickname: "Alice".to_string(),
+            avatar_color: "#f43f5e".to_string(),
+            avatar_url: Some("https://cdn.example.com/alice.png".to_string()),
+            status_text: Some("Готова к кино".to_string()),
+            mode: RoomMode::Lounge,
+            is_public: false,
+        },
+    )
+    .await;
+    let peer_a_id = match recv_server(&mut client_a).await {
+        ServerMessage::RoomState {
+            self_peer_id,
+            mode,
+            peers,
+            ..
+        } => {
+            assert_eq!(mode, RoomMode::Lounge);
+            assert_eq!(
+                peers[0].avatar_url.as_deref(),
+                Some("https://cdn.example.com/alice.png")
+            );
+            assert_eq!(peers[0].status_text.as_deref(), Some("Готова к кино"));
+            self_peer_id
+        }
+        other => panic!("Expected RoomState for A, got {other:?}"),
+    };
+
+    let (mut client_b, _) = connect_async(&ws_url).await.expect("connect B");
+    send_client(
+        &mut client_b,
+        &ClientMessage::JoinRoom {
+            room_id: "LOUNGE-SYNC".to_string(),
+            nickname: "Bob".to_string(),
+            avatar_color: "#3b82f6".to_string(),
+            avatar_url: None,
+            status_text: None,
+            mode: RoomMode::Lounge,
+            is_public: false,
+        },
+    )
+    .await;
+    let _ = recv_server(&mut client_b).await; // RoomState
+    let _ = recv_server(&mut client_a).await; // PeerJoined(Bob)
+
+    // Load media -> both get MediaLoaded(is_playing=false) + RoomReadiness(all_ready=false)
+    send_client(
+        &mut client_a,
+        &ClientMessage::MediaLoad {
+            item: sample_item(),
+            autoplay: true,
+        },
+    )
+    .await;
+    for client in [&mut client_a, &mut client_b] {
+        match recv_server(client).await {
+            ServerMessage::MediaLoaded { is_playing, .. } => assert!(!is_playing),
+            other => panic!("Expected MediaLoaded, got {other:?}"),
+        }
+        match recv_server(client).await {
+            ServerMessage::RoomReadiness {
+                all_ready,
+                total_peers,
+                ready_peer_ids,
+                ..
+            } => {
+                assert!(!all_ready);
+                assert_eq!(total_peers, 2);
+                assert!(ready_peer_ids.is_empty());
+            }
+            other => panic!("Expected RoomReadiness, got {other:?}"),
+        }
+    }
+
+    // Peer A reports ready -> 1/2 ready, still paused
+    send_client(
+        &mut client_a,
+        &ClientMessage::MediaReady {
+            media_id: "vid-1".to_string(),
+            ready: true,
+        },
+    )
+    .await;
+    for client in [&mut client_a, &mut client_b] {
+        match recv_server(client).await {
+            ServerMessage::RoomReadiness {
+                ready_peer_ids,
+                total_peers,
+                all_ready,
+                ..
+            } => {
+                assert_eq!(ready_peer_ids, vec![peer_a_id.clone()]);
+                assert_eq!(total_peers, 2);
+                assert!(!all_ready);
+            }
+            other => panic!("Expected RoomReadiness(1/2), got {other:?}"),
+        }
+    }
+
+    // Peer B reports ready -> 2/2 all_ready + automatic MediaSync(Play)
+    send_client(
+        &mut client_b,
+        &ClientMessage::MediaReady {
+            media_id: "vid-1".to_string(),
+            ready: true,
+        },
+    )
+    .await;
+    for client in [&mut client_a, &mut client_b] {
+        match recv_server(client).await {
+            ServerMessage::RoomReadiness {
+                ready_peer_ids,
+                total_peers,
+                all_ready,
+                ..
+            } => {
+                assert_eq!(ready_peer_ids.len(), 2);
+                assert_eq!(total_peers, 2);
+                assert!(all_ready);
+            }
+            other => panic!("Expected RoomReadiness(2/2), got {other:?}"),
+        }
+        match recv_server(client).await {
+            ServerMessage::MediaSync {
+                action,
+                is_playing,
+                actor_nickname,
+                reason,
+                ..
+            } => {
+                assert_eq!(action, MediaAction::Play);
+                assert!(is_playing);
+                assert_eq!(actor_nickname, "Все готовы");
+                assert_eq!(reason.as_deref(), Some("Все участники загрузили видео"));
+            }
+            other => panic!("Expected auto-play MediaSync, got {other:?}"),
+        }
+    }
+
+    // Media ratings: Alice rates 8, Bob rates 10 (clamped from 15) -> average 9.0
+    send_client(
+        &mut client_a,
+        &ClientMessage::RateMedia {
+            media_id: "vid-1".to_string(),
+            title: "Test Movie".to_string(),
+            score: 8,
+            comment: Some("Хорошо!".to_string()),
+        },
+    )
+    .await;
+    let _ = recv_server(&mut client_a).await;
+    let _ = recv_server(&mut client_b).await;
+
+    send_client(
+        &mut client_b,
+        &ClientMessage::RateMedia {
+            media_id: "vid-1".to_string(),
+            title: "Test Movie".to_string(),
+            score: 15,
+            comment: Some("Топ!".to_string()),
+        },
+    )
+    .await;
+    for client in [&mut client_a, &mut client_b] {
+        match recv_server(client).await {
+            ServerMessage::MediaRatings {
+                media_id,
+                ratings,
+                average,
+                ..
+            } => {
+                assert_eq!(media_id, "vid-1");
+                assert_eq!(ratings.len(), 2);
+                assert!((average - 9.0).abs() < 0.01);
+            }
+            other => panic!("Expected MediaRatings, got {other:?}"),
+        }
+    }
+
+    // Polls: create poll, vote, switch vote
+    send_client(
+        &mut client_a,
+        &ClientMessage::CreatePoll {
+            question: "Следующий фильм?".to_string(),
+            options: vec!["Дюна".to_string(), "Матрица".to_string()],
+        },
+    )
+    .await;
+    let poll_id = match recv_server(&mut client_a).await {
+        ServerMessage::PollUpdated { poll } => {
+            assert_eq!(poll.question, "Следующий фильм?");
+            assert_eq!(poll.options.len(), 2);
+            poll.id
+        }
+        other => panic!("Expected PollUpdated on A, got {other:?}"),
+    };
+    let _ = recv_server(&mut client_b).await;
+
+    send_client(
+        &mut client_a,
+        &ClientMessage::VotePoll {
+            poll_id: poll_id.clone(),
+            option_index: 0,
+        },
+    )
+    .await;
+    let _ = recv_server(&mut client_a).await;
+    let _ = recv_server(&mut client_b).await;
+
+    send_client(
+        &mut client_a,
+        &ClientMessage::VotePoll {
+            poll_id: poll_id.clone(),
+            option_index: 1,
+        },
+    )
+    .await;
+    for client in [&mut client_a, &mut client_b] {
+        match recv_server(client).await {
+            ServerMessage::PollUpdated { poll } => {
+                assert!(poll.options[0].votes.is_empty());
+                assert_eq!(poll.options[1].votes, vec![peer_a_id.clone()]);
+            }
+            other => panic!("Expected switched PollUpdated, got {other:?}"),
+        }
+    }
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn profile_friends_and_dm_endpoints() {
+    let mut server = start_embedded_server(0)
+        .await
+        .expect("start embedded server");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let http = reqwest::Client::new();
+
+    let suffix = &uuid::Uuid::new_v4().to_string()[..8];
+    let alice_name = format!("alice_{suffix}");
+    let bob_name = format!("bob_{suffix}");
+
+    let register = |username: &str, display: &str| {
+        let http = http.clone();
+        let url = format!("{base}/api/auth/register");
+        let body = serde_json::json!({
+            "username": username,
+            "password": "password123",
+            "display_name": display,
+            "avatar_color": "#6366f1"
+        });
+        async move {
+            let resp = http
+                .post(url)
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .send()
+                .await
+                .expect("register");
+            assert_eq!(resp.status().as_u16(), 200);
+            serde_json::from_str::<sync_server::AuthResponse>(&resp.text().await.unwrap())
+                .expect("parse AuthResponse")
+        }
+    };
+
+    let alice = register(&alice_name, "Alice").await;
+    let bob = register(&bob_name, "Bob").await;
+
+    // 1. Update profile (valid)
+    let prof_resp = http
+        .post(format!("{base}/api/auth/profile"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "display_name": "Alice Star",
+                "avatar_url": "https://cdn.example.com/alice.png",
+                "status_text": "Слушаю синтвейв"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("profile update");
+    assert_eq!(prof_resp.status().as_u16(), 200);
+    let updated_alice: sync_server::AuthUser =
+        serde_json::from_str(&prof_resp.text().await.unwrap()).expect("parse updated AuthUser");
+    assert_eq!(updated_alice.display_name, "Alice Star");
+    assert_eq!(
+        updated_alice.avatar_url.as_deref(),
+        Some("https://cdn.example.com/alice.png")
+    );
+    assert_eq!(updated_alice.status_text.as_deref(), Some("Слушаю синтвейв"));
+
+    // 2. Reject bad avatar_url protocol
+    let bad_prof = http
+        .post(format!("{base}/api/auth/profile"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .header("content-type", "application/json")
+        .body(serde_json::json!({ "avatar_url": "javascript:alert(1)" }).to_string())
+        .send()
+        .await
+        .expect("bad profile update");
+    assert_eq!(bad_prof.status().as_u16(), 400);
+
+    // 3. Alice sends friend request to Bob
+    let req_resp = http
+        .post(format!("{base}/api/friends/request"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .header("content-type", "application/json")
+        .body(serde_json::json!({ "username": bob_name.to_uppercase() }).to_string())
+        .send()
+        .await
+        .expect("friend request");
+    assert_eq!(req_resp.status().as_u16(), 200);
+    let req_json: serde_json::Value =
+        serde_json::from_str(&req_resp.text().await.unwrap()).unwrap();
+    assert_eq!(req_json["status"], "sent");
+
+    // 4. Bob lists friends overview and sees incoming request from Alice
+    let bob_overview_resp = http
+        .get(format!("{base}/api/friends"))
+        .header("authorization", format!("Bearer {}", bob.token))
+        .send()
+        .await
+        .expect("bob overview");
+    assert_eq!(bob_overview_resp.status().as_u16(), 200);
+    let bob_overview: sync_server::FriendsOverviewResponse =
+        serde_json::from_str(&bob_overview_resp.text().await.unwrap()).unwrap();
+    assert_eq!(bob_overview.incoming.len(), 1);
+    assert_eq!(bob_overview.incoming[0].from_username, alice_name);
+    let request_id = bob_overview.incoming[0].id.clone();
+
+    // 5. Bob accepts friend request
+    let accept_resp = http
+        .post(format!("{base}/api/friends/accept"))
+        .header("authorization", format!("Bearer {}", bob.token))
+        .header("content-type", "application/json")
+        .body(serde_json::json!({ "request_id": request_id }).to_string())
+        .send()
+        .await
+        .expect("accept request");
+    assert_eq!(accept_resp.status().as_u16(), 200);
+
+    // 6. Alice lists friends and sees Bob online
+    let alice_overview_resp = http
+        .get(format!("{base}/api/friends"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .send()
+        .await
+        .expect("alice overview");
+    let alice_overview: sync_server::FriendsOverviewResponse =
+        serde_json::from_str(&alice_overview_resp.text().await.unwrap()).unwrap();
+    assert_eq!(alice_overview.friends.len(), 1);
+    assert_eq!(alice_overview.friends[0].username, bob_name);
+    assert!(alice_overview.friends[0].online);
+
+    // 7. Alice sends DM with room invite to Bob
+    let dm_send_resp = http
+        .post(format!("{base}/api/dm/{bob_name}"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "text": "Заходи в лаунж!",
+                "room_invite_code": "VELVET-99",
+                "room_invite_mode": "lounge"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("send dm");
+    assert_eq!(dm_send_resp.status().as_u16(), 200);
+    let created_dm: sync_server::DirectMessageItem =
+        serde_json::from_str(&dm_send_resp.text().await.unwrap()).unwrap();
+    assert_eq!(created_dm.text, "Заходи в лаунж!");
+    assert_eq!(created_dm.room_invite_code.as_deref(), Some("VELVET-99"));
+    assert_eq!(created_dm.room_invite_mode, Some(RoomMode::Lounge));
+
+    // 8. Bob reads DM history with Alice
+    let dm_get_resp = http
+        .get(format!("{base}/api/dm/{alice_name}"))
+        .header("authorization", format!("Bearer {}", bob.token))
+        .send()
+        .await
+        .expect("get dm");
+    assert_eq!(dm_get_resp.status().as_u16(), 200);
+    let dm_history: Vec<sync_server::DirectMessageItem> =
+        serde_json::from_str(&dm_get_resp.text().await.unwrap()).unwrap();
+    assert_eq!(dm_history.len(), 1);
+    assert_eq!(dm_history[0].id, created_dm.id);
+    assert_eq!(dm_history[0].from_username, alice_name);
 
     server.shutdown();
 }

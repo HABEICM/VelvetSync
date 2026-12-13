@@ -209,13 +209,22 @@ pub fn is_cinema_browser_site(url: &str) -> bool {
     .any(|kw| host.contains(kw))
 }
 
+const CLOUD_PLAYLIST_API: &str = "https://velvetsync-server.onrender.com/api/playlist";
+
+fn is_vk_host(host: &str) -> bool {
+    host == "vk.com"
+        || host.ends_with(".vk.com")
+        || host == "vk.ru"
+        || host.ends_with(".vk.ru")
+}
+
 pub fn is_vk_video_url(url: &str) -> bool {
     let Ok(parsed) = Url::parse(url) else {
         return false;
     };
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
     let path = parsed.path().to_ascii_lowercase();
-    ((host == "vk.com" || host.ends_with(".vk.com")) && path.contains("video"))
+    (is_vk_host(&host) && path.contains("video"))
         || host == "vkvideo.ru"
         || host.ends_with(".vkvideo.ru")
 }
@@ -265,7 +274,26 @@ pub fn is_spotify_or_yandex_music(url: &str) -> bool {
         || host.contains("music.yandex.com")
 }
 
+pub fn is_vk_music_playlist_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+
+    is_vk_host(&host)
+        && (path.contains("/music/playlist")
+            || path.contains("/music/album")
+            || parsed
+                .query_pairs()
+                .any(|(k, v)| k == "z" && v.contains("audio_playlist")))
+}
+
 pub fn is_music_playlist_url(url: &str) -> bool {
+    if is_vk_music_playlist_url(url) {
+        return true;
+    }
+
     let Ok(parsed) = Url::parse(url) else {
         return false;
     };
@@ -280,16 +308,6 @@ pub fn is_music_playlist_url(url: &str) -> bool {
     }
 
     if host.contains("soundcloud.com") && path.contains("/sets/") {
-        return true;
-    }
-
-    if (host == "vk.com" || host.ends_with(".vk.com"))
-        && (path.contains("/music/playlist")
-            || path.contains("/music/album")
-            || parsed
-                .query_pairs()
-                .any(|(k, v)| k == "z" && v.contains("audio_playlist")))
-    {
         return true;
     }
 
@@ -350,12 +368,25 @@ pub async fn resolve_media(url: String, mode: String) -> Result<ResolvedMediaRes
         return Err("URL cannot be empty".to_string());
     }
 
+    let is_music = mode.eq_ignore_ascii_case("music");
+
+    // Plain-text music search (e.g., "Miyagi Minor" or "Кино Группа крови")
+    if is_music && !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        let search_query = format!("ytsearch1:{trimmed}");
+        let items = resolve_via_yt_dlp(&search_query, true).await?;
+        if items.is_empty() {
+            return Err("По запросу не найдено аудиодорожек".to_string());
+        }
+        return Ok(ResolvedMediaResult {
+            items,
+            resolved_via: "music-search".to_string(),
+        });
+    }
+
     let parsed = Url::parse(&trimmed).map_err(|_| "Invalid URL format".to_string())?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("Only http:// and https:// URLs are supported".to_string());
     }
-
-    let is_music = mode.eq_ignore_ascii_case("music");
 
     // 1. Direct media files & .m3u8 playlists
     if let Some(source_type) = detect_direct_source_type(&trimmed) {
@@ -486,7 +517,8 @@ async fn fetch_youtube_oembed_title(url: &str) -> Option<String> {
 async fn resolve_music_platform_link(url: &str) -> Result<ResolvedMediaResult, String> {
     let client = build_http_client()?;
 
-    // Spotify playlist / album -> fast embed scrape returning lazy:ytsearch1 items
+    // Spotify playlist / album -> fast embed scrape returning lazy:ytsearch1 items,
+    // with automatic European cloud fallback if local region is geo-blocked
     if let Some((kind, id)) = parse_spotify_collection(url) {
         let embed_url = format!("https://open.spotify.com/embed/{kind}/{id}");
         if let Ok(resp) = client.get(&embed_url).send().await {
@@ -499,6 +531,10 @@ async fn resolve_music_platform_link(url: &str) -> Result<ResolvedMediaResult, S
                     });
                 }
             }
+        }
+
+        if let Some(cloud_result) = fetch_cloud_playlist(url).await {
+            return Ok(cloud_result);
         }
     }
 
@@ -514,6 +550,10 @@ async fn resolve_music_platform_link(url: &str) -> Result<ResolvedMediaResult, S
                     });
                 }
             }
+        }
+
+        if let Some(cloud_result) = fetch_cloud_playlist(url).await {
+            return Ok(cloud_result);
         }
     }
 
@@ -581,6 +621,24 @@ async fn resolve_music_platform_link(url: &str) -> Result<ResolvedMediaResult, S
         items,
         resolved_via: "music-search".to_string(),
     })
+}
+
+async fn fetch_cloud_playlist(url: &str) -> Option<ResolvedMediaResult> {
+    let cloud_client = reqwest::Client::builder()
+        .user_agent(DESKTOP_USER_AGENT)
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let endpoint = format!("{CLOUD_PLAYLIST_API}?url={}", percent_encode(url));
+    let resp = cloud_client.get(&endpoint).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let parsed = resp.json::<ResolvedMediaResult>().await.ok()?;
+    if parsed.items.is_empty() {
+        return None;
+    }
+    Some(parsed)
 }
 
 async fn resolve_flat_playlist_via_yt_dlp(url: &str) -> Result<Vec<MediaItem>, String> {
@@ -1159,8 +1217,8 @@ pub fn extract_stream_from_html(html: &str, base_url: &str) -> Option<(String, M
 pub fn extract_iframe_from_html(html: &str, base_url: &str) -> Option<String> {
     let iframe_re = Regex::new(r#"(?i)<iframe[^>]+src=["']([^"']+)["']"#).ok()?;
     let known_players = [
-        "kodik", "alloha", "videocdn", "hdvb", "collaps", "bazon", "ashdi", "cdnmovies", "vk.com/video_ext",
-        "rutube.ru/play/embed", "player",
+        "kodik", "alloha", "videocdn", "hdvb", "collaps", "bazon", "ashdi", "cdnmovies",
+        "vk.com/video_ext", "vk.ru/video_ext", "rutube.ru/play/embed", "player",
     ];
 
     let mut fallback: Option<String> = None;
@@ -1375,8 +1433,12 @@ mod tests {
     #[test]
     fn detects_vk_video_urls() {
         assert!(is_vk_video_url("https://vk.com/video-12345_67890"));
+        assert!(is_vk_video_url("https://m.vk.com/video-12345_67890"));
+        assert!(is_vk_video_url("https://vk.ru/video-12345_67890"));
+        assert!(is_vk_video_url("https://m.vk.ru/video-12345_67890"));
         assert!(is_vk_video_url("https://vkvideo.ru/video-12345_67890"));
         assert!(!is_vk_video_url("https://vk.com/feed"));
+        assert!(!is_vk_video_url("https://vk.ru/feed"));
     }
 
     #[test]
@@ -1389,6 +1451,18 @@ mod tests {
         ));
         assert!(is_music_playlist_url(
             "https://soundcloud.com/artist/sets/night-drive"
+        ));
+        assert!(is_vk_music_playlist_url(
+            "https://vk.com/music/playlist/-12345_67890"
+        ));
+        assert!(is_vk_music_playlist_url(
+            "https://vk.ru/music/playlist/-12345_67890_abcdef"
+        ));
+        assert!(is_vk_music_playlist_url(
+            "https://m.vk.ru/music/album/-200012345_12345"
+        ));
+        assert!(is_music_playlist_url(
+            "https://vk.ru/music/playlist/-12345_67890"
         ));
         assert!(!is_music_playlist_url(
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
