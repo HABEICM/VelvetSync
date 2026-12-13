@@ -33,21 +33,25 @@ const ICE_SERVERS: RTCIceServer[] = [
 ];
 
 const MAX_ICE_RESTART_RETRIES = 2;
-const SPEAKING_RMS_THRESHOLD = 0.02;
 const SPEAKING_HOLD_MS = 280;
 const SPEAKING_POLL_MS = 60;
 
 const RELAY_SAMPLE_RATE = 32000;
 const RELAY_BUFFER_SIZE = 2048;
-const RELAY_VAD_RMS_THRESHOLD = 0.008;
 const RELAY_VAD_HANGOVER_MS = 350;
 const RELAY_FALLBACK_DELAY_MS = 5500;
 const RELAY_CHECK_INTERVAL_MS = 500;
 const MIC_MAX_BITRATE_BPS = 96000;
 const SCREEN_WS_MAX_BUFFERED_BYTES = 512 * 1024;
+const NATIVE_SCREEN_MAX_BUFFERED_BYTES = 350_000;
 const BROWSER_SCREEN_RELAY_FPS = 15;
 const BROWSER_SCREEN_RELAY_MAX_WIDTH = 1280;
 const BROWSER_SCREEN_RELAY_MAX_HEIGHT = 720;
+
+function noiseGateToRms(threshold: number): number {
+  const clamped = Math.max(0, Math.min(100, threshold));
+  return 0.001 + (clamped / 100) * 0.044;
+}
 
 interface NativeScreenFramePayload {
   data_b64: string;
@@ -427,6 +431,8 @@ export function useWebRTC(): UseWebRTCReturn {
   );
   const voiceAutoGain = useSettingsStore((s) => s.voiceAutoGain);
   const screenAudioVolume = useSettingsStore((s) => s.screenAudioVolume);
+  const micInputGain = useSettingsStore((s) => s.micInputGain);
+  const screenAntiEcho = useSettingsStore((s) => s.screenAntiEcho);
 
   const [voiceActive, setVoiceActive] = useState(false);
   const [voiceTransport, setVoiceTransport] = useState<VoiceTransport>("idle");
@@ -472,6 +478,7 @@ export function useWebRTC(): UseWebRTCReturn {
   // Local speaking detection & WebSocket PCM relay refs
   const localAnalyserRef = useRef<AnalyserNode | null>(null);
   const localSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const localMicGainRef = useRef<GainNode | null>(null);
   const localRelayProcessorRef = useRef<ScriptProcessorNode | null>(null);
   const localRelaySilentGainRef = useRef<GainNode | null>(null);
   const speakingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
@@ -606,6 +613,32 @@ export function useWebRTC(): UseWebRTCReturn {
     return Math.min(2, Math.max(0, vol / 100));
   }, []);
 
+  const computeScreenAudioGain = useCallback((): number => {
+    const settings = useSettingsStore.getState();
+    if (settings.deafened) return 0;
+    const baseGain = Math.min(1, Math.max(0, settings.screenAudioVolume / 100));
+    if (settings.screenAntiEcho && speakingStateRef.current) {
+      return baseGain * 0.25;
+    }
+    return baseGain;
+  }, []);
+
+  const updateScreenAudioDucking = useCallback(() => {
+    const ctx = audioCtxRef.current;
+    const targetGain = computeScreenAudioGain();
+    for (const screenAudioPeer of screenAudioPeersRef.current.values()) {
+      if (ctx && screenAudioPeer.gainNode.context === ctx) {
+        screenAudioPeer.gainNode.gain.setTargetAtTime(
+          targetGain,
+          ctx.currentTime,
+          0.04
+        );
+      } else {
+        screenAudioPeer.gainNode.gain.value = targetGain;
+      }
+    }
+  }, [computeScreenAudioGain]);
+
   const updateAllRemoteGains = useCallback(() => {
     let ctx = audioCtxRef.current;
     if (ctx && ctx.state === "suspended") {
@@ -622,14 +655,19 @@ export function useWebRTC(): UseWebRTCReturn {
     for (const [peerId, relayPeer] of relayPeersRef.current.entries()) {
       relayPeer.gainNode.gain.value = computeGainForPeer(peerId);
     }
-    const settings = useSettingsStore.getState();
-    const screenGain = settings.deafened
-      ? 0
-      : Math.min(1, Math.max(0, settings.screenAudioVolume / 100));
+    const screenGain = computeScreenAudioGain();
     for (const screenAudioPeer of screenAudioPeersRef.current.values()) {
-      screenAudioPeer.gainNode.gain.value = screenGain;
+      if (ctx && screenAudioPeer.gainNode.context === ctx) {
+        screenAudioPeer.gainNode.gain.setTargetAtTime(
+          screenGain,
+          ctx.currentTime,
+          0.04
+        );
+      } else {
+        screenAudioPeer.gainNode.gain.value = screenGain;
+      }
     }
-  }, [computeGainForPeer, ensureAudioContext]);
+  }, [computeGainForPeer, computeScreenAudioGain, ensureAudioContext]);
 
   // Reactively update all remote peer gain nodes when volume/mute/deafen/peers change
   useEffect(() => {
@@ -639,9 +677,20 @@ export function useWebRTC(): UseWebRTCReturn {
     peerMuted,
     deafened,
     screenAudioVolume,
+    screenAntiEcho,
     peers,
     updateAllRemoteGains,
   ]);
+
+  // Live update local microphone gain node when micInputGain changes
+  useEffect(() => {
+    if (localMicGainRef.current) {
+      localMicGainRef.current.gain.value = Math.max(
+        0,
+        Math.min(2, micInputGain / 100)
+      );
+    }
+  }, [micInputGain]);
 
   const teardownRelayPeer = useCallback((peerId: string) => {
     const relayPeer = relayPeersRef.current.get(peerId);
@@ -1460,10 +1509,7 @@ export function useWebRTC(): UseWebRTCReturn {
         return;
       }
 
-      const settings = useSettingsStore.getState();
-      const targetGain = settings.deafened
-        ? 0
-        : Math.min(1, Math.max(0, settings.screenAudioVolume / 100));
+      const targetGain = computeScreenAudioGain();
       const existing = screenAudioPeersRef.current.get(msg.from_peer_id);
       if (targetGain <= 0) {
         if (existing) {
@@ -1495,7 +1541,11 @@ export function useWebRTC(): UseWebRTCReturn {
         screenPeer = { gainNode, nextPlayTime: 0 };
         screenAudioPeersRef.current.set(msg.from_peer_id, screenPeer);
       } else {
-        screenPeer.gainNode.gain.value = targetGain;
+        screenPeer.gainNode.gain.setTargetAtTime(
+          targetGain,
+          ctx.currentTime,
+          0.04
+        );
       }
 
       const sampleRate =
@@ -1529,7 +1579,7 @@ export function useWebRTC(): UseWebRTCReturn {
     };
 
     return roomSocket.subscribeScreenAudio(handleScreenAudio);
-  }, [ensureAudioContext]);
+  }, [computeScreenAudioGain, ensureAudioContext]);
 
   const stopSpeakingDetector = useCallback(() => {
     if (speakingIntervalRef.current !== null) {
@@ -1541,6 +1591,7 @@ export function useWebRTC(): UseWebRTCReturn {
     }
     try {
       localSourceRef.current?.disconnect();
+      localMicGainRef.current?.disconnect();
       localAnalyserRef.current?.disconnect();
       localRelayProcessorRef.current?.disconnect();
       localRelaySilentGainRef.current?.disconnect();
@@ -1548,6 +1599,7 @@ export function useWebRTC(): UseWebRTCReturn {
       // Ignore
     }
     localSourceRef.current = null;
+    localMicGainRef.current = null;
     localAnalyserRef.current = null;
     localRelayProcessorRef.current = null;
     localRelaySilentGainRef.current = null;
@@ -1559,9 +1611,10 @@ export function useWebRTC(): UseWebRTCReturn {
 
     if (speakingStateRef.current) {
       speakingStateRef.current = false;
+      updateScreenAudioDucking();
       broadcastVoiceState({ speaking: false });
     }
-  }, [broadcastVoiceState]);
+  }, [broadcastVoiceState, updateScreenAudioDucking]);
 
   const startSpeakingDetector = useCallback(
     (stream: MediaStream) => {
@@ -1569,15 +1622,21 @@ export function useWebRTC(): UseWebRTCReturn {
 
       const ctx = ensureAudioContext();
       const source = ctx.createMediaStreamSource(stream);
+      const micGain = ctx.createGain();
+      micGain.gain.value = Math.max(
+        0,
+        Math.min(2, useSettingsStore.getState().micInputGain / 100)
+      );
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 512;
-      source.connect(analyser);
+      source.connect(micGain);
+      micGain.connect(analyser);
 
       // Lightweight ScriptProcessorNode for WebSocket PCM relay fallback (active only when relay is needed)
       const processor = ctx.createScriptProcessor(RELAY_BUFFER_SIZE, 1, 1);
       const silentGain = ctx.createGain();
       silentGain.gain.value = 0;
-      source.connect(processor);
+      micGain.connect(processor);
       processor.connect(silentGain);
       silentGain.connect(ctx.destination);
 
@@ -1594,8 +1653,9 @@ export function useWebRTC(): UseWebRTCReturn {
         }
         const rms = Math.sqrt(sumSq / input.length);
         const now = Date.now();
+        const gateRms = noiseGateToRms(settings.noiseGateThreshold);
 
-        if (rms > RELAY_VAD_RMS_THRESHOLD) {
+        if (rms > gateRms) {
           relayVadLastSpokeAtRef.current = now;
         } else if (now - relayVadLastSpokeAtRef.current > RELAY_VAD_HANGOVER_MS) {
           return;
@@ -1608,6 +1668,7 @@ export function useWebRTC(): UseWebRTCReturn {
       };
 
       localSourceRef.current = source;
+      localMicGainRef.current = micGain;
       localAnalyserRef.current = analyser;
       localRelayProcessorRef.current = processor;
       localRelaySilentGainRef.current = silentGain;
@@ -1623,6 +1684,7 @@ export function useWebRTC(): UseWebRTCReturn {
           }
           if (speakingStateRef.current) {
             speakingStateRef.current = false;
+            updateScreenAudioDucking();
             broadcastVoiceState({ speaking: false });
           }
           return;
@@ -1651,10 +1713,12 @@ export function useWebRTC(): UseWebRTCReturn {
           setLocalMicLevel(smoothedLevel);
         }
 
-        if (rms >= SPEAKING_RMS_THRESHOLD) {
+        const speakingThreshold = noiseGateToRms(settings.noiseGateThreshold);
+        if (rms >= speakingThreshold) {
           lastSpokeAtRef.current = now;
           if (!speakingStateRef.current) {
             speakingStateRef.current = true;
+            updateScreenAudioDucking();
             broadcastVoiceState({ speaking: true });
           }
         } else if (
@@ -1662,11 +1726,17 @@ export function useWebRTC(): UseWebRTCReturn {
           now - lastSpokeAtRef.current >= SPEAKING_HOLD_MS
         ) {
           speakingStateRef.current = false;
+          updateScreenAudioDucking();
           broadcastVoiceState({ speaking: false });
         }
       }, SPEAKING_POLL_MS);
     },
-    [broadcastVoiceState, ensureAudioContext, stopSpeakingDetector]
+    [
+      broadcastVoiceState,
+      ensureAudioContext,
+      stopSpeakingDetector,
+      updateScreenAudioDucking,
+    ]
   );
 
   const captureMicStream = useCallback(async (deviceId: string): Promise<MediaStream> => {
@@ -2225,9 +2295,9 @@ export function useWebRTC(): UseWebRTCReturn {
                 updatedAt: Date.now(),
               });
 
-              // Backpressure guard: drop frame if WebSocket send buffer hasn't drained
+              // Backpressure guard: drop frame if WebSocket send buffer hasn't drained (350 KB limit for smooth 60 FPS)
               if (
-                roomSocket.getBufferedAmount() <= SCREEN_WS_MAX_BUFFERED_BYTES
+                roomSocket.getBufferedAmount() <= NATIVE_SCREEN_MAX_BUFFERED_BYTES
               ) {
                 roomSocket.sendScreenFrame(payload.data_b64, width, height);
               }

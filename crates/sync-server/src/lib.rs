@@ -10,7 +10,7 @@ use axum::{
     body::Body,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, Query, State,
+        DefaultBodyLimit, Path, Query, State,
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -37,8 +37,15 @@ const MAX_PEERS_PER_ROOM: usize = 32;
 const MAX_POLLS_PER_ROOM: usize = 20;
 const MAX_POLL_OPTIONS: usize = 6;
 const MAX_DM_PER_PAIR: usize = 200;
-const MAX_AVATAR_URL_BYTES: usize = 120_000;
-const MAX_STATUS_TEXT_CHARS: usize = 60;
+const MAX_AVATAR_URL_BYTES: usize = 500_000;
+const MAX_STATUS_TEXT_CHARS: usize = 80;
+const MAX_BIO_CHARS: usize = 240;
+const MAX_FAVORITE_MOVIE_CHARS: usize = 120;
+const INCOMING_CALL_TTL_MS: u64 = 45_000;
+const RECENT_DM_WINDOW_MS: u64 = 5 * 60 * 1000;
+const ADMIN_ADS_BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_ADMIN_LOGIN_SHA256: &str =
+    "32fd0e8a7c7da77e47ed9d9c84269923b104dafef6f04a2f0ef053289180ae98";
 const MAX_WS_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SCREEN_FRAME_B64_BYTES: usize = 1_500_000;
 const MAX_SCREEN_AUDIO_B64_BYTES: usize = 128 * 1024;
@@ -64,6 +71,8 @@ pub struct AuthUser {
     #[serde(default)]
     pub status_text: Option<String>,
     pub created_at_ms: u64,
+    #[serde(default)]
+    pub is_privileged: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,6 +111,62 @@ pub struct UpdateProfileRequest {
 pub struct AuthResponse {
     pub token: String,
     pub user: AuthUser,
+    #[serde(default)]
+    pub is_privileged: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProfileResponse {
+    pub username: String,
+    pub display_name: String,
+    pub avatar_color: String,
+    pub avatar_url: Option<String>,
+    pub bio: String,
+    pub status_text: String,
+    pub banner_color: String,
+    pub favorite_movie: String,
+    pub badges: Vec<String>,
+    pub best_scores: HashMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveProfileRequest {
+    #[serde(default)]
+    pub token: String,
+    pub display_name: Option<String>,
+    pub avatar_color: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    pub avatar_url: Option<Option<String>>,
+    pub bio: Option<String>,
+    pub status_text: Option<String>,
+    pub banner_color: Option<String>,
+    pub favorite_movie: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncomingCall {
+    pub id: String,
+    pub from_username: String,
+    pub from_display_name: String,
+    pub from_avatar_color: String,
+    pub room_id: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CallSignalRequest {
+    #[serde(default)]
+    token: String,
+    to_username: String,
+    action: String,
+    #[serde(default)]
+    room_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationsResponse {
+    pub incoming_calls: Vec<IncomingCall>,
+    pub recent_dms: Vec<DirectMessageItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +259,10 @@ pub struct LeaderboardEntry {
     pub updated_at: u64,
 }
 
+fn default_ad_media_type() -> String {
+    "none".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdBanner {
     #[serde(default)]
@@ -204,6 +273,8 @@ pub struct AdBanner {
     pub description: String,
     #[serde(default)]
     pub image_url: String,
+    #[serde(default = "default_ad_media_type")]
+    pub media_type: String,
     #[serde(default)]
     pub link_url: String,
     #[serde(default)]
@@ -224,6 +295,7 @@ impl Default for AdBanner {
             description: "Разместите свой проект, канал или бренд на главном экране VelvetSync"
                 .to_string(),
             image_url: String::new(),
+            media_type: default_ad_media_type(),
             link_url: String::new(),
             cta_text: "Связаться".to_string(),
             badge: "РЕКЛАМА".to_string(),
@@ -291,7 +363,21 @@ pub struct AdminStatsResponse {
 }
 
 pub fn is_admin_username(username: &str) -> bool {
-    username.eq_ignore_ascii_case("HABEICM")
+    let normalized = username.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    let hash = sha256_hex(&normalized);
+    if constant_time_eq(hash.as_bytes(), DEFAULT_ADMIN_LOGIN_SHA256.as_bytes()) {
+        return true;
+    }
+    if let Ok(env_hash) = std::env::var("ADMIN_HASH") {
+        let trimmed = env_hash.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() && constant_time_eq(hash.as_bytes(), trimmed.as_bytes()) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,6 +385,16 @@ struct StoredUser {
     user: AuthUser,
     salt: String,
     password_hash: String,
+    #[serde(default)]
+    bio: String,
+    #[serde(default)]
+    status_text: String,
+    #[serde(default)]
+    banner_color: String,
+    #[serde(default)]
+    favorite_movie: String,
+    #[serde(default)]
+    avatar_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -419,6 +515,7 @@ struct AppState {
     auth: Arc<RwLock<AuthStore>>,
     leaderboard: Arc<RwLock<HashMap<String, Vec<LeaderboardEntry>>>>,
     ad_banner: Arc<RwLock<AdBanner>>,
+    incoming_calls: Arc<RwLock<HashMap<String, Vec<IncomingCall>>>>,
     http_client: reqwest::Client,
     playlist_client: reqwest::Client,
     audio_client: reqwest::Client,
@@ -558,6 +655,7 @@ pub async fn start_embedded_server(port: u16) -> Result<EmbeddedServerHandle, St
         auth: Arc::new(RwLock::new(AuthStore::load())),
         leaderboard: Arc::new(RwLock::new(load_leaderboard())),
         ad_banner: Arc::new(RwLock::new(load_ad_banner())),
+        incoming_calls: Arc::new(RwLock::new(HashMap::new())),
         http_client,
         playlist_client,
         audio_client,
@@ -572,6 +670,10 @@ pub async fn start_embedded_server(port: u16) -> Result<EmbeddedServerHandle, St
         .route("/api/auth/login", post(login_handler))
         .route("/api/auth/me", get(me_handler))
         .route("/api/auth/profile", post(update_profile_handler))
+        .route("/api/profile/:username", get(get_profile_handler))
+        .route("/api/profile", post(save_profile_handler))
+        .route("/api/call/signal", post(call_signal_handler))
+        .route("/api/notifications", get(notifications_handler))
         .route("/api/playlist", get(playlist_handler))
         .route("/api/audio-stream", get(audio_stream_handler))
         .route("/api/friends", get(friends_overview_handler))
@@ -595,7 +697,10 @@ pub async fn start_embedded_server(port: u16) -> Result<EmbeddedServerHandle, St
         )
         .route("/api/leaderboard/sync", post(sync_leaderboard_handler))
         .route("/api/ads", get(get_ads_handler))
-        .route("/api/admin/ads", post(admin_set_ads_handler))
+        .route(
+            "/api/admin/ads",
+            post(admin_set_ads_handler).layer(DefaultBodyLimit::max(ADMIN_ADS_BODY_LIMIT_BYTES)),
+        )
         .route("/api/admin/broadcast", post(admin_broadcast_handler))
         .route("/api/admin/stats", get(admin_stats_handler))
         .route("/api/admin/rooms/:room_id", delete(admin_delete_room_handler))
@@ -1566,28 +1671,40 @@ async fn handle_client_message(
 }
 
 async fn remove_peer_from_room(state: &AppState, room_id: &str, peer_id: &str) {
-    let mut rooms = state.rooms.write().await;
-    let should_remove_room = if let Some(room) = rooms.get_mut(room_id) {
-        room.ready_peers.remove(peer_id);
-        if let Some(removed) = room.peers.remove(peer_id) {
-            room.broadcast(
-                &ServerMessage::PeerLeft {
-                    peer_id: peer_id.to_string(),
-                    nickname: removed.info.nickname,
-                },
-                None,
-            );
+    let became_empty = {
+        let mut rooms = state.rooms.write().await;
+        if let Some(room) = rooms.get_mut(room_id) {
+            room.ready_peers.remove(peer_id);
+            if let Some(removed) = room.peers.remove(peer_id) {
+                room.broadcast(
+                    &ServerMessage::PeerLeft {
+                        peer_id: peer_id.to_string(),
+                        nickname: removed.info.nickname,
+                    },
+                    None,
+                );
+            }
+            if room.host_peer_id.as_deref() == Some(peer_id) {
+                room.host_peer_id = room.peers.keys().next().cloned();
+            }
+            room.peers.is_empty()
+        } else {
+            false
         }
-        if room.host_peer_id.as_deref() == Some(peer_id) {
-            room.host_peer_id = room.peers.keys().next().cloned();
-        }
-        room.peers.is_empty()
-    } else {
-        false
     };
 
-    if should_remove_room {
-        rooms.remove(room_id);
+    if became_empty {
+        let state_clone = state.clone();
+        let room_id_owned = room_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            let mut rooms = state_clone.rooms.write().await;
+            if let Some(room) = rooms.get(&room_id_owned) {
+                if room.peers.is_empty() {
+                    rooms.remove(&room_id_owned);
+                }
+            }
+        });
     }
 }
 
@@ -2099,14 +2216,16 @@ async fn register_handler(
         );
     }
 
+    let is_privileged = is_admin_username(&username);
     let user = AuthUser {
         id: Uuid::new_v4().to_string(),
         username,
         display_name,
-        avatar_color,
+        avatar_color: avatar_color.clone(),
         avatar_url: None,
         status_text: None,
         created_at_ms: now_ms(),
+        is_privileged,
     };
     let salt = Uuid::new_v4().to_string();
     let password_hash = hash_password(&salt, &payload.password);
@@ -2117,13 +2236,26 @@ async fn register_handler(
             user: user.clone(),
             salt,
             password_hash,
+            bio: String::new(),
+            status_text: String::new(),
+            banner_color: avatar_color,
+            favorite_movie: String::new(),
+            avatar_url: None,
         },
     );
     let token = sign_token(&key, now_ms());
     auth.sessions.insert(token.clone(), key);
     auth.persist();
 
-    (StatusCode::OK, Json(AuthResponse { token, user })).into_response()
+    (
+        StatusCode::OK,
+        Json(AuthResponse {
+            token,
+            user,
+            is_privileged,
+        }),
+    )
+        .into_response()
 }
 
 async fn login_handler(
@@ -2146,7 +2278,9 @@ async fn login_handler(
         Some(stored) => {
             let computed = hash_password(&stored.salt, &payload.password);
             if constant_time_eq(computed.as_bytes(), stored.password_hash.as_bytes()) {
-                Some(stored.user.clone())
+                let mut u = stored.user.clone();
+                u.is_privileged = is_admin_username(&u.username);
+                Some(u)
             } else {
                 None
             }
@@ -2158,21 +2292,38 @@ async fn login_handler(
         return json_error(StatusCode::UNAUTHORIZED, "Неверный логин или пароль");
     };
 
+    let is_privileged = user.is_privileged;
     let token = sign_token(&key, now_ms());
     auth.sessions.insert(token.clone(), key);
 
-    (StatusCode::OK, Json(AuthResponse { token, user })).into_response()
+    (
+        StatusCode::OK,
+        Json(AuthResponse {
+            token,
+            user,
+            is_privileged,
+        }),
+    )
+        .into_response()
 }
 
-async fn me_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let Some(token) = extract_bearer_token(&headers) else {
+async fn me_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminTokenQuery>,
+) -> Response {
+    let Some(token) = resolve_token_from_query_or_header(query.token.as_deref(), &headers) else {
         return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
     };
 
     let auth = state.auth.read().await;
     let user = resolve_authenticated_user(&auth, &token)
         .and_then(|user_key| auth.users.get(&user_key))
-        .map(|stored| stored.user.clone());
+        .map(|stored| {
+            let mut u = stored.user.clone();
+            u.is_privileged = is_admin_username(&u.username);
+            u
+        });
 
     match user {
         Some(u) => (StatusCode::OK, Json(u)).into_response(),
@@ -2199,7 +2350,7 @@ async fn update_profile_handler(
             } else if trimmed.len() > MAX_AVATAR_URL_BYTES {
                 return json_error(
                     StatusCode::BAD_REQUEST,
-                    "Размер аватара не должен превышать 120 КБ",
+                    "Размер аватара не должен превышать 500 КБ",
                 );
             } else if !trimmed.starts_with("data:image/") && !trimmed.starts_with("https://") {
                 return json_error(
@@ -2222,7 +2373,7 @@ async fn update_profile_handler(
             } else if trimmed.chars().count() > MAX_STATUS_TEXT_CHARS {
                 return json_error(
                     StatusCode::BAD_REQUEST,
-                    "Статус не должен превышать 60 символов",
+                    "Статус не должен превышать 80 символов",
                 );
             } else {
                 Some(Some(trimmed.to_string()))
@@ -2256,16 +2407,365 @@ async fn update_profile_handler(
             stored.user.avatar_color = color.chars().take(32).collect();
         }
         if let Some(avatar_opt) = validated_avatar_url {
-            stored.user.avatar_url = avatar_opt;
+            stored.user.avatar_url = avatar_opt.clone();
+            stored.avatar_url = avatar_opt;
         }
         if let Some(status_opt) = validated_status_text {
+            stored.status_text = status_opt.clone().unwrap_or_default();
             stored.user.status_text = status_opt;
         }
-        stored.user.clone()
+        let mut u = stored.user.clone();
+        u.is_privileged = is_admin_username(&u.username);
+        u
     };
 
     auth.persist();
     (StatusCode::OK, Json(updated_user)).into_response()
+}
+
+fn build_user_profile_response(
+    stored: &StoredUser,
+    leaderboard: &HashMap<String, Vec<LeaderboardEntry>>,
+) -> UserProfileResponse {
+    let mut best_scores: HashMap<String, u64> = HashMap::new();
+    for (game, entries) in leaderboard {
+        if let Some(entry) = entries
+            .iter()
+            .find(|e| e.username.eq_ignore_ascii_case(&stored.user.username))
+        {
+            best_scores.insert(game.clone(), entry.score);
+        }
+    }
+
+    let mut badges: Vec<String> = Vec::new();
+    if is_admin_username(&stored.user.username) {
+        badges.push("creator".to_string());
+    }
+    if !best_scores.is_empty() {
+        badges.push("gamer".to_string());
+    }
+    if best_scores.values().any(|&score| score >= 1000) {
+        badges.push("champion".to_string());
+    }
+    if !stored.favorite_movie.trim().is_empty() {
+        badges.push("cinephile".to_string());
+    }
+
+    let avatar_url = stored
+        .avatar_url
+        .clone()
+        .or_else(|| stored.user.avatar_url.clone());
+    let status_text = if !stored.status_text.is_empty() {
+        stored.status_text.clone()
+    } else {
+        stored.user.status_text.clone().unwrap_or_default()
+    };
+    let banner_color = if !stored.banner_color.is_empty() {
+        stored.banner_color.clone()
+    } else {
+        stored.user.avatar_color.clone()
+    };
+
+    UserProfileResponse {
+        username: stored.user.username.clone(),
+        display_name: stored.user.display_name.clone(),
+        avatar_color: stored.user.avatar_color.clone(),
+        avatar_url,
+        bio: stored.bio.clone(),
+        status_text,
+        banner_color,
+        favorite_movie: stored.favorite_movie.clone(),
+        badges,
+        best_scores,
+    }
+}
+
+async fn get_profile_handler(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+) -> Response {
+    let key = username.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Укажите логин пользователя");
+    }
+
+    let stored = {
+        let auth = state.auth.read().await;
+        auth.users.get(&key).cloned()
+    };
+    let Some(stored) = stored else {
+        return json_error(StatusCode::NOT_FOUND, "Пользователь не найден");
+    };
+
+    let lb = state.leaderboard.read().await;
+    let profile = build_user_profile_response(&stored, &lb);
+    (StatusCode::OK, Json(profile)).into_response()
+}
+
+async fn save_profile_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<SaveProfileRequest>,
+) -> Response {
+    let Some(token) = resolve_token_from_body_or_header(&payload.token, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let validated_avatar_url = match payload.avatar_url {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else if trimmed.len() > MAX_AVATAR_URL_BYTES {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Размер аватара не должен превышать 500 КБ",
+                );
+            } else if !trimmed.starts_with("data:image/") && !trimmed.starts_with("https://") {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Аватар должен быть data:image/ или https:// ссылкой",
+                );
+            } else {
+                Some(Some(trimmed.to_string()))
+            }
+        }
+    };
+
+    if let Some(ref bio) = payload.bio {
+        if bio.trim().chars().count() > MAX_BIO_CHARS {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "Описание профиля не должно превышать 240 символов",
+            );
+        }
+    }
+
+    if let Some(ref status_text) = payload.status_text {
+        if status_text.trim().chars().count() > MAX_STATUS_TEXT_CHARS {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "Статус не должен превышать 80 символов",
+            );
+        }
+    }
+
+    let updated_stored = {
+        let mut auth = state.auth.write().await;
+        let Some(user_key) = resolve_authenticated_user(&auth, &token) else {
+            return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+        };
+
+        let Some(stored) = auth.users.get_mut(&user_key) else {
+            return json_error(StatusCode::UNAUTHORIZED, "Пользователь не найден");
+        };
+
+        if let Some(dn) = payload
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            stored.user.display_name = dn.chars().take(40).collect();
+        }
+        if let Some(color) = payload
+            .avatar_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            stored.user.avatar_color = color.chars().take(32).collect();
+        }
+        if let Some(avatar_opt) = validated_avatar_url {
+            stored.avatar_url = avatar_opt.clone();
+            stored.user.avatar_url = avatar_opt;
+        }
+        if let Some(bio) = payload.bio {
+            stored.bio = bio.trim().chars().take(MAX_BIO_CHARS).collect();
+        }
+        if let Some(status) = payload.status_text {
+            let trimmed = status.trim().chars().take(MAX_STATUS_TEXT_CHARS).collect::<String>();
+            stored.status_text = trimmed.clone();
+            stored.user.status_text = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(banner) = payload
+            .banner_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            stored.banner_color = banner.chars().take(32).collect();
+        }
+        if let Some(movie) = payload.favorite_movie {
+            stored.favorite_movie = movie.trim().chars().take(MAX_FAVORITE_MOVIE_CHARS).collect();
+        }
+
+        let snapshot = stored.clone();
+        auth.persist();
+        snapshot
+    };
+
+    let lb = state.leaderboard.read().await;
+    let profile = build_user_profile_response(&updated_stored, &lb);
+    (StatusCode::OK, Json(profile)).into_response()
+}
+
+async fn call_signal_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CallSignalRequest>,
+) -> Response {
+    let Some(token) = resolve_token_from_body_or_header(&payload.token, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let (current_key, current_user) = {
+        let auth = state.auth.read().await;
+        let Some(key) = resolve_authenticated_user(&auth, &token) else {
+            return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+        };
+        let Some(stored) = auth.users.get(&key) else {
+            return json_error(StatusCode::UNAUTHORIZED, "Пользователь не найден");
+        };
+        (key, stored.user.clone())
+    };
+
+    let target_key = payload.to_username.trim().to_ascii_lowercase();
+    let action = payload.action.trim().to_ascii_lowercase();
+    let clean_room_id = payload.room_id.trim().to_string();
+    let now = now_ms();
+
+    let mut calls = state.incoming_calls.write().await;
+
+    // Prune expired calls globally
+    calls.retain(|_, list| {
+        list.retain(|c| now.saturating_sub(c.created_at) < INCOMING_CALL_TTL_MS);
+        !list.is_empty()
+    });
+
+    match action.as_str() {
+        "ring" => {
+            if target_key.is_empty() || clean_room_id.is_empty() {
+                return json_error(StatusCode::BAD_REQUEST, "Укажите получателя и код комнаты");
+            }
+            if target_key == current_key {
+                return json_error(StatusCode::BAD_REQUEST, "Нельзя позвонить самому себе");
+            }
+
+            let entry = calls.entry(target_key).or_default();
+            entry.retain(|c| !c.from_username.eq_ignore_ascii_case(&current_user.username));
+            let call = IncomingCall {
+                id: Uuid::new_v4().to_string(),
+                from_username: current_user.username,
+                from_display_name: current_user.display_name,
+                from_avatar_color: current_user.avatar_color,
+                room_id: clean_room_id,
+                created_at: now,
+            };
+            entry.push(call.clone());
+
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "call": call })),
+            )
+                .into_response()
+        }
+        "accept" | "decline" => {
+            if let Some(list) = calls.get_mut(&current_key) {
+                list.retain(|c| {
+                    let match_user =
+                        !target_key.is_empty() && c.from_username.eq_ignore_ascii_case(&target_key);
+                    let match_room = !clean_room_id.is_empty() && c.room_id == clean_room_id;
+                    !(match_user || match_room)
+                });
+                if list.is_empty() {
+                    calls.remove(&current_key);
+                }
+            }
+            if !target_key.is_empty() {
+                if let Some(list) = calls.get_mut(&target_key) {
+                    list.retain(|c| {
+                        let match_user = c.from_username.eq_ignore_ascii_case(&current_key);
+                        let match_room = !clean_room_id.is_empty() && c.room_id == clean_room_id;
+                        !(match_user || match_room)
+                    });
+                    if list.is_empty() {
+                        calls.remove(&target_key);
+                    }
+                }
+            }
+
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "action": action })),
+            )
+                .into_response()
+        }
+        _ => json_error(
+            StatusCode::BAD_REQUEST,
+            "Неизвестное действие звонка (ожидается ring, accept или decline)",
+        ),
+    }
+}
+
+async fn notifications_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminTokenQuery>,
+) -> Response {
+    let Some(token) = resolve_token_from_query_or_header(query.token.as_deref(), &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let now = now_ms();
+    let (current_key, recent_dms) = {
+        let auth = state.auth.read().await;
+        let Some(key) = resolve_authenticated_user(&auth, &token) else {
+            return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+        };
+
+        let mut dms: Vec<DirectMessageItem> = auth
+            .direct_messages
+            .values()
+            .flat_map(|q| q.iter())
+            .filter(|m| {
+                m.to_username.eq_ignore_ascii_case(&key)
+                    && now.saturating_sub(m.timestamp_ms) <= RECENT_DM_WINDOW_MS
+            })
+            .cloned()
+            .collect();
+        dms.sort_by_key(|m| m.timestamp_ms);
+        (key, dms)
+    };
+
+    let incoming_calls = {
+        let mut calls = state.incoming_calls.write().await;
+        if let Some(list) = calls.get_mut(&current_key) {
+            list.retain(|c| now.saturating_sub(c.created_at) < INCOMING_CALL_TTL_MS);
+            let active = list.clone();
+            if list.is_empty() {
+                calls.remove(&current_key);
+            }
+            active
+        } else {
+            Vec::new()
+        }
+    };
+
+    (
+        StatusCode::OK,
+        Json(NotificationsResponse {
+            incoming_calls,
+            recent_dms,
+        }),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3603,18 +4103,28 @@ async fn admin_broadcast_handler(
     Json(payload): Json<AdminBroadcastRequest>,
 ) -> Response {
     let token = resolve_token_from_body_or_header(&payload.token, &headers);
-    if let Err(resp) = verify_admin_token(&state, token).await {
-        return resp;
-    }
+    let admin_key = match verify_admin_token(&state, token).await {
+        Ok(key) => key,
+        Err(resp) => return resp,
+    };
 
     let text = payload.text.trim().to_string();
     if text.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "Текст объявления не может быть пустым");
     }
 
+    let sender_name = {
+        let auth = state.auth.read().await;
+        auth.users
+            .get(&admin_key)
+            .map(|s| s.user.display_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Администрация".to_string())
+    };
+
     let announcement = ServerMessage::GlobalAnnouncement {
         text,
-        from: "HABEICM".to_string(),
+        from: sender_name,
     };
 
     let (rooms_notified, peers_notified) = {
@@ -3848,9 +4358,15 @@ mod unit_tests {
                     avatar_url: None,
                     status_text: None,
                     created_at_ms: issued_ms,
+                    is_privileged: false,
                 },
                 salt: "s".to_string(),
                 password_hash: "h".to_string(),
+                bio: String::new(),
+                status_text: String::new(),
+                banner_color: String::new(),
+                favorite_movie: String::new(),
+                avatar_url: None,
             },
         );
         assert_eq!(

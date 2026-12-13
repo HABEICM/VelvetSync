@@ -39,6 +39,42 @@ const EMOJI_CATEGORIES = [
   },
 ] as const;
 
+const GROUP_WINDOW_MS = 3 * 60 * 1000;
+const QUICK_MSG_REACTIONS = ["❤️", "🔥", "😂", "👍"] as const;
+
+function parseReplyMessage(text: string): {
+  quoteAuthor: string;
+  quoteText: string;
+  body: string;
+} | null {
+  if (!text.startsWith("> ")) return null;
+  const nlIdx = text.indexOf("\n");
+  if (nlIdx < 0) return null;
+  const headerLine = text.slice(2, nlIdx).trim();
+  const body = text.slice(nlIdx + 1);
+  const colonIdx = headerLine.indexOf(":");
+  if (colonIdx > 0) {
+    return {
+      quoteAuthor: headerLine.slice(0, colonIdx).trim(),
+      quoteText: headerLine.slice(colonIdx + 1).trim(),
+      body,
+    };
+  }
+  return {
+    quoteAuthor: "",
+    quoteText: headerLine,
+    body,
+  };
+}
+
+function openUserProfile(username: string): void {
+  const clean = username.trim();
+  if (!clean) return;
+  window.dispatchEvent(
+    new CustomEvent("velvetsync:open-profile", { detail: { username: clean } })
+  );
+}
+
 function formatClock(timestampMs: number): string {
   const d = new Date(timestampMs);
   return d.toLocaleTimeString("ru-RU", {
@@ -52,6 +88,7 @@ export const ChatPanel: React.FC = () => {
   const polls = useRoomStore((s) => s.polls);
   const peers = useRoomStore((s) => s.peers);
   const selfPeerId = useRoomStore((s) => s.selfPeerId);
+  const pushToast = useRoomStore((s) => s.pushToast);
   const roomSocketApi = useRoomSocket();
   const { sendChat, sendCreatePoll, sendVotePoll } = roomSocketApi;
   const sendDeleteChatMessage = (
@@ -61,6 +98,10 @@ export const ChatPanel: React.FC = () => {
   ).sendDeleteChatMessage;
 
   const [draft, setDraft] = useState("");
+  const [replyTo, setReplyTo] = useState<{ author: string; text: string } | null>(
+    null
+  );
+  const [msgReactions, setMsgReactions] = useState<Record<string, string[]>>({});
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [pollOpen, setPollOpen] = useState(false);
   const [pollQuestion, setPollQuestion] = useState("");
@@ -108,9 +149,31 @@ export const ChatPanel: React.FC = () => {
     e.preventDefault();
     const text = draft.trim();
     if (!text) return;
-    if (sendChat(text)) {
+    const payload = replyTo
+      ? `> ${replyTo.author}: ${replyTo.text.replace(/\s+/g, " ").slice(0, 80)}\n${text}`
+      : text;
+    if (sendChat(payload)) {
       setDraft("");
+      setReplyTo(null);
     }
+  };
+
+  const toggleMsgReaction = (msgId: string, emoji: string) => {
+    setMsgReactions((prev) => {
+      const current = prev[msgId] ?? [];
+      const exists = current.includes(emoji);
+      const next = exists
+        ? current.filter((e) => e !== emoji)
+        : [...current, emoji];
+      return { ...prev, [msgId]: next };
+    });
+  };
+
+  const handleCopyText = (text: string) => {
+    const parsed = parseReplyMessage(text);
+    const clean = parsed ? parsed.body : text;
+    void navigator.clipboard?.writeText(clean).catch(() => {});
+    pushToast("Сообщение скопировано", "info");
   };
 
   const handleEmojiPick = (emoji: string, e: React.MouseEvent) => {
@@ -238,7 +301,7 @@ export const ChatPanel: React.FC = () => {
       )}
 
       {/* Messages */}
-      <div className="flex-1 overflow-y-auto px-3.5 py-3 space-y-2.5">
+      <div className="flex-1 overflow-y-auto px-3.5 py-3">
         {chat.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-4 py-8 text-zinc-500">
             <MessageSquare className="w-7 h-7 mb-2 opacity-30" />
@@ -248,10 +311,10 @@ export const ChatPanel: React.FC = () => {
             </p>
           </div>
         ) : (
-          chat.map((msg) => {
+          chat.map((msg, idx) => {
             if (msg.system) {
               return (
-                <div key={msg.id} className="flex justify-center my-1">
+                <div key={msg.id} className="flex justify-center my-2">
                   <span className="px-3 py-1 rounded-full text-[11px] text-zinc-300/90 bg-white/[0.045] border border-white/[0.06] text-center">
                     {msg.text}
                   </span>
@@ -259,17 +322,29 @@ export const ChatPanel: React.FC = () => {
               );
             }
 
+            const prevMsg = idx > 0 ? chat[idx - 1] : null;
+            const isGrouped = Boolean(
+              prevMsg &&
+                !prevMsg.system &&
+                prevMsg.sender_id === msg.sender_id &&
+                msg.timestamp_ms - prevMsg.timestamp_ms < GROUP_WINDOW_MS
+            );
+
             const isSelf = msg.sender_id === selfPeerId;
             const dotColor = getPeerColor(msg.sender_id);
+            const parsedReply = parseReplyMessage(msg.text);
+            const reactionsList = msgReactions[msg.id] ?? [];
 
             return (
               <div
                 key={msg.id}
-                className={`group rounded-2xl px-3 py-2 border transition-colors ${
+                className={`group relative rounded-2xl px-3 py-1.5 border transition-colors ${
+                  idx === 0 ? "" : isGrouped ? "mt-1" : "mt-2.5"
+                } ${
                   isSelf
                     ? "ml-3"
                     : "bg-[#1A1D26] border-white/[0.06] mr-2"
-                }`}
+                } ${isGrouped ? (isSelf ? "rounded-tr-md" : "rounded-tl-md") : ""}`}
                 style={
                   isSelf
                     ? {
@@ -279,42 +354,149 @@ export const ChatPanel: React.FC = () => {
                     : undefined
                 }
               >
-                <div className="flex items-center justify-between gap-2 mb-0.5">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span
-                      className="w-2 h-2 rounded-full shrink-0"
-                      style={{ backgroundColor: dotColor }}
-                    />
-                    <span className="text-xs font-semibold text-zinc-100 truncate">
-                      {msg.sender_nickname}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {isSelf && (
-                      <button
-                        type="button"
-                        onClick={() => sendDeleteChatMessage?.(msg.id)}
-                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded-md text-zinc-400 hover:text-red-300 hover:bg-white/10 transition-all"
-                        title="Удалить сообщение"
-                        aria-label="Удалить сообщение"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    )}
-                    <span className="text-[10px] text-zinc-500 font-mono">
+                {/* Hover Quick Actions Bar */}
+                <div className="absolute -top-3 right-2 z-20 opacity-0 group-hover:opacity-100 focus-within:opacity-100 pointer-events-none group-hover:pointer-events-auto focus-within:pointer-events-auto flex items-center gap-0.5 px-1.5 py-0.5 rounded-xl bg-[#12151E]/95 border border-white/15 shadow-lg transition-opacity">
+                  {QUICK_MSG_REACTIONS.map((emoji) => (
+                    <button
+                      key={emoji}
+                      type="button"
+                      onClick={() => toggleMsgReaction(msg.id, emoji)}
+                      className="w-5 h-5 rounded-md hover:bg-white/15 flex items-center justify-center text-[11px] transition-transform hover:scale-110"
+                      title={`Реакция ${emoji}`}
+                    >
+                      {emoji}
+                    </button>
+                  ))}
+                  <span className="w-px h-3 bg-white/15 mx-0.5" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const snippet = parsedReply ? parsedReply.body : msg.text;
+                      setReplyTo({
+                        author: msg.sender_nickname,
+                        text: snippet,
+                      });
+                      inputRef.current?.focus();
+                    }}
+                    className="px-1 py-0.5 rounded-md text-[11px] text-zinc-300 hover:text-white hover:bg-white/10"
+                    title="Ответить"
+                  >
+                    ↩️
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyText(msg.text)}
+                    className="px-1 py-0.5 rounded-md text-[11px] text-zinc-300 hover:text-white hover:bg-white/10"
+                    title="Копировать"
+                  >
+                    📋
+                  </button>
+                  {isSelf && (
+                    <button
+                      type="button"
+                      onClick={() => sendDeleteChatMessage?.(msg.id)}
+                      className="px-1 py-0.5 rounded-md text-[11px] text-zinc-300 hover:text-red-300 hover:bg-white/10"
+                      title="Удалить сообщение"
+                      aria-label="Удалить сообщение"
+                    >
+                      🗑️
+                    </button>
+                  )}
+                </div>
+
+                {!isGrouped && (
+                  <div className="flex items-center justify-between gap-2 mb-0.5">
+                    <button
+                      type="button"
+                      onClick={() => openUserProfile(msg.sender_nickname)}
+                      className="flex items-center gap-1.5 min-w-0 hover:opacity-85 transition-opacity text-left"
+                      title={`Открыть профиль ${msg.sender_nickname}`}
+                    >
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0 ring-1 ring-white/20"
+                        style={{ backgroundColor: dotColor }}
+                      />
+                      <span className="text-xs font-semibold text-zinc-100 hover:underline truncate">
+                        {msg.sender_nickname}
+                      </span>
+                    </button>
+                    <span className="text-[10px] text-zinc-500 font-mono shrink-0">
                       {formatClock(msg.timestamp_ms)}
                     </span>
                   </div>
-                </div>
-                <p className="text-xs text-zinc-200/95 leading-relaxed break-words whitespace-pre-wrap">
-                  {msg.text}
-                </p>
+                )}
+
+                {parsedReply ? (
+                  <div className="space-y-1">
+                    <div className="pl-2.5 py-1 rounded-r-lg bg-black/25 border-l-2 border-[var(--accent-1,#FF4D4D)] text-[11px]">
+                      {parsedReply.quoteAuthor && (
+                        <div className="font-semibold accent-text truncate">
+                          {parsedReply.quoteAuthor}
+                        </div>
+                      )}
+                      <div className="text-zinc-400 truncate">
+                        {parsedReply.quoteText}
+                      </div>
+                    </div>
+                    <p className="text-xs text-zinc-200/95 leading-relaxed break-words whitespace-pre-wrap">
+                      {parsedReply.body}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="flex items-end justify-between gap-2">
+                    <p className="text-xs text-zinc-200/95 leading-relaxed break-words whitespace-pre-wrap flex-1">
+                      {msg.text}
+                    </p>
+                    {isGrouped && (
+                      <span className="text-[9px] text-zinc-500/80 font-mono shrink-0">
+                        {formatClock(msg.timestamp_ms)}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {reactionsList.length > 0 && (
+                  <div className="flex items-center flex-wrap gap-1 mt-1">
+                    {reactionsList.map((emoji) => (
+                      <button
+                        key={emoji}
+                        type="button"
+                        onClick={() => toggleMsgReaction(msg.id, emoji)}
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[11px] bg-white/[0.08] border border-white/15 hover:bg-white/15 transition-colors"
+                      >
+                        <span>{emoji}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             );
           })
         )}
         <div ref={endRef} />
       </div>
+
+      {/* Reply Preview Bar */}
+      {replyTo && (
+        <div className="px-3 pt-2 pb-1 border-t border-white/[0.07] bg-black/25 flex items-center justify-between gap-2">
+          <div className="pl-2.5 border-l-2 border-[var(--accent-1,#FF4D4D)] min-w-0 flex-1">
+            <div className="text-[11px] font-semibold accent-text truncate">
+              ↩️ Ответ для {replyTo.author}
+            </div>
+            <div className="text-[11px] text-zinc-400 truncate">
+              {replyTo.text}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setReplyTo(null)}
+            className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 shrink-0"
+            aria-label="Отменить ответ"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Input + Emoji Picker + Quick Poll Creator */}
       <form

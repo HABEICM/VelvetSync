@@ -63,6 +63,24 @@ function buildCloudAudioStreamUrl(serverUrl: string, q: string): string {
   return `${wsToHttpOrigin(serverUrl)}/api/audio-stream?q=${encodeURIComponent(q)}`;
 }
 
+function shouldForceCloudStream(url: string): boolean {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  if (lower.startsWith("lazy:")) return true;
+  return (
+    lower.includes("googlevideo.com") ||
+    lower.includes("youtube.com") ||
+    lower.includes("youtu.be") ||
+    lower.includes("sndcdn.com") ||
+    lower.includes("soundcloud.com") ||
+    lower.includes("vkuseraudio") ||
+    lower.includes("vk.com") ||
+    lower.includes("vk.ru") ||
+    lower.includes("spotify.com") ||
+    lower.includes("music.yandex")
+  );
+}
+
 function formatTime(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return "0:00";
   const total = Math.floor(sec);
@@ -139,6 +157,7 @@ export const MusicRoom: React.FC = () => {
   const [isSeeking, setIsSeeking] = useState(false);
   const [seekPreview, setSeekPreview] = useState(0);
   const [localMuted, setLocalMuted] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
 
   const audioRef = useRef<HTMLAudioElement>(null);
   const hlsRef = useRef<Hls | null>(null);
@@ -174,8 +193,43 @@ export const MusicRoom: React.FC = () => {
   const queue = media.queue;
   const queueIndex = media.queue_index;
 
-  // Resolve lazy: URLs on-the-fly with local Map cache (and reuse per-item locally re-resolved URLs)
+  const tryPlayAudio = (audio: HTMLAudioElement) => {
+    audio
+      .play()
+      .then(() => {
+        setAudioBlocked(false);
+      })
+      .catch(() => {
+        setAudioBlocked(true);
+      });
+  };
+
+  // Auto-unlock audio playback on first user click/interaction if blocked by autoplay policy
   useEffect(() => {
+    if (!audioBlocked) return;
+    const onUnlock = () => {
+      const audio = audioRef.current;
+      if (!audio) return;
+      if (useRoomStore.getState().media.is_playing) {
+        audio
+          .play()
+          .then(() => setAudioBlocked(false))
+          .catch(() => {});
+      } else {
+        setAudioBlocked(false);
+      }
+    };
+    window.addEventListener("pointerdown", onUnlock, { passive: true });
+    window.addEventListener("keydown", onUnlock, { passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", onUnlock);
+      window.removeEventListener("keydown", onUnlock);
+    };
+  }, [audioBlocked]);
+
+  // Route IP-bound / platform URLs directly through European cloud streamer so ALL participants hear music without VPN
+  useEffect(() => {
+    setAudioBlocked(false);
     if (!item?.url) {
       setResolvedDirectUrl("");
       setResolvingStream(false);
@@ -189,48 +243,19 @@ export const MusicRoom: React.FC = () => {
       return;
     }
 
-    if (!item.url.startsWith("lazy:")) {
-      setResolvedDirectUrl(item.url);
+    if (shouldForceCloudStream(item.url)) {
+      const cloudQuery = buildCloudAudioQuery(item);
+      const cloudUrl = buildCloudAudioStreamUrl(serverUrl, cloudQuery);
+      cloudFallbackTrackIdsRef.current.add(item.id);
+      resolvedCacheRef.current.set(item.url, cloudUrl);
+      resolvedUrlsRef.current.set(item.id, cloudUrl);
+      setResolvedDirectUrl(cloudUrl);
       setResolvingStream(false);
       return;
     }
 
-    const cached = resolvedCacheRef.current.get(item.url);
-    if (cached) {
-      setResolvedDirectUrl(cached);
-      setResolvingStream(false);
-      return;
-    }
-
-    let cancelled = false;
-    setResolvingStream(true);
-    setResolvedDirectUrl("");
-
-    resolveTrackStream(item.url)
-      .then((resolvedItem) => {
-        if (cancelled) return;
-        const streamUrl = resolvedItem.url;
-        resolvedCacheRef.current.set(item.url, streamUrl);
-        resolvedUrlsRef.current.set(item.id, streamUrl);
-        setResolvedDirectUrl(streamUrl);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        // Fallback to European Render cloud audio streamer (works reliably without VPN)
-        const cloudQuery = buildCloudAudioQuery(item);
-        const cloudUrl = buildCloudAudioStreamUrl(serverUrl, cloudQuery);
-        cloudFallbackTrackIdsRef.current.add(item.id);
-        resolvedCacheRef.current.set(item.url, cloudUrl);
-        resolvedUrlsRef.current.set(item.id, cloudUrl);
-        setResolvedDirectUrl(cloudUrl);
-      })
-      .finally(() => {
-        if (!cancelled) setResolvingStream(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
+    setResolvedDirectUrl(item.url);
+    setResolvingStream(false);
   }, [item?.id, item?.url, item?.title, item?.artist, item?.original_url, serverUrl]);
 
   const effectiveUrl = useMemo(() => {
@@ -242,7 +267,7 @@ export const MusicRoom: React.FC = () => {
       : resolvedDirectUrl;
   }, [resolvedDirectUrl, item, serverUrl]);
 
-  // Load audio source (supports direct + HLS)
+  // Load audio source (supports direct + HLS) with 9-second cloud-fallback watchdog
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio || !effectiveUrl || !item) {
@@ -262,6 +287,59 @@ export const MusicRoom: React.FC = () => {
       hlsRef.current = null;
     }
 
+    const currentItem = item;
+    let watchdogFired = false;
+
+    const clearWatchdog = () => {
+      if (watchdogTimer !== null) {
+        clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
+    };
+
+    let watchdogTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      if (watchdogFired) return;
+      if (audio.readyState >= 2) return;
+      if (useRoomStore.getState().media.current?.id !== currentItem.id) return;
+      watchdogFired = true;
+
+      const cloudQuery = buildCloudAudioQuery(currentItem);
+      const baseCloudUrl = buildCloudAudioStreamUrl(serverUrl, cloudQuery);
+      const nextUrl = effectiveUrl.includes("/api/audio-stream")
+        ? `${baseCloudUrl}&retry=${Date.now()}`
+        : baseCloudUrl;
+
+      cloudFallbackTrackIdsRef.current.add(currentItem.id);
+      resolvedUrlsRef.current.set(currentItem.id, nextUrl);
+      setResolvedDirectUrl(nextUrl);
+      audio.src = nextUrl;
+      audio.load();
+      audio.addEventListener(
+        "loadedmetadata",
+        () => {
+          const st = useRoomStore.getState();
+          const exp = computeExpectedPosition(st.media, st.clockOffsetMs);
+          suppressSyncUntilRef.current = Date.now() + 400;
+          if (Number.isFinite(exp) && exp > 0) {
+            try {
+              audio.currentTime = exp;
+            } catch {
+              // Ignore
+            }
+          }
+          if (st.media.is_playing) {
+            tryPlayAudio(audio);
+          }
+        },
+        { once: true }
+      );
+    }, 9000);
+
+    const onReadyClear = () => clearWatchdog();
+    audio.addEventListener("canplay", onReadyClear);
+    audio.addEventListener("loadeddata", onReadyClear);
+    audio.addEventListener("playing", onReadyClear);
+
     const applyInitialSync = () => {
       const state = useRoomStore.getState();
       const expected = computeExpectedPosition(state.media, state.clockOffsetMs);
@@ -274,7 +352,7 @@ export const MusicRoom: React.FC = () => {
         }
       }
       if (state.media.is_playing) {
-        audio.play().catch(() => {});
+        tryPlayAudio(audio);
       } else {
         audio.pause();
       }
@@ -294,17 +372,25 @@ export const MusicRoom: React.FC = () => {
       audio.load();
       audio.addEventListener("loadedmetadata", applyInitialSync, { once: true });
       return () => {
+        clearWatchdog();
+        audio.removeEventListener("canplay", onReadyClear);
+        audio.removeEventListener("loadeddata", onReadyClear);
+        audio.removeEventListener("playing", onReadyClear);
         audio.removeEventListener("loadedmetadata", applyInitialSync);
       };
     }
 
     return () => {
+      clearWatchdog();
+      audio.removeEventListener("canplay", onReadyClear);
+      audio.removeEventListener("loadeddata", onReadyClear);
+      audio.removeEventListener("playing", onReadyClear);
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
     };
-  }, [effectiveUrl, item?.id, item?.source_type]);
+  }, [effectiveUrl, item?.id, item?.source_type, serverUrl]);
 
   // Apply volume, deafen, and speaker sinkId
   useEffect(() => {
@@ -340,7 +426,7 @@ export const MusicRoom: React.FC = () => {
     }
 
     if (media.is_playing && audio.paused) {
-      audio.play().catch(() => {});
+      tryPlayAudio(audio);
     } else if (!media.is_playing && !audio.paused) {
       audio.pause();
     }
@@ -597,7 +683,7 @@ export const MusicRoom: React.FC = () => {
           }
         }
         if (useRoomStore.getState().media.is_playing) {
-          audio.play().catch(() => {});
+          tryPlayAudio(audio);
         }
       };
       audio.addEventListener("loadedmetadata", onReady, { once: true });
@@ -610,20 +696,21 @@ export const MusicRoom: React.FC = () => {
     const cloudQuery = buildCloudAudioQuery(item);
     const cloudUrl = buildCloudAudioStreamUrl(serverUrl, cloudQuery);
 
-    // If local resolve already retried (or failed), fall back directly to European Render cloud streamer
-    if (retriedTrackIdsRef.current.has(trackId)) {
-      if (
-        !cloudFallbackTrackIdsRef.current.has(trackId) &&
-        !effectiveUrl.includes("/api/audio-stream")
-      ) {
-        cloudFallbackTrackIdsRef.current.add(trackId);
-        applyFallbackAudioUrl(trackId, cloudUrl);
-      }
+    // Always prefer European Render cloud streamer on any playback error
+    if (!effectiveUrl.includes("/api/audio-stream")) {
+      cloudFallbackTrackIdsRef.current.add(trackId);
+      applyFallbackAudioUrl(trackId, cloudUrl);
       return;
     }
 
-    retriedTrackIdsRef.current.add(trackId);
+    // If cloud stream itself errored once, retry once with cache-busting param
+    if (!retriedTrackIdsRef.current.has(trackId)) {
+      retriedTrackIdsRef.current.add(trackId);
+      applyFallbackAudioUrl(trackId, `${cloudUrl}&retry=${Date.now()}`);
+      return;
+    }
 
+    // Last resort: try local resolveTrackStream
     const fallbackQuery =
       item.original_url ||
       `ytsearch1:${item.artist ? `${item.artist} ` : ""}${item.title}`;
@@ -631,19 +718,11 @@ export const MusicRoom: React.FC = () => {
     setResolvingStream(true);
     void resolveTrackStream(fallbackQuery)
       .then((resolved) => {
-        if (resolved?.url) {
+        if (resolved?.url && !shouldForceCloudStream(resolved.url)) {
           applyFallbackAudioUrl(trackId, resolved.url);
-        } else if (!cloudFallbackTrackIdsRef.current.has(trackId)) {
-          cloudFallbackTrackIdsRef.current.add(trackId);
-          applyFallbackAudioUrl(trackId, cloudUrl);
         }
       })
-      .catch(() => {
-        if (!cloudFallbackTrackIdsRef.current.has(trackId)) {
-          cloudFallbackTrackIdsRef.current.add(trackId);
-          applyFallbackAudioUrl(trackId, cloudUrl);
-        }
-      })
+      .catch(() => {})
       .finally(() => {
         setResolvingStream(false);
       });
@@ -655,6 +734,7 @@ export const MusicRoom: React.FC = () => {
       <audio
         ref={audioRef}
         onError={handleAudioError}
+        onPlay={() => setAudioBlocked(false)}
         onTimeUpdate={(e) => {
           if (!isSeeking) setCurrentTime(e.currentTarget.currentTime);
         }}
@@ -889,6 +969,21 @@ export const MusicRoom: React.FC = () => {
                 ? item.artist || "Синхронное воспроизведение VelvetSync"
                 : "Вставьте ссылку на трек или плейлист до 50 треков сверху"}
             </p>
+
+            {audioBlocked && item && (
+              <button
+                type="button"
+                onClick={() => {
+                  const audio = audioRef.current;
+                  if (audio) {
+                    tryPlayAudio(audio);
+                  }
+                }}
+                className="mt-3 inline-flex items-center gap-2 px-4 py-2 rounded-full bg-gradient-to-r from-[#FF4D4D] to-[#FF6B4A] hover:brightness-110 text-white text-xs font-semibold shadow-xl shadow-[#FF4D4D]/35 border border-white/20 animate-bounce transition-all"
+              >
+                <span>🔊 Включить звук плеера</span>
+              </button>
+            )}
 
             {/* Real-time Audio Visualizer Canvas */}
             <div className="w-full max-w-md mt-4">

@@ -373,6 +373,7 @@ export interface CaptureSource {
   width: number;
   height: number;
   thumbnail_b64: string;
+  is_cinema_window?: boolean;
 }
 
 export interface NativeScreenFrame {
@@ -403,6 +404,29 @@ export interface AdBanner {
   badge: string;
   accent_color: string;
   updated_at: number;
+  media_type?: "image" | "gif" | "video" | "none";
+}
+
+export interface UserProfile {
+  username: string;
+  display_name: string;
+  avatar_color: string;
+  avatar_url?: string | null;
+  bio: string;
+  status_text: string;
+  banner_color: string;
+  favorite_movie: string;
+  badges: string[];
+  best_scores?: Record<string, number>;
+}
+
+export interface IncomingCall {
+  id: string;
+  from_username: string;
+  from_display_name: string;
+  from_avatar_color: string;
+  room_id: string;
+  created_at: number;
 }
 
 export interface ToastItem {
@@ -462,6 +486,11 @@ export type BackgroundStyle =
   | "starfield"
   | "aurora"
   | "synth-grid"
-  | "cinema-bokeh";
+  | "cinema-bokeh"
+  | "sakura-rain"
+  | "cyber-matrix"
+  | "ocean-waves"
+  | "fireflies"
+  | "cosmic-nebula";
 
 export type PetType = "none" | "cat" | "fox" | "bot" | "slime";

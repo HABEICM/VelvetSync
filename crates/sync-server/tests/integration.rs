@@ -1740,3 +1740,321 @@ async fn leaderboard_ads_and_admin_permissions() {
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn v120_profiles_privileged_auth_media_ads_calls_and_empty_room_cleanup() {
+    let mut server = start_embedded_server(0)
+        .await
+        .expect("start embedded server");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let ws_url = format!("ws://127.0.0.1:{}/ws", server.port);
+    let http = reqwest::Client::new();
+
+    let suffix = &uuid::Uuid::new_v4().to_string()[..8];
+    let alice_name = format!("p_alice_{suffix}");
+    let bob_name = format!("p_bob_{suffix}");
+
+    // 1. Register regular users -> is_privileged = false
+    let reg = |username: &str, display: &str| {
+        let http = http.clone();
+        let url = format!("{base}/api/auth/register");
+        let body = serde_json::json!({
+            "username": username,
+            "password": "password123",
+            "display_name": display,
+            "avatar_color": "#6366f1"
+        });
+        async move {
+            let resp = http
+                .post(url)
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .send()
+                .await
+                .expect("register");
+            assert_eq!(resp.status().as_u16(), 200);
+            serde_json::from_str::<sync_server::AuthResponse>(&resp.text().await.unwrap())
+                .expect("parse AuthResponse")
+        }
+    };
+
+    let alice = reg(&alice_name, "Alice").await;
+    let bob = reg(&bob_name, "Bob").await;
+    assert!(!alice.is_privileged);
+    assert!(!alice.user.is_privileged);
+
+    // GET /api/auth/me?token=... works via query parameter and includes is_privileged
+    let me_q_resp = http
+        .get(format!("{base}/api/auth/me?token={}", alice.token))
+        .send()
+        .await
+        .expect("me query");
+    assert_eq!(me_q_resp.status().as_u16(), 200);
+    let me_user: sync_server::AuthUser =
+        serde_json::from_str(&me_q_resp.text().await.unwrap()).expect("parse me user");
+    assert_eq!(me_user.username, alice_name);
+    assert!(!me_user.is_privileged);
+
+    // 2. Submit a leaderboard score for Alice, then update & fetch profile
+    let lb_resp = http
+        .post(format!("{base}/api/leaderboard"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "token": alice.token,
+                "game": "popcorn",
+                "score": 1450
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("post leaderboard");
+    assert_eq!(lb_resp.status().as_u16(), 200);
+
+    let save_prof = http
+        .post(format!("{base}/api/profile"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "token": alice.token,
+                "display_name": "Alice Cinema",
+                "bio": "Люблю научную фантастику и ночные показы",
+                "status_text": "Смотрю Интерстеллар",
+                "banner_color": "#0ea5e9",
+                "favorite_movie": "Interstellar",
+                "avatar_url": "https://cdn.example.com/alice_hd.png"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("save profile");
+    assert_eq!(save_prof.status().as_u16(), 200);
+
+    let get_prof = http
+        .get(format!("{base}/api/profile/{alice_name}"))
+        .send()
+        .await
+        .expect("get profile");
+    assert_eq!(get_prof.status().as_u16(), 200);
+    let profile: sync_server::UserProfileResponse =
+        serde_json::from_str(&get_prof.text().await.unwrap()).expect("parse profile");
+    assert_eq!(profile.display_name, "Alice Cinema");
+    assert_eq!(profile.bio, "Люблю научную фантастику и ночные показы");
+    assert_eq!(profile.status_text, "Смотрю Интерстеллар");
+    assert_eq!(profile.banner_color, "#0ea5e9");
+    assert_eq!(profile.favorite_movie, "Interstellar");
+    assert_eq!(
+        profile.avatar_url.as_deref(),
+        Some("https://cdn.example.com/alice_hd.png")
+    );
+    assert_eq!(profile.best_scores.get("popcorn").copied(), Some(1450));
+    assert!(profile.badges.contains(&"champion".to_string()));
+    assert!(profile.badges.contains(&"cinephile".to_string()));
+
+    // Bio > 240 chars is rejected with 400
+    let too_long_bio = http
+        .post(format!("{base}/api/profile"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "token": alice.token,
+                "bio": "а".repeat(241)
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("too long bio");
+    assert_eq!(too_long_bio.status().as_u16(), 400);
+
+    // 3. Incoming call signal + background notifications (calls + recent DMs)
+    let dm_resp = http
+        .post(format!("{base}/api/dm/{bob_name}"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .header("content-type", "application/json")
+        .body(serde_json::json!({ "text": "Привет, звоню тебе!" }).to_string())
+        .send()
+        .await
+        .expect("send dm");
+    assert_eq!(dm_resp.status().as_u16(), 200);
+
+    let ring_resp = http
+        .post(format!("{base}/api/call/signal"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "token": alice.token,
+                "to_username": bob_name,
+                "action": "ring",
+                "room_id": "CALL-ROOM-42"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("ring call");
+    assert_eq!(ring_resp.status().as_u16(), 200);
+
+    let notif_resp = http
+        .get(format!("{base}/api/notifications?token={}", bob.token))
+        .send()
+        .await
+        .expect("get notifications");
+    assert_eq!(notif_resp.status().as_u16(), 200);
+    let notif: sync_server::NotificationsResponse =
+        serde_json::from_str(&notif_resp.text().await.unwrap()).expect("parse notifications");
+    assert_eq!(notif.incoming_calls.len(), 1);
+    assert_eq!(notif.incoming_calls[0].from_username, alice_name);
+    assert_eq!(notif.incoming_calls[0].room_id, "CALL-ROOM-42");
+    assert_eq!(notif.recent_dms.len(), 1);
+    assert_eq!(notif.recent_dms[0].text, "Привет, звоню тебе!");
+
+    // Bob declines -> incoming_calls becomes empty
+    let decline_resp = http
+        .post(format!("{base}/api/call/signal"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "token": bob.token,
+                "to_username": alice_name,
+                "action": "decline",
+                "room_id": "CALL-ROOM-42"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("decline call");
+    assert_eq!(decline_resp.status().as_u16(), 200);
+
+    let notif_after_resp = http
+        .get(format!("{base}/api/notifications?token={}", bob.token))
+        .send()
+        .await
+        .expect("get notifications after decline");
+    let notif_after: sync_server::NotificationsResponse =
+        serde_json::from_str(&notif_after_resp.text().await.unwrap()).unwrap();
+    assert!(notif_after.incoming_calls.is_empty());
+
+    // 4. Admin login has is_privileged = true and can upload >2MB media ad (8MB limit)
+    let admin_reg_resp = http
+        .post(format!("{base}/api/auth/register"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "username": "HABEICM",
+                "password": "adminpass123"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("register admin");
+    let admin_auth: sync_server::AuthResponse = if admin_reg_resp.status().as_u16() == 200 {
+        serde_json::from_str(&admin_reg_resp.text().await.unwrap()).unwrap()
+    } else {
+        let login_resp = http
+            .post(format!("{base}/api/auth/login"))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "username": "HABEICM",
+                    "password": "adminpass123"
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .expect("login admin");
+        assert_eq!(login_resp.status().as_u16(), 200);
+        serde_json::from_str(&login_resp.text().await.unwrap()).unwrap()
+    };
+    assert!(admin_auth.is_privileged);
+    assert!(admin_auth.user.is_privileged);
+
+    let big_video_data = format!("data:video/mp4;base64,{}", "A".repeat(2_500_000));
+    let big_ad_resp = http
+        .post(format!("{base}/api/admin/ads"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "token": admin_auth.token,
+                "ad": {
+                    "active": true,
+                    "title": "Big Media Ad",
+                    "description": "Short promo video",
+                    "image_url": big_video_data,
+                    "media_type": "video",
+                    "link_url": "https://example.com",
+                    "cta_text": "Смотреть",
+                    "badge": "VIDEO",
+                    "accent_color": "#f43f5e",
+                    "updated_at": 0
+                }
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("admin large ad upload");
+    assert_eq!(big_ad_resp.status().as_u16(), 200);
+
+    let ads_check = http
+        .get(format!("{base}/api/ads"))
+        .send()
+        .await
+        .expect("get ads");
+    let ad_val: sync_server::AdBanner =
+        serde_json::from_str(&ads_check.text().await.unwrap()).unwrap();
+    assert_eq!(ad_val.media_type, "video");
+
+    // 5. Empty room disappears from /api/rooms immediately and is purged from memory after 4s
+    let (mut ws_temp, _) = connect_async(&ws_url).await.expect("connect temp ws");
+    send_client(
+        &mut ws_temp,
+        &ClientMessage::JoinRoom {
+            room_id: "AUTO-CLEANUP-ROOM".to_string(),
+            nickname: "TempUser".to_string(),
+            avatar_color: "#f43f5e".to_string(),
+            avatar_url: None,
+            status_text: None,
+            mode: RoomMode::Video,
+            is_public: true,
+        },
+    )
+    .await;
+    let _ = recv_server(&mut ws_temp).await; // RoomState
+
+    // Disconnect last peer
+    let _ = ws_temp.close(None).await;
+    drop(ws_temp);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Never returned in GET /api/rooms when peer_count == 0
+    let rooms_resp = http
+        .get(format!("{base}/api/rooms"))
+        .send()
+        .await
+        .expect("get rooms");
+    let rooms: Vec<sync_server::ActiveRoomSummary> =
+        serde_json::from_str(&rooms_resp.text().await.unwrap()).unwrap();
+    assert!(rooms.iter().all(|r| r.room_id != "AUTO-CLEANUP-ROOM" && r.peer_count > 0));
+
+    // After >4s, room is completely removed from admin stats / state.rooms
+    tokio::time::sleep(Duration::from_millis(4200)).await;
+    let stats_resp = http
+        .get(format!("{base}/api/admin/stats?token={}", admin_auth.token))
+        .send()
+        .await
+        .expect("admin stats after cleanup");
+    let stats: sync_server::AdminStatsResponse =
+        serde_json::from_str(&stats_resp.text().await.unwrap()).unwrap();
+    assert!(
+        stats.rooms.iter().all(|r| r.room_id != "AUTO-CLEANUP-ROOM"),
+        "Empty room must be auto-removed after 4 seconds"
+    );
+
+    server.shutdown();
+}

@@ -35,6 +35,7 @@ import {
   RefreshCw,
   Server,
   Settings,
+  Shield,
   SlidersHorizontal,
   Sparkles,
   Star,
@@ -76,6 +77,7 @@ import { AvatarCropModal } from "./AvatarCropModal";
 import { AdminPanelModal } from "./AdminPanelModal";
 import type { BackgroundStyle } from "./AnimatedBackground";
 import type { PetType } from "./DesktopPet";
+import adPlaceholderUrl from "../assets/ad-placeholder.jpg";
 
 const logoUrl = new URL("../assets/velvetsync-logo.png", import.meta.url).href;
 const cinemaBgUrl = new URL("../assets/cinema-bg.png", import.meta.url).href;
@@ -198,6 +200,50 @@ const BACKGROUND_OPTIONS: Array<{
     preview:
       "radial-gradient(circle at 28% 35%, rgba(245,166,35,0.6) 0%, transparent 45%), radial-gradient(circle at 75% 68%, rgba(255,77,77,0.5) 0%, transparent 50%), #0E1018",
   },
+  {
+    id: "sakura-rain",
+    name: "Sakura Rain",
+    subtitle: "Лепестки сакуры",
+    preview:
+      "radial-gradient(circle at 30% 25%, rgba(244,114,182,0.55) 0%, transparent 52%), radial-gradient(circle at 75% 75%, rgba(251,113,133,0.45) 0%, transparent 55%), #130B14",
+  },
+  {
+    id: "cyber-matrix",
+    name: "Cyber Matrix",
+    subtitle: "Цифровой дождь",
+    preview:
+      "repeating-linear-gradient(90deg, rgba(34,197,94,0.28) 0 2px, transparent 2px 9px), linear-gradient(180deg, #05080D 0%, #091815 100%)",
+  },
+  {
+    id: "ocean-waves",
+    name: "Ocean Waves",
+    subtitle: "Жидкие волны",
+    preview:
+      "linear-gradient(180deg, #061022 0%, rgba(14,165,233,0.5) 68%, rgba(6,182,212,0.7) 100%)",
+  },
+  {
+    id: "fireflies",
+    name: "Fireflies",
+    subtitle: "Ночные светлячки",
+    preview:
+      "radial-gradient(circle at 26% 62%, #FDE047 2px, transparent 10px), radial-gradient(circle at 70% 38%, #6EE7B7 2px, transparent 10px), linear-gradient(180deg, #070B12 0%, #0C261E 100%)",
+  },
+  {
+    id: "cosmic-nebula",
+    name: "Cosmic Nebula",
+    subtitle: "Космическая туманность",
+    preview:
+      "radial-gradient(circle at 25% 30%, rgba(168,85,247,0.65) 0%, transparent 55%), radial-gradient(circle at 78% 72%, rgba(236,72,153,0.55) 0%, transparent 55%), #090814",
+  },
+];
+
+const BANNER_COLOR_SWATCHES = [
+  "#f43f5e",
+  "#8b5cf6",
+  "#0ea5e9",
+  "#10b981",
+  "#f59e0b",
+  "#ec4899",
 ];
 
 const PET_OPTIONS: Array<{
@@ -417,6 +463,7 @@ interface MainMenuProps {
   onLogout: () => void;
   onUpdateProfile: (next: AuthSession) => void;
   onRequestAutoVoice?: () => void;
+  embeddedInRoom?: boolean;
 }
 
 export const MainMenu: React.FC<MainMenuProps> = ({
@@ -424,6 +471,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   onLogout,
   onUpdateProfile,
   onRequestAutoVoice,
+  embeddedInRoom = false,
 }) => {
   const connecting = useRoomStore((s) => s.connecting);
   const error = useRoomStore((s) => s.error);
@@ -508,8 +556,31 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   );
   const voiceAutoGain = useSettingsStore((s) => s.voiceAutoGain);
   const setVoiceAutoGain = useSettingsStore((s) => s.setVoiceAutoGain);
+  const micInputGain = useSettingsStore((s) => s.micInputGain);
+  const setMicInputGain = useSettingsStore((s) => s.setMicInputGain);
+  const noiseGateThreshold = useSettingsStore((s) => s.noiseGateThreshold);
+  const setNoiseGateThreshold = useSettingsStore(
+    (s) => s.setNoiseGateThreshold
+  );
+  const screenAntiEcho = useSettingsStore((s) => s.screenAntiEcho);
+  const setScreenAntiEcho = useSettingsStore((s) => s.setScreenAntiEcho);
 
-  const isAdmin = session.user.username.toLowerCase() === "habeicm";
+  const profileBio = useSettingsStore((s) => s.profileBio);
+  const setProfileBio = useSettingsStore((s) => s.setProfileBio);
+  const profileStatus = useSettingsStore((s) => s.profileStatus);
+  const setProfileStatus = useSettingsStore((s) => s.setProfileStatus);
+  const profileBannerColor = useSettingsStore((s) => s.profileBannerColor);
+  const setProfileBannerColor = useSettingsStore(
+    (s) => s.setProfileBannerColor
+  );
+  const profileFavoriteMovie = useSettingsStore((s) => s.profileFavoriteMovie);
+  const setProfileFavoriteMovie = useSettingsStore(
+    (s) => s.setProfileFavoriteMovie
+  );
+
+  const [isPrivileged, setIsPrivileged] = useState(
+    () => session.user.username.toLowerCase() === "habeicm"
+  );
   const [adminOpen, setAdminOpen] = useState(false);
   const [adBanner, setAdBanner] = useState<AdBanner | null>(null);
   const [pendingDmUser, setPendingDmUser] = useState<string | null>(null);
@@ -552,7 +623,16 @@ export const MainMenu: React.FC<MainMenuProps> = ({
 
   // Profile editor state
   const [editName, setEditName] = useState(session.user.display_name);
-  const [editStatus, setEditStatus] = useState(session.user.status_text || "");
+  const [editStatus, setEditStatus] = useState(
+    profileStatus || session.user.status_text || ""
+  );
+  const [editBio, setEditBio] = useState(profileBio);
+  const [editFavoriteMovie, setEditFavoriteMovie] = useState(
+    profileFavoriteMovie
+  );
+  const [editBannerColor, setEditBannerColor] = useState(
+    profileBannerColor || "#f43f5e"
+  );
   const [savingProfile, setSavingProfile] = useState(false);
   const [cropFile, setCropFile] = useState<File | null>(null);
   const avatarFileInputRef = useRef<HTMLInputElement>(null);
@@ -779,6 +859,38 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const isLocalTarget =
     activeWsUrl.includes("127.0.0.1") || activeWsUrl.includes("localhost");
 
+  // Verify privileged role via GET /api/auth/me?token=...
+  useEffect(() => {
+    let active = true;
+    const checkMe = async () => {
+      if (!session.token) return;
+      try {
+        const origin = wsToHttpOrigin(activeWsUrl);
+        const res = await fetch(
+          `${origin}/api/auth/me?token=${encodeURIComponent(session.token)}`,
+          {
+            headers: { Authorization: `Bearer ${session.token}` },
+          }
+        );
+        if (res.ok && active) {
+          const data = (await res.json()) as {
+            is_privileged?: boolean;
+            username?: string;
+          };
+          if (typeof data.is_privileged === "boolean") {
+            setIsPrivileged(data.is_privileged);
+          }
+        }
+      } catch {
+        // Silent fallback to local check
+      }
+    };
+    void checkMe();
+    return () => {
+      active = false;
+    };
+  }, [activeWsUrl, session.token]);
+
   // Fetch Ad Banner from server
   useEffect(() => {
     let active = true;
@@ -863,6 +975,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
     let mounted = true;
     void fetchRooms();
     void pollIncomingRequests();
+    const roomsTimer = setInterval(() => void fetchRooms(), 4000);
     const badgeTimer = setInterval(() => void pollIncomingRequests(), 12000);
 
     checkDependencies()
@@ -894,6 +1007,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
 
     return () => {
       mounted = false;
+      clearInterval(roomsTimer);
       clearInterval(badgeTimer);
     };
   }, [fetchRooms, pollIncomingRequests, setLocalServerInfo]);
@@ -1129,6 +1243,51 @@ export const MainMenu: React.FC<MainMenuProps> = ({
     }
   };
 
+  const handleSaveExtendedProfile = async () => {
+    const cleanName = editName.trim() || session.user.display_name;
+    const cleanStatus = editStatus.trim();
+    const cleanBio = editBio.trim().slice(0, 240);
+    const cleanFav = editFavoriteMovie.trim().slice(0, 100);
+    const cleanBanner = editBannerColor.trim() || "#f43f5e";
+
+    setProfileStatus(cleanStatus);
+    setProfileBio(cleanBio);
+    setProfileFavoriteMovie(cleanFav);
+    setProfileBannerColor(cleanBanner);
+
+    await persistProfilePatch({
+      display_name: cleanName,
+      status_text: cleanStatus || null,
+    });
+
+    setSavingProfile(true);
+    try {
+      const origin = wsToHttpOrigin(activeWsUrl);
+      await fetch(`${origin}/api/profile`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.token}`,
+        },
+        body: JSON.stringify({
+          token: session.token,
+          display_name: cleanName,
+          status_text: cleanStatus,
+          bio: cleanBio,
+          favorite_movie: cleanFav,
+          banner_color: cleanBanner,
+          avatar_color: session.user.avatar_color,
+          avatar_url: session.user.avatar_url ?? "",
+        }),
+      });
+      pushToast("Профиль сохранён!", "success");
+    } catch {
+      pushToast("Профиль сохранён локально", "info");
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
   const handleAvatarFileChange = (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
@@ -1213,7 +1372,11 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   );
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden studio-backdrop flex p-3 gap-3">
+    <div
+      className={`relative ${
+        embeddedInRoom ? "h-full w-full" : "h-screen w-screen"
+      } overflow-hidden studio-backdrop flex p-3 gap-3`}
+    >
       {/* Left Obsidian Glass Sidebar */}
       <aside className="relative z-10 w-64 shrink-0 glass-panel rounded-3xl flex flex-col justify-between p-4">
         <div className="space-y-5">
@@ -1287,7 +1450,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
         <div className="glass-card rounded-2xl p-2.5 flex items-center gap-2.5">
           <div
             onClick={() => setActiveTab("settings")}
-            className="w-9 h-9 rounded-xl overflow-hidden flex items-center justify-center text-xs font-bold text-white shrink-0 shadow-md cursor-pointer ring-1 ring-white/15"
+            className="w-9 h-9 rounded-full overflow-hidden flex items-center justify-center text-xs font-bold text-white shrink-0 shadow-md cursor-pointer ring-1 ring-white/15"
             style={{ background: avatarGradient }}
             title="Настройки профиля"
           >
@@ -1307,7 +1470,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
           >
             <div className="text-xs font-semibold text-white truncate flex items-center gap-1.5">
               <span className="truncate">{session.user.display_name}</span>
-              {isAdmin && (
+              {isPrivileged && (
                 <span className="px-1.5 py-0.5 rounded-md text-[9px] font-bold bg-amber-400/20 border border-amber-400/40 text-amber-300 shrink-0">
                   👑 ADMIN
                 </span>
@@ -1400,11 +1563,11 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 <div>
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium accent-pill mb-2.5">
                     <Sparkles className="w-3 h-3" />
-                    <span>VelvetSync v1.1.0 · Liquid Glass Edition</span>
+                    <span>VelvetSync v1.2.0 · Liquid Glass Edition</span>
                   </div>
                   <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight flex items-center gap-2.5 flex-wrap">
                     <span>Привет, {session.user.display_name}!</span>
-                    {isAdmin && (
+                    {isPrivileged && (
                       <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-400/18 border border-amber-400/45 text-amber-300 shadow-sm">
                         👑 ADMIN
                       </span>
@@ -1417,7 +1580,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2.5 flex-wrap">
-                  {isAdmin && (
+                  {isPrivileged && (
                     <button
                       type="button"
                       onClick={() => setAdminOpen(true)}
@@ -1439,115 +1602,122 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             </div>
 
             {/* Liquid Glass Ad Banner */}
-            <div
-              className="glass-card liquid-sheen rounded-3xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all"
-              style={{
-                borderColor:
-                  adBanner?.active && adBanner.accent_color
+            {adBanner?.active ? (
+              <div
+                className="glass-card liquid-sheen p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all"
+                style={{
+                  borderColor: adBanner.accent_color
                     ? `${adBanner.accent_color}55`
                     : undefined,
-              }}
-            >
-              <div className="flex items-center gap-3.5 min-w-0 flex-1">
-                {adBanner?.active && adBanner.image_url ? (
-                  <img
-                    src={adBanner.image_url}
-                    alt={adBanner.title}
-                    className="w-14 h-14 rounded-2xl object-cover border border-white/15 shrink-0 shadow-md"
-                  />
-                ) : (
-                  <div
-                    className="w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 text-white shadow-md"
-                    style={{
-                      background:
-                        adBanner?.active && adBanner.accent_color
-                          ? adBanner.accent_color
-                          : "linear-gradient(135deg, rgba(255,255,255,0.12), rgba(255,255,255,0.04))",
-                    }}
-                  >
-                    <Sparkles className="w-5 h-5" />
-                  </div>
-                )}
+                }}
+              >
+                <div className="flex items-center gap-4 min-w-0 flex-1">
+                  {adBanner.image_url ? (
+                    adBanner.media_type === "video" ? (
+                      <video
+                        src={adBanner.image_url}
+                        autoPlay
+                        loop
+                        muted
+                        playsInline
+                        className="w-28 h-20 rounded-2xl object-cover border border-white/15 shrink-0 shadow-lg"
+                      />
+                    ) : (
+                      <img
+                        src={adBanner.image_url}
+                        alt={adBanner.title}
+                        className="w-28 h-20 rounded-2xl object-cover border border-white/15 shrink-0 shadow-lg"
+                      />
+                    )
+                  ) : (
+                    <div
+                      className="w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 text-white shadow-md"
+                      style={{
+                        background:
+                          adBanner.accent_color ||
+                          "linear-gradient(135deg, var(--accent-1), var(--accent-2))",
+                      }}
+                    >
+                      <Sparkles className="w-5 h-5" />
+                    </div>
+                  )}
 
-                <div className="min-w-0">
-                  <span
-                    className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold tracking-wider uppercase mb-1"
-                    style={{
-                      backgroundColor:
-                        adBanner?.active && adBanner.accent_color
+                  <div className="min-w-0">
+                    <span
+                      className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold tracking-wider uppercase mb-1"
+                      style={{
+                        backgroundColor: adBanner.accent_color
                           ? `${adBanner.accent_color}28`
                           : "var(--accent-soft)",
-                      color:
-                        adBanner?.active && adBanner.accent_color
-                          ? adBanner.accent_color
-                          : "var(--accent-text)",
-                    }}
-                  >
-                    {adBanner?.active ? adBanner.badge || "РЕКЛАМА" : "РЕКЛАМА"}
-                  </span>
-                  <h3 className="text-sm sm:text-base font-bold text-white truncate">
-                    {adBanner?.active
-                      ? adBanner.title
-                      : "✨ Здесь могла быть ваша реклама"}
-                  </h3>
-                  <p className="text-xs text-zinc-300/85 mt-0.5 line-clamp-2">
-                    {adBanner?.active
-                      ? adBanner.description
-                      : "Разместите свой проект, канал или бренд на главном экране VelvetSync"}
-                  </p>
+                        color: adBanner.accent_color || "var(--accent-text)",
+                      }}
+                    >
+                      {adBanner.badge || "РЕКЛАМА"}
+                    </span>
+                    <h3 className="text-sm sm:text-base font-bold text-white truncate">
+                      {adBanner.title}
+                    </h3>
+                    <p className="text-xs text-zinc-300/85 mt-0.5 line-clamp-2">
+                      {adBanner.description}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {adBanner.link_url && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        window.open(
+                          adBanner.link_url,
+                          "_blank",
+                          "noopener,noreferrer"
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-2xl text-xs font-bold text-white shadow-md hover:brightness-110 active:scale-[0.97] transition-all"
+                      style={{
+                        backgroundColor:
+                          adBanner.accent_color || "var(--accent-1)",
+                      }}
+                    >
+                      <span>{adBanner.cta_text || "Подробнее"}</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  {isPrivileged && (
+                    <button
+                      type="button"
+                      onClick={() => setAdminOpen(true)}
+                      className="glass-btn p-2 rounded-xl"
+                      title="Настроить рекламу"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                {adBanner?.active ? (
-                  <>
-                    {adBanner.link_url && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          window.open(
-                            adBanner.link_url,
-                            "_blank",
-                            "noopener,noreferrer"
-                          )
-                        }
-                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-2xl text-xs font-bold text-white shadow-md hover:brightness-110 active:scale-[0.97] transition-all"
-                        style={{
-                          backgroundColor:
-                            adBanner.accent_color || "var(--accent-1)",
-                        }}
-                      >
-                        <span>{adBanner.cta_text || "Подробнее"}</span>
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                    {isAdmin && (
-                      <button
-                        type="button"
-                        onClick={() => setAdminOpen(true)}
-                        className="glass-btn p-2 rounded-xl"
-                        title="Настроить рекламу"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </>
-                ) : isAdmin ? (
-                  <button
-                    type="button"
-                    onClick={() => setAdminOpen(true)}
-                    className="velvet-btn px-4 py-2 text-xs rounded-2xl"
-                  >
-                    <Pencil className="w-3.5 h-3.5" />
-                    <span>✏️ Настроить</span>
-                  </button>
-                ) : (
-                  <span className="px-3 py-1.5 rounded-xl bg-white/[0.05] border border-white/[0.08] text-[11px] text-zinc-400">
-                    Промо-слот VelvetSync
-                  </span>
-                )}
+            ) : (
+              <div className="relative glass-card liquid-sheen overflow-hidden group shadow-[0_0_32px_-12px_var(--accent-glow)]">
+                <div className="relative w-full h-36 sm:h-44 overflow-hidden">
+                  <img
+                    src={adPlaceholderUrl}
+                    alt="Промо-баннер VelvetSync"
+                    className="w-full h-full object-cover object-center group-hover:scale-[1.02] transition-transform duration-500"
+                  />
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#0B0D12]/80 via-[#0B0D12]/20 to-transparent" />
+                  {isPrivileged && (
+                    <button
+                      type="button"
+                      onClick={() => setAdminOpen(true)}
+                      className="absolute top-3 right-3 velvet-btn px-3.5 py-1.5 text-xs shadow-xl"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                      <span>Настроить рекламу</span>
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
+            )}
 
             {/* Prominent All-in-One Discord-style Room Card */}
             <button
@@ -1839,17 +2009,14 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     {rooms.length}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void fetchRooms()}
-                  disabled={roomsLoading}
-                  className="glass-btn px-3 py-1.5 text-xs rounded-xl"
-                >
-                  <RefreshCw
-                    className={`w-3.5 h-3.5 ${roomsLoading ? "animate-spin" : ""}`}
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-500">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      roomsLoading ? "bg-amber-400 animate-pulse" : "bg-[#22C55E]"
+                    }`}
                   />
-                  <span>Обновить</span>
-                </button>
+                  <span>Автообновление</span>
+                </span>
               </div>
 
               {rooms.length === 0 ? (
@@ -2269,11 +2436,11 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             <div className="glass-card rounded-3xl p-5 space-y-5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="flex items-center gap-4">
-                  {/* Clickable Photo Avatar */}
+                  {/* Clickable Circular Photo Avatar (single clean round container, no square box) */}
                   <button
                     type="button"
                     onClick={() => avatarFileInputRef.current?.click()}
-                    className="relative group w-16 h-16 rounded-2xl overflow-hidden flex items-center justify-center text-lg font-bold text-white shadow-lg shrink-0 ring-2 ring-white/15 hover:ring-[var(--accent-1)] transition-all"
+                    className="relative group w-16 h-16 rounded-full overflow-hidden flex items-center justify-center text-lg font-bold text-white shadow-lg shrink-0 ring-2 ring-white/15 hover:ring-[var(--accent-1)] transition-all p-0 border-0"
                     style={{ background: avatarGradient }}
                     title="Нажмите, чтобы загрузить фото профиля"
                   >
@@ -2281,12 +2448,12 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                       <img
                         src={session.user.avatar_url}
                         alt={session.user.display_name}
-                        className="w-full h-full object-cover"
+                        className="w-full h-full object-cover rounded-full"
                       />
                     ) : (
                       initials
                     )}
-                    <div className="absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                    <div className="absolute inset-0 rounded-full bg-black/55 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
                       <Camera className="w-5 h-5 text-white" />
                     </div>
                   </button>
@@ -2344,12 +2511,12 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 </button>
               </div>
 
-              <div className="pt-4 border-t border-white/[0.07] grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-[11px] text-zinc-400 mb-1.5">
-                    Отображаемое имя
-                  </label>
-                  <div className="flex gap-2">
+              <div className="pt-4 border-t border-white/[0.07] space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1.5">
+                      Отображаемое имя
+                    </label>
                     <input
                       type="text"
                       value={editName}
@@ -2357,24 +2524,12 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                       maxLength={24}
                       className="glass-input py-2 px-3 text-xs rounded-xl"
                     />
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await persistProfilePatch({ display_name: editName });
-                        pushToast("Имя сохранено", "success");
-                      }}
-                      className="glass-btn px-3 py-2 text-xs rounded-xl shrink-0"
-                    >
-                      Сохранить
-                    </button>
                   </div>
-                </div>
 
-                <div>
-                  <label className="block text-[11px] text-zinc-400 mb-1.5">
-                    Статус (виден друзьям и в комнате)
-                  </label>
-                  <div className="flex gap-2">
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1.5">
+                      Статус (виден друзьям и в комнате)
+                    </label>
                     <input
                       type="text"
                       value={editStatus}
@@ -2383,35 +2538,116 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                       maxLength={60}
                       className="glass-input py-2 px-3 text-xs rounded-xl"
                     />
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await persistProfilePatch({
-                          status_text: editStatus.trim() || null,
-                        });
-                        pushToast("Статус обновлён", "success");
-                      }}
-                      className="glass-btn px-3 py-2 text-xs rounded-xl shrink-0"
-                    >
-                      Сохранить
-                    </button>
+                    <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
+                      {STATUS_SUGGESTIONS.map((s) => (
+                        <button
+                          key={s}
+                          type="button"
+                          onClick={() => setEditStatus(s)}
+                          className="px-2 py-0.5 rounded-lg text-[10px] bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.07] text-zinc-300 transition-colors"
+                        >
+                          {s}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
-                    {STATUS_SUGGESTIONS.map((s) => (
-                      <button
-                        key={s}
-                        type="button"
-                        onClick={async () => {
-                          setEditStatus(s);
-                          await persistProfilePatch({ status_text: s });
-                          pushToast("Статус обновлён", "success");
-                        }}
-                        className="px-2 py-0.5 rounded-lg text-[10px] bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.07] text-zinc-300 transition-colors"
-                      >
-                        {s}
-                      </button>
-                    ))}
+                </div>
+
+                {/* Extended Profile Fields: Bio, Favorite Movie/Track & Banner Color */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="sm:col-span-2">
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-[11px] text-zinc-400">
+                        О себе (bio)
+                      </label>
+                      <span className="text-[10px] font-mono text-zinc-500">
+                        {editBio.length}/240
+                      </span>
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={editBio}
+                      onChange={(e) => setEditBio(e.target.value.slice(0, 240))}
+                      maxLength={240}
+                      placeholder="Расскажите о себе, любимых жанрах или играх..."
+                      className="glass-input py-2 px-3 text-xs rounded-xl resize-none"
+                    />
                   </div>
+
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1.5">
+                      Любимый фильм / трек
+                    </label>
+                    <input
+                      type="text"
+                      value={editFavoriteMovie}
+                      onChange={(e) => setEditFavoriteMovie(e.target.value)}
+                      maxLength={100}
+                      placeholder="Интерстеллар / Daft Punk..."
+                      className="glass-input py-2 px-3 text-xs rounded-xl"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1.5">
+                      Цвет баннера профиля
+                    </label>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <input
+                        type="color"
+                        value={editBannerColor}
+                        onChange={(e) => setEditBannerColor(e.target.value)}
+                        className="w-9 h-9 rounded-xl bg-transparent border border-white/15 cursor-pointer shrink-0"
+                        title="Выбрать цвет баннера"
+                      />
+                      {BANNER_COLOR_SWATCHES.map((c) => {
+                        const active =
+                          editBannerColor.toLowerCase() === c.toLowerCase();
+                        return (
+                          <button
+                            key={c}
+                            type="button"
+                            onClick={() => setEditBannerColor(c)}
+                            className={`w-6 h-6 rounded-full transition-transform ${
+                              active
+                                ? "scale-115 ring-2 ring-white ring-offset-2 ring-offset-[#1A1D26]"
+                                : "opacity-75 hover:opacity-100 hover:scale-110"
+                            }`}
+                            style={{ backgroundColor: c }}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      window.dispatchEvent(
+                        new CustomEvent("velvetsync:open-profile", {
+                          detail: { username: session.user.username },
+                        })
+                      )
+                    }
+                    className="glass-btn px-3.5 py-2 text-xs rounded-xl"
+                  >
+                    Предпросмотр профиля
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingProfile}
+                    onClick={() => void handleSaveExtendedProfile()}
+                    className="velvet-btn px-4 py-2 text-xs rounded-xl"
+                  >
+                    {savingProfile ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Check className="w-3.5 h-3.5" />
+                    )}
+                    <span>Сохранить профиль</span>
+                  </button>
                 </div>
               </div>
 
@@ -2708,6 +2944,83 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     </button>
                   ))}
                 </div>
+
+                {/* Mic Input Gain & Noise Gate Threshold Sliders */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-white/[0.06]">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-zinc-300">Усиление микрофона</span>
+                      <span className="font-mono accent-text">
+                        {micInputGain}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={200}
+                      step={5}
+                      value={micInputGain}
+                      onChange={(e) => setMicInputGain(Number(e.target.value))}
+                      style={{
+                        "--slider-pct": `${Math.round((micInputGain / 200) * 100)}%`,
+                      } as React.CSSProperties}
+                      className="velvet-slider w-full"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-zinc-300">Порог шумового гейта</span>
+                      <span className="font-mono accent-text">
+                        {noiseGateThreshold}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={noiseGateThreshold}
+                      onChange={(e) =>
+                        setNoiseGateThreshold(Number(e.target.value))
+                      }
+                      style={{
+                        "--slider-pct": `${noiseGateThreshold}%`,
+                      } as React.CSSProperties}
+                      className="velvet-slider w-full"
+                    />
+                  </div>
+                </div>
+
+                {/* Screen Share Anti-Echo Toggle */}
+                <button
+                  type="button"
+                  onClick={() => setScreenAntiEcho(!screenAntiEcho)}
+                  className="w-full rounded-2xl p-3 bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.07] flex items-center justify-between gap-3 text-left transition-all"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Shield className="w-4 h-4 accent-text shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-zinc-100 leading-snug">
+                        🛡️ Анти-эхо на демонстрации экрана
+                      </div>
+                      <div className="text-[10px] text-zinc-400 mt-0.5">
+                        Автоматически приглушает петлю звука стрима, чтобы собеседники не слышали своё эхо
+                      </div>
+                    </div>
+                  </div>
+                  <div
+                    className={`w-10 h-5 rounded-full p-0.5 transition-colors shrink-0 ${
+                      screenAntiEcho ? "bg-[#22C55E]" : "bg-white/15"
+                    }`}
+                  >
+                    <div
+                      className={`w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                        screenAntiEcho ? "translate-x-5" : "translate-x-0"
+                      }`}
+                    />
+                  </div>
+                </button>
               </div>
             </div>
 
@@ -3355,7 +3668,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   <div className="text-sm font-semibold text-white flex items-center gap-2">
                     <span>Обновления приложения</span>
                     <span className="px-2 py-0.5 rounded-lg text-[11px] font-mono bg-[#0F1219] border border-white/[0.08] text-zinc-300">
-                      v{updateInfo?.current_version || "1.0.0"}
+                      v{updateInfo?.current_version || "1.2.0"}
                     </span>
                   </div>
                   <div className="text-xs text-zinc-400 mt-0.5">
@@ -3463,7 +3776,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             </div>
             {/* Footer Version */}
             <div className="text-center text-[11px] text-zinc-500 pt-2 pb-4">
-              VelvetSync v1.1.0 · Liquid Glass Edition
+              VelvetSync v1.2.0 · Liquid Glass Edition
             </div>
           </div>
         )}
@@ -3480,8 +3793,8 @@ export const MainMenu: React.FC<MainMenuProps> = ({
         }}
       />
 
-      {/* Admin Panel Modal (HABEICM) */}
-      {isAdmin && (
+      {/* Admin Panel Modal */}
+      {isPrivileged && (
         <AdminPanelModal
           open={adminOpen}
           onClose={() => setAdminOpen(false)}

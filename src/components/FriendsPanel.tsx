@@ -5,7 +5,6 @@ import {
   Loader2,
   MessageCircle,
   PhoneCall,
-  RefreshCw,
   Send,
   Sparkles,
   Trash2,
@@ -60,7 +59,42 @@ interface FriendsPanelProps {
 }
 
 const DM_QUICK_EMOJIS = ["👋", "🔥", "😂", "🍿", "🎧", "❤️", "👀", "⚡"];
+const QUICK_DM_REACTIONS = ["❤️", "🔥", "😂", "👍"] as const;
+const GROUP_WINDOW_MS = 3 * 60 * 1000;
 const SOCIAL_CACHE_KEY = "velvetsync_social_cache_v1";
+
+function parseReplyMessage(text: string): {
+  quoteAuthor: string;
+  quoteText: string;
+  body: string;
+} | null {
+  if (!text.startsWith("> ")) return null;
+  const nlIdx = text.indexOf("\n");
+  if (nlIdx < 0) return null;
+  const headerLine = text.slice(2, nlIdx).trim();
+  const body = text.slice(nlIdx + 1);
+  const colonIdx = headerLine.indexOf(":");
+  if (colonIdx > 0) {
+    return {
+      quoteAuthor: headerLine.slice(0, colonIdx).trim(),
+      quoteText: headerLine.slice(colonIdx + 1).trim(),
+      body,
+    };
+  }
+  return {
+    quoteAuthor: "",
+    quoteText: headerLine,
+    body,
+  };
+}
+
+function openUserProfile(username: string): void {
+  const clean = username.trim();
+  if (!clean) return;
+  window.dispatchEvent(
+    new CustomEvent("velvetsync:open-profile", { detail: { username: clean } })
+  );
+}
 
 interface UserSocialCache {
   friends: FriendItem[];
@@ -166,7 +200,6 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     Record<string, DmMessage[]>
   >(() => initialCacheRef.current?.messagesByFriend ?? {});
   const [incoming, setIncoming] = useState<FriendRequestItem[]>([]);
-  const [loadingFriends, setLoadingFriends] = useState(false);
 
   const [addUsername, setAddUsername] = useState("");
   const [addingFriend, setAddingFriend] = useState(false);
@@ -197,10 +230,15 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
   const [messages, setMessages] = useState<DmMessage[]>([]);
   const [loadingDm, setLoadingDm] = useState(false);
   const [draft, setDraft] = useState("");
+  const [replyTo, setReplyTo] = useState<{ author: string; text: string } | null>(
+    null
+  );
+  const [dmReactions, setDmReactions] = useState<Record<string, string[]>>({});
   const [sendingDm, setSendingDm] = useState(false);
   const [invitingBusy, setInvitingBusy] = useState(false);
 
   const dmEndRef = useRef<HTMLDivElement>(null);
+  const dmInputRef = useRef<HTMLInputElement>(null);
   const prevMsgCountRef = useRef(0);
   const messagesByFriendRef = useRef(messagesByFriend);
   messagesByFriendRef.current = messagesByFriend;
@@ -225,7 +263,6 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
 
   const fetchFriends = useCallback(
     async (silent = false) => {
-      if (!silent) setLoadingFriends(true);
       try {
         const res = await fetch(`${origin}/api/friends`, {
           headers: { Authorization: `Bearer ${session.token}` },
@@ -259,8 +296,6 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
         onIncomingCountChange?.(nextIncoming.length);
       } catch {
         // Server might be offline — keep cached friends visible
-      } finally {
-        if (!silent) setLoadingFriends(false);
       }
     },
     [origin, session.token, onIncomingCountChange]
@@ -317,7 +352,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     };
 
     void runSyncAndFetch();
-    const timer = setInterval(() => void fetchFriends(true), 8000);
+    const timer = setInterval(() => void fetchFriends(true), 3000);
     return () => {
       active = false;
       clearInterval(timer);
@@ -574,17 +609,42 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     }
   };
 
+  const toggleDmReaction = (msgId: string, emoji: string) => {
+    setDmReactions((prev) => {
+      const current = prev[msgId] ?? [];
+      const exists = current.includes(emoji);
+      const next = exists
+        ? current.filter((e) => e !== emoji)
+        : [...current, emoji];
+      return { ...prev, [msgId]: next };
+    });
+  };
+
+  const handleCopyDm = (text: string) => {
+    const parsed = parseReplyMessage(text);
+    const clean = parsed ? parsed.body : text;
+    void navigator.clipboard?.writeText(clean).catch(() => {});
+    pushToast("Сообщение скопировано", "info");
+  };
+
   const handleSendDm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedFriend) return;
     const text = draft.trim();
     if (!text) return;
 
+    const payloadText = replyTo
+      ? `> ${replyTo.author}: ${replyTo.text.replace(/\s+/g, " ").slice(0, 80)}\n${text}`
+      : text;
+
     setSendingDm(true);
     try {
-      const created = await sendDmPayload(selectedFriend.username, { text });
+      const created = await sendDmPayload(selectedFriend.username, {
+        text: payloadText,
+      });
       if (created) {
         setDraft("");
+        setReplyTo(null);
       } else {
         pushToast("Не удалось отправить сообщение", "error");
       }
@@ -622,6 +682,17 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     setInvitingBusy(true);
     const callRoomId = makeRoomCode("CALL");
     try {
+      void fetch(`${origin}/api/call/signal`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          token: session.token,
+          to_username: selectedFriend.username,
+          action: "ring",
+          room_id: callRoomId,
+        }),
+      }).catch(() => {});
+
       await sendDmPayload(selectedFriend.username, {
         text: "📞 Зову тебя на звонок!",
         room_invite_code: callRoomId,
@@ -688,17 +759,10 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void fetchFriends(false)}
-          disabled={loadingFriends}
-          className="glass-btn px-3 py-1.5 text-xs rounded-xl"
-        >
-          <RefreshCw
-            className={`w-3.5 h-3.5 ${loadingFriends ? "animate-spin" : ""}`}
-          />
-          <span>Обновить</span>
-        </button>
+        <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-[11px] font-medium text-emerald-300">
+          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+          <span>Обновляется автоматически</span>
+        </div>
       </div>
 
       {/* Main Split Columns */}
@@ -751,7 +815,12 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                     key={req.id}
                     className="rounded-2xl p-2.5 bg-[#0F1219] border border-white/[0.08] flex items-center justify-between gap-2"
                   >
-                    <div className="flex items-center gap-2.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => openUserProfile(req.from_username)}
+                      className="flex items-center gap-2.5 min-w-0 text-left hover:opacity-85 transition-opacity"
+                      title={`Открыть профиль @${req.from_username}`}
+                    >
                       {renderAvatar(
                         req.from_display_name,
                         req.from_avatar_color,
@@ -760,14 +829,14 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                         "w-8 h-8"
                       )}
                       <div className="min-w-0">
-                        <div className="text-xs font-semibold text-white truncate">
+                        <div className="text-xs font-semibold text-white hover:underline truncate">
                           {req.from_display_name}
                         </div>
                         <div className="text-[10px] text-zinc-400 truncate">
                           @{req.from_username}
                         </div>
                       </div>
-                    </div>
+                    </button>
 
                     <div className="flex items-center gap-1 shrink-0">
                       <button
@@ -831,18 +900,36 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                       }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
-                        {renderAvatar(
-                          friend.display_name,
-                          friend.avatar_color,
-                          friend.avatar_url,
-                          friend.online,
-                          "w-9 h-9"
-                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openUserProfile(friend.username);
+                          }}
+                          className="shrink-0 hover:scale-105 transition-transform"
+                          title={`Открыть профиль @${friend.username}`}
+                        >
+                          {renderAvatar(
+                            friend.display_name,
+                            friend.avatar_color,
+                            friend.avatar_url,
+                            friend.online,
+                            "w-9 h-9"
+                          )}
+                        </button>
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
-                            <span className="text-xs font-semibold text-white truncate">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openUserProfile(friend.username);
+                              }}
+                              className="text-xs font-semibold text-white hover:underline truncate"
+                              title={`Открыть профиль @${friend.username}`}
+                            >
                               {friend.display_name}
-                            </span>
+                            </button>
                             <span className="text-[10px] text-zinc-400 truncate">
                               @{friend.username}
                             </span>
@@ -893,7 +980,12 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
             <>
               {/* DM Header */}
               <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-3 flex-wrap bg-black/20">
-                <div className="flex items-center gap-2.5 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => openUserProfile(selectedFriend.username)}
+                  className="flex items-center gap-2.5 min-w-0 text-left hover:opacity-90 transition-opacity"
+                  title={`Открыть профиль @${selectedFriend.username}`}
+                >
                   {renderAvatar(
                     selectedFriend.display_name,
                     selectedFriend.avatar_color,
@@ -902,7 +994,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                     "w-9 h-9"
                   )}
                   <div className="min-w-0">
-                    <div className="text-sm font-bold text-white truncate">
+                    <div className="text-sm font-bold text-white hover:underline truncate">
                       {selectedFriend.display_name}
                     </div>
                     <div className="text-[11px] text-zinc-400 truncate">
@@ -912,7 +1004,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                           : `@${selectedFriend.username}`)}
                     </div>
                   </div>
-                </div>
+                </button>
 
                 <div className="flex items-center gap-2 flex-wrap">
                   <button
@@ -940,7 +1032,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
               </div>
 
               {/* Messages Feed */}
-              <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+              <div className="flex-1 overflow-y-auto p-4">
                 {loadingDm && messages.length === 0 ? (
                   <div className="h-full flex items-center justify-center text-zinc-400 text-xs gap-2">
                     <Loader2 className="w-4 h-4 animate-spin accent-text" />
@@ -954,10 +1046,20 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                     </p>
                   </div>
                 ) : (
-                  messages.map((msg) => {
+                  messages.map((msg, idx) => {
                     const isMine =
                       msg.from_username.toLowerCase() ===
                       session.user.username.toLowerCase();
+                    const prevMsg = idx > 0 ? messages[idx - 1] : null;
+                    const isGrouped = Boolean(
+                      prevMsg &&
+                        prevMsg.from_username.toLowerCase() ===
+                          msg.from_username.toLowerCase() &&
+                        msg.timestamp_ms - prevMsg.timestamp_ms < GROUP_WINDOW_MS
+                    );
+                    const authorDisplayName = isMine
+                      ? session.user.display_name || session.user.username
+                      : selectedFriend.display_name;
                     const inviteCode = msg.room_invite_code?.trim() || "";
                     const isCallInvite = inviteCode
                       .toUpperCase()
@@ -968,18 +1070,35 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                         : msg.room_invite_mode === "video"
                         ? "video"
                         : "lounge";
+                    const parsedReply = parseReplyMessage(msg.text || "");
+                    const reactionsList = dmReactions[msg.id] ?? [];
 
                     return (
                       <div
                         key={msg.id}
                         className={`group flex flex-col ${
                           isMine ? "items-end" : "items-start"
-                        }`}
+                        } ${idx === 0 ? "" : isGrouped ? "mt-1" : "mt-3"}`}
                       >
+                        {!isGrouped && (
+                          <button
+                            type="button"
+                            onClick={() => openUserProfile(msg.from_username)}
+                            className="flex items-center gap-1.5 mb-1 px-1 text-[11px] font-semibold text-zinc-300 hover:text-white hover:underline transition-colors"
+                            title={`Открыть профиль @${msg.from_username}`}
+                          >
+                            <span>{authorDisplayName}</span>
+                          </button>
+                        )}
+
                         <div
-                          className={`max-w-[82%] rounded-2xl px-3.5 py-2.5 border space-y-2 ${
+                          className={`relative max-w-[82%] rounded-2xl px-3.5 py-2 border space-y-1.5 ${
                             isMine
-                              ? "rounded-br-md"
+                              ? isGrouped
+                                ? "rounded-tr-md rounded-br-md"
+                                : "rounded-br-md"
+                              : isGrouped
+                              ? "bg-[#1A1D26] border-white/[0.08] rounded-tl-md rounded-bl-md"
                               : "bg-[#1A1D26] border-white/[0.08] rounded-bl-md"
                           }`}
                           style={
@@ -991,11 +1110,86 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                               : undefined
                           }
                         >
-                          {msg.text && (
-                            <p className="text-xs text-zinc-100 leading-relaxed break-words whitespace-pre-wrap">
-                              {msg.text}
-                            </p>
-                          )}
+                          {/* Hover Quick Actions Bar */}
+                          <div
+                            className={`absolute -top-3 ${
+                              isMine ? "right-2" : "left-2"
+                            } z-20 opacity-0 group-hover:opacity-100 focus-within:opacity-100 pointer-events-none group-hover:pointer-events-auto focus-within:pointer-events-auto flex items-center gap-0.5 px-1.5 py-0.5 rounded-xl bg-[#12151E]/95 border border-white/15 shadow-lg transition-opacity`}
+                          >
+                            {QUICK_DM_REACTIONS.map((emoji) => (
+                              <button
+                                key={emoji}
+                                type="button"
+                                onClick={() => toggleDmReaction(msg.id, emoji)}
+                                className="w-5 h-5 rounded-md hover:bg-white/15 flex items-center justify-center text-[11px] transition-transform hover:scale-110"
+                                title={`Реакция ${emoji}`}
+                              >
+                                {emoji}
+                              </button>
+                            ))}
+                            <span className="w-px h-3 bg-white/15 mx-0.5" />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const snippet = parsedReply
+                                  ? parsedReply.body
+                                  : msg.text || inviteCode;
+                                setReplyTo({
+                                  author: authorDisplayName,
+                                  text: snippet,
+                                });
+                                dmInputRef.current?.focus();
+                              }}
+                              className="px-1 py-0.5 rounded-md text-[11px] text-zinc-300 hover:text-white hover:bg-white/10"
+                              title="Ответить"
+                            >
+                              ↩️
+                            </button>
+                            {msg.text && (
+                              <button
+                                type="button"
+                                onClick={() => handleCopyDm(msg.text)}
+                                className="px-1 py-0.5 rounded-md text-[11px] text-zinc-300 hover:text-white hover:bg-white/10"
+                                title="Копировать"
+                              >
+                                📋
+                              </button>
+                            )}
+                            {isMine && (
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteDm(msg.id)}
+                                className="px-1 py-0.5 rounded-md text-[11px] text-zinc-300 hover:text-red-300 hover:bg-white/10"
+                                title="Удалить сообщение"
+                                aria-label="Удалить сообщение"
+                              >
+                                🗑️
+                              </button>
+                            )}
+                          </div>
+
+                          {msg.text &&
+                            (parsedReply ? (
+                              <div className="space-y-1">
+                                <div className="pl-2.5 py-1 rounded-r-lg bg-black/25 border-l-2 border-[var(--accent-1,#FF4D4D)] text-[11px]">
+                                  {parsedReply.quoteAuthor && (
+                                    <div className="font-semibold accent-text truncate">
+                                      {parsedReply.quoteAuthor}
+                                    </div>
+                                  )}
+                                  <div className="text-zinc-400 truncate">
+                                    {parsedReply.quoteText}
+                                  </div>
+                                </div>
+                                <p className="text-xs text-zinc-100 leading-relaxed break-words whitespace-pre-wrap">
+                                  {parsedReply.body}
+                                </p>
+                              </div>
+                            ) : (
+                              <p className="text-xs text-zinc-100 leading-relaxed break-words whitespace-pre-wrap">
+                                {msg.text}
+                              </p>
+                            ))}
 
                           {/* Special Clickable Room / Call Invite Card */}
                           {inviteCode && (
@@ -1054,19 +1248,20 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                             </button>
                           )}
 
-                          <div className="flex items-center justify-end gap-1.5">
-                            {isMine && (
-                              <button
-                                type="button"
-                                onClick={() => void handleDeleteDm(msg.id)}
-                                className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded-md text-zinc-400 hover:text-red-300 hover:bg-white/10 transition-all"
-                                title="Удалить сообщение"
-                                aria-label="Удалить сообщение"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                              </button>
-                            )}
-                            <span className="text-[10px] text-zinc-400 font-mono">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center flex-wrap gap-1">
+                              {reactionsList.map((emoji) => (
+                                <button
+                                  key={emoji}
+                                  type="button"
+                                  onClick={() => toggleDmReaction(msg.id, emoji)}
+                                  className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[11px] bg-white/[0.08] border border-white/15 hover:bg-white/15 transition-colors"
+                                >
+                                  {emoji}
+                                </button>
+                              ))}
+                            </div>
+                            <span className="text-[10px] text-zinc-400 font-mono shrink-0">
                               {formatClock(msg.timestamp_ms)}
                             </span>
                           </div>
@@ -1077,6 +1272,28 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                 )}
                 <div ref={dmEndRef} />
               </div>
+
+              {/* Reply Preview Bar */}
+              {replyTo && (
+                <div className="px-3.5 pt-2 pb-1 border-t border-white/[0.08] bg-black/30 flex items-center justify-between gap-2">
+                  <div className="pl-2.5 border-l-2 border-[var(--accent-1,#FF4D4D)] min-w-0 flex-1">
+                    <div className="text-[11px] font-semibold accent-text truncate">
+                      ↩️ Ответ для {replyTo.author}
+                    </div>
+                    <div className="text-[11px] text-zinc-400 truncate">
+                      {replyTo.text}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReplyTo(null)}
+                    className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 shrink-0"
+                    aria-label="Отменить ответ"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               {/* Quick Emoji Strip + Input Bar */}
               <div className="border-t border-white/[0.08] p-3 space-y-2 bg-black/20">
@@ -1095,6 +1312,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
 
                 <form onSubmit={handleSendDm} className="flex items-center gap-2">
                   <input
+                    ref={dmInputRef}
                     type="text"
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}

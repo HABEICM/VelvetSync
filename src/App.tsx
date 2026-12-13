@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ArrowLeft,
   Check,
   Copy,
   Film,
   Gamepad2,
   Globe,
+  Home,
   Loader2,
   Lock,
+  MessageCircle,
   Minimize2,
   Music,
   PanelRightClose,
@@ -49,7 +52,21 @@ import { ScreenShareModal } from "./components/ScreenShareModal";
 import { ToastContainer } from "./components/ToastContainer";
 import { AnimatedBackground } from "./components/AnimatedBackground";
 import { DesktopPet } from "./components/DesktopPet";
-import type { FriendItem } from "./components/FriendsPanel";
+import { FriendsPanel, type FriendItem } from "./components/FriendsPanel";
+import { ProfileModal } from "./components/ProfileModal";
+import { IncomingCallOverlay } from "./components/IncomingCallOverlay";
+import type { IncomingCall, RoomMode } from "./types/protocol";
+
+interface NotificationsResponse {
+  incoming_calls?: IncomingCall[];
+  recent_dms?: Array<{
+    id: string;
+    from_username: string;
+    to_username: string;
+    text: string;
+    timestamp_ms: number;
+  }>;
+}
 
 interface ClickRipple {
   id: number;
@@ -145,7 +162,7 @@ export const App: React.FC = () => {
   const customAccentColor = useSettingsStore((s) => s.customAccentColor);
   const animationsSpeed = useSettingsStore((s) => s.animationsSpeed);
 
-  const { disconnect, sendCloseRoom } = useRoomSocket();
+  const { connect, disconnect, sendCloseRoom } = useRoomSocket();
   const webrtc = useWebRTC();
 
   const [session, setSession] = useState<AuthSession | null>(() =>
@@ -156,6 +173,18 @@ export const App: React.FC = () => {
   const [screenModalOpen, setScreenModalOpen] = useState(false);
   const [miniGameOpen, setMiniGameOpen] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [roomOverlay, setRoomOverlay] = useState<"none" | "menu" | "friends">(
+    "none"
+  );
+  const [overlayDmUsername, setOverlayDmUsername] = useState<string | null>(
+    null
+  );
+  const [incomingCall, setIncomingCall] = useState<IncomingCall | null>(null);
+
+  const seenDmIdsRef = useRef<Set<string>>(new Set());
+  const seenCallIdsRef = useRef<Set<string>>(new Set());
+  const dismissedCallIdsRef = useRef<Set<string>>(new Set());
+  const notifInitializedRef = useRef(false);
 
   // All-in-One Lounge scene switcher ("video" | "music")
   const [loungeScene, setLoungeScene] = useState<"video" | "music">("video");
@@ -241,8 +270,11 @@ export const App: React.FC = () => {
       setInviteOpen(false);
       setInvitedUsernames({});
       setTheaterMode(false);
+      setRoomOverlay("none");
+      setOverlayDmUsername(null);
       return;
     }
+    setRoomOverlay("none");
     setLoungeScene("video");
     if (pendingAutoVoiceRef.current) {
       pendingAutoVoiceRef.current = false;
@@ -251,6 +283,119 @@ export const App: React.FC = () => {
       }
     }
   }, [connected, roomId, webrtc.voiceActive, webrtc.startVoice]);
+
+  // Listen to global velvetsync:open-dm while inside a room -> switch to in-room Friends overlay without leaving!
+  useEffect(() => {
+    const onOpenDm = (e: Event) => {
+      if (!connected) return;
+      const detail = (e as CustomEvent<{ username?: string }>).detail;
+      setOverlayDmUsername(detail?.username || null);
+      setRoomOverlay("friends");
+    };
+    window.addEventListener("velvetsync:open-dm", onOpenDm);
+    return () => window.removeEventListener("velvetsync:open-dm", onOpenDm);
+  }, [connected]);
+
+  // Global background poller for notifications (recent DMs + incoming calls) every 3.5s
+  useEffect(() => {
+    if (!session?.token) {
+      seenDmIdsRef.current.clear();
+      seenCallIdsRef.current.clear();
+      dismissedCallIdsRef.current.clear();
+      notifInitializedRef.current = false;
+      setIncomingCall(null);
+      return;
+    }
+
+    let active = true;
+    const pollNotifications = async () => {
+      try {
+        const targetWs = serverUrl || lastServerUrl || "ws://127.0.0.1:7878/ws";
+        const origin = wsToHttpOrigin(targetWs);
+        const res = await fetch(
+          `${origin}/api/notifications?token=${encodeURIComponent(session.token)}`,
+          {
+            headers: { Authorization: `Bearer ${session.token}` },
+          }
+        );
+        if (!res.ok || !active) return;
+        const data = (await res.json()) as NotificationsResponse;
+
+        // 1. Recent DMs -> notify DesktopPet for every new message
+        if (Array.isArray(data.recent_dms)) {
+          const now = Date.now();
+          for (const dm of data.recent_dms) {
+            if (!dm?.id || seenDmIdsRef.current.has(dm.id)) continue;
+            seenDmIdsRef.current.add(dm.id);
+
+            const isFromSelf =
+              dm.from_username.toLowerCase() ===
+              session.user.username.toLowerCase();
+            if (isFromSelf) continue;
+
+            // On very first poll, skip old DMs (> 15s old) to avoid startup spam
+            if (
+              !notifInitializedRef.current &&
+              dm.timestamp_ms &&
+              now - dm.timestamp_ms > 15000
+            ) {
+              continue;
+            }
+
+            window.dispatchEvent(
+              new CustomEvent("velvetsync:pet-event", {
+                detail: {
+                  type: "dm",
+                  title: dm.from_username,
+                  text: dm.text,
+                  fromUsername: dm.from_username,
+                },
+              })
+            );
+          }
+        }
+        notifInitializedRef.current = true;
+
+        // 2. Incoming calls -> show IncomingCallOverlay
+        const calls = Array.isArray(data.incoming_calls)
+          ? data.incoming_calls
+          : [];
+        const activeCall =
+          calls.find((c) => c && c.id && !dismissedCallIdsRef.current.has(c.id)) ??
+          null;
+
+        if (activeCall) {
+          setIncomingCall((prev) =>
+            prev?.id === activeCall.id ? prev : activeCall
+          );
+          if (!seenCallIdsRef.current.has(activeCall.id)) {
+            seenCallIdsRef.current.add(activeCall.id);
+            window.dispatchEvent(
+              new CustomEvent("velvetsync:pet-event", {
+                detail: {
+                  type: "call",
+                  title: activeCall.from_display_name || activeCall.from_username,
+                  text: "📞 Входящий звонок VelvetSync!",
+                  fromUsername: activeCall.from_username,
+                },
+              })
+            );
+          }
+        } else {
+          setIncomingCall(null);
+        }
+      } catch {
+        // Ignore transient offline errors
+      }
+    };
+
+    void pollNotifications();
+    const timer = setInterval(() => void pollNotifications(), 3500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [session?.token, session?.user.username, serverUrl, lastServerUrl]);
 
   // Auto-start embedded Rust server on launch if using local server in Tauri
   useEffect(() => {
@@ -472,6 +617,106 @@ export const App: React.FC = () => {
     pushToast("Вы вышли из аккаунта", "info");
   };
 
+  const handleAcceptCall = useCallback(
+    async (call: IncomingCall) => {
+      dismissedCallIdsRef.current.add(call.id);
+      setIncomingCall(null);
+      if (!session) return;
+
+      const targetWs = serverUrl || lastServerUrl || "ws://127.0.0.1:7878/ws";
+      const origin = wsToHttpOrigin(targetWs);
+
+      try {
+        await fetch(`${origin}/api/call/signal`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.token}`,
+          },
+          body: JSON.stringify({
+            token: session.token,
+            to_username: call.from_username,
+            action: "accept",
+            room_id: call.room_id,
+          }),
+        });
+      } catch {
+        // Proceed to join room anyway
+      }
+
+      pendingAutoVoiceRef.current = true;
+      setRoomOverlay("none");
+      connect({
+        serverUrl: targetWs,
+        roomId: call.room_id,
+        mode: "lounge",
+        nickname: session.user.display_name,
+        avatarColor: session.user.avatar_color || "#FF4D4D",
+        avatarUrl: session.user.avatar_url ?? null,
+        statusText: session.user.status_text ?? null,
+        isPublic: false,
+      });
+    },
+    [session, serverUrl, lastServerUrl, connect]
+  );
+
+  const handleDeclineCall = useCallback(
+    async (call: IncomingCall) => {
+      dismissedCallIdsRef.current.add(call.id);
+      setIncomingCall(null);
+      if (!session) return;
+
+      const targetWs = serverUrl || lastServerUrl || "ws://127.0.0.1:7878/ws";
+      const origin = wsToHttpOrigin(targetWs);
+      try {
+        await fetch(`${origin}/api/call/signal`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.token}`,
+          },
+          body: JSON.stringify({
+            token: session.token,
+            to_username: call.from_username,
+            action: "decline",
+            room_id: call.room_id,
+          }),
+        });
+      } catch {
+        // Ignore network errors on decline
+      }
+    },
+    [session, serverUrl, lastServerUrl]
+  );
+
+  const handleJoinRoomFromOverlay = useCallback(
+    (
+      targetRoomId: string,
+      mode: RoomMode,
+      nextIsPublic: boolean,
+      autoVoice = false
+    ) => {
+      if (!session) return;
+      const cleanCode = targetRoomId.trim().toUpperCase();
+      if (!cleanCode) return;
+      if (autoVoice) {
+        pendingAutoVoiceRef.current = true;
+      }
+      setRoomOverlay("none");
+      connect({
+        serverUrl: serverUrl || lastServerUrl || "ws://127.0.0.1:7878/ws",
+        roomId: cleanCode,
+        mode,
+        nickname: session.user.display_name,
+        avatarColor: session.user.avatar_color || "#FF4D4D",
+        avatarUrl: session.user.avatar_url ?? null,
+        statusText: session.user.status_text ?? null,
+        isPublic: nextIsPublic,
+      });
+    },
+    [session, serverUrl, lastServerUrl, connect]
+  );
+
   const handleCopyCode = async () => {
     try {
       await navigator.clipboard.writeText(roomId);
@@ -515,6 +760,15 @@ export const App: React.FC = () => {
             }}
           />
           <DesktopPet />
+          <ProfileModal
+            session={session}
+            serverWsUrl={serverUrl || lastServerUrl}
+          />
+          <IncomingCallOverlay
+            call={incomingCall}
+            onAccept={(c) => void handleAcceptCall(c)}
+            onDecline={(c) => void handleDeclineCall(c)}
+          />
           <ToastContainer />
         </div>
       </>
@@ -534,6 +788,7 @@ export const App: React.FC = () => {
 
   const isLounge = roomMode === "lounge";
   const hasOverlayModal =
+    roomOverlay !== "none" ||
     screenModalOpen ||
     miniGameOpen ||
     inviteOpen ||
@@ -544,10 +799,92 @@ export const App: React.FC = () => {
       <AnimatedBackground />
       <ClickFxLayer />
       <SplashScreen />
+
+      {/* In-Room Navigation Overlay (Home or Friends/DM without disconnecting!) */}
+      {roomOverlay !== "none" && (
+        <div className="fixed inset-0 z-40 flex flex-col bg-transparent animate-fade-in">
+          {/* Bright Floating Return-to-Room Bar */}
+          <div className="shrink-0 px-3 pt-2.5 pb-1 z-50">
+            <div className="glass-panel glow-border px-4 py-2 flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                <span className="text-xs sm:text-sm font-bold text-white truncate">
+                  🎬 Вы в комнате{" "}
+                  <span className="font-mono accent-text">{roomId}</span>
+                </span>
+                <span className="hidden md:inline text-[11px] text-zinc-400">
+                  · Голос, музыка и стрим работают в фоне
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setRoomOverlay("menu")}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all inline-flex items-center gap-1.5 ${
+                    roomOverlay === "menu"
+                      ? "accent-pill-active"
+                      : "glass-btn py-1.5 px-3 text-xs"
+                  }`}
+                >
+                  <Home className="w-3.5 h-3.5" />
+                  <span>Главная</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRoomOverlay("friends")}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all inline-flex items-center gap-1.5 ${
+                    roomOverlay === "friends"
+                      ? "accent-pill-active"
+                      : "glass-btn py-1.5 px-3 text-xs"
+                  }`}
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  <span>Чаты</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRoomOverlay("none")}
+                  className="velvet-btn px-3.5 py-1.5 text-xs"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Вернуться в комнату</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex-1 min-h-0 overflow-hidden">
+            {roomOverlay === "menu" ? (
+              <MainMenu
+                session={session}
+                onLogout={handleLogout}
+                onUpdateProfile={(next) => setSession(next)}
+                onRequestAutoVoice={() => {
+                  pendingAutoVoiceRef.current = true;
+                }}
+                embeddedInRoom
+              />
+            ) : (
+              <div className="h-full w-full p-3">
+                <div className="h-full w-full glass-panel p-5 overflow-hidden">
+                  <FriendsPanel
+                    session={session}
+                    serverWsUrl={serverUrl || lastServerUrl}
+                    onJoinRoom={handleJoinRoomFromOverlay}
+                    initialSelectedUsername={overlayDmUsername}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       <div
         className={`relative z-10 h-screen w-screen overflow-hidden studio-backdrop flex flex-col animate-fade-in transition-all duration-200 ${
           theaterMode ? "p-1.5 gap-1.5" : "p-3 gap-3"
-        }`}
+        } ${roomOverlay !== "none" ? "hidden" : ""}`}
       >
       {/* Top Header Bar */}
       <header
@@ -655,6 +992,27 @@ export const App: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {/* Compact Home & Chats Overlay Buttons (keep room alive!) */}
+          <button
+            type="button"
+            onClick={() => setRoomOverlay("menu")}
+            className="glass-btn px-2.5 py-1.5 text-xs rounded-xl"
+            title="Открыть главный экран без выхода из комнаты"
+          >
+            <Home className="w-3.5 h-3.5 accent-text" />
+            <span className="hidden lg:inline">🏠 Главная</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setRoomOverlay("friends")}
+            className="glass-btn px-2.5 py-1.5 text-xs rounded-xl"
+            title="Открыть личные чаты и друзей без выхода из комнаты"
+          >
+            <MessageCircle className="w-3.5 h-3.5 accent-text" />
+            <span className="hidden lg:inline">💬 Чаты</span>
+          </button>
+
           {/* Invite Friend Popover Button */}
           <div className="relative" ref={invitePopoverRef}>
             <button
@@ -955,12 +1313,24 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      </div>
+
       {/* Interactive Desktop Pet (collapses cleanly in Theater Mode) */}
       <DesktopPet hidden={theaterMode} />
 
       {/* Global Toasts */}
       <ToastContainer />
-    </div>
+
+      {/* Global Profile Modal & Incoming Call Overlay (accessible even when roomOverlay is open) */}
+      <ProfileModal
+        session={session}
+        serverWsUrl={serverUrl || lastServerUrl}
+      />
+      <IncomingCallOverlay
+        call={incomingCall}
+        onAccept={(c) => void handleAcceptCall(c)}
+        onDecline={(c) => void handleDeclineCall(c)}
+      />
     </>
   );
 };

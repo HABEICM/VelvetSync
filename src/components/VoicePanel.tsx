@@ -79,24 +79,33 @@ export const VoicePanel: React.FC = () => {
           const showVolumePill = !isSelf && (isLocallyMuted || vol !== 100);
           const initials = (peer.nickname || "?").slice(0, 2).toUpperCase();
 
+          const openProfile = () => {
+            window.dispatchEvent(
+              new CustomEvent("velvetsync:open-profile", {
+                detail: { username: peer.nickname },
+              })
+            );
+          };
+
           return (
             <div
               key={peer.peer_id}
+              onClick={openProfile}
               onContextMenu={(e) => openMenuForPeer(e, peer)}
               title={
                 isSelf
-                  ? "Это вы"
-                  : "ПКМ — настроить индивидуальную громкость (0–200%)"
+                  ? "ЛКМ — открыть свой профиль"
+                  : "ЛКМ — открыть профиль · ПКМ — настроить громкость (0–200%)"
               }
-              className={`group flex items-center gap-2.5 px-2.5 py-2 rounded-2xl transition-all duration-150 select-none ${
+              className={`group flex items-center gap-2.5 px-2.5 py-2 rounded-2xl transition-all duration-150 select-none cursor-pointer ${
                 isSelf
-                  ? "bg-white/[0.03]"
-                  : "hover:bg-white/[0.06] cursor-context-menu"
+                  ? "bg-white/[0.03] hover:bg-white/[0.06]"
+                  : "hover:bg-white/[0.06]"
               }`}
             >
               {/* Avatar with speaking ring & optional photo */}
               <div
-                className={`relative w-8 h-8 rounded-full flex items-center justify-center text-[11px] font-bold text-white shrink-0 transition-shadow ${
+                className={`relative w-8 h-8 rounded-full overflow-hidden flex items-center justify-center text-[11px] font-bold text-white shrink-0 transition-shadow ${
                   peer.speaking
                     ? "animate-speaking ring-2 ring-[#22C55E]"
                     : "ring-1 ring-white/15"
@@ -214,7 +223,7 @@ export const VoicePanel: React.FC = () => {
       {/* Subtle hint */}
       {peers.length > 1 && (
         <div className="px-3.5 py-1.5 text-[10px] text-zinc-500 border-t border-white/[0.04]">
-          ПКМ по участнику — громкость (0–200%)
+          ЛКМ — профиль · ПКМ — громкость (0–200%)
         </div>
       )}
 

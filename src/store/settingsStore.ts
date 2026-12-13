@@ -41,6 +41,13 @@ export interface SettingsState {
   voiceNoiseSuppression: boolean;
   voiceAutoGain: boolean;
   screenAudioVolume: number;
+  micInputGain: number;
+  noiseGateThreshold: number;
+  screenAntiEcho: boolean;
+  profileBio: string;
+  profileStatus: string;
+  profileBannerColor: string;
+  profileFavoriteMovie: string;
 
   setPeerVolume: (key: string, vol: number) => void;
   togglePeerMute: (key: string) => void;
@@ -76,6 +83,13 @@ export interface SettingsState {
   setVoiceNoiseSuppression: (b: boolean) => void;
   setVoiceAutoGain: (b: boolean) => void;
   setScreenAudioVolume: (v: number) => void;
+  setMicInputGain: (v: number) => void;
+  setNoiseGateThreshold: (v: number) => void;
+  setScreenAntiEcho: (b: boolean) => void;
+  setProfileBio: (v: string) => void;
+  setProfileStatus: (v: string) => void;
+  setProfileBannerColor: (v: string) => void;
+  setProfileFavoriteMovie: (v: string) => void;
   applyGlassPreset: (preset: "liquid" | "crystal" | "neon" | "cinema") => void;
 }
 
@@ -117,6 +131,13 @@ export const useSettingsStore = create<SettingsState>()(
       voiceNoiseSuppression: false,
       voiceAutoGain: true,
       screenAudioVolume: 85,
+      micInputGain: 100,
+      noiseGateThreshold: 12,
+      screenAntiEcho: true,
+      profileBio: "",
+      profileStatus: "",
+      profileBannerColor: "#f43f5e",
+      profileFavoriteMovie: "",
 
       setPeerVolume: (key, vol) =>
         set((state) => ({
@@ -251,6 +272,23 @@ export const useSettingsStore = create<SettingsState>()(
       setScreenAudioVolume: (v) =>
         set({ screenAudioVolume: clamp(Math.round(v), 0, 100) }),
 
+      setMicInputGain: (v) =>
+        set({ micInputGain: clamp(Math.round(v), 0, 200) }),
+
+      setNoiseGateThreshold: (v) =>
+        set({ noiseGateThreshold: clamp(Math.round(v), 0, 100) }),
+
+      setScreenAntiEcho: (b) => set({ screenAntiEcho: b }),
+
+      setProfileBio: (v) => set({ profileBio: v }),
+
+      setProfileStatus: (v) => set({ profileStatus: v }),
+
+      setProfileBannerColor: (v) =>
+        set({ profileBannerColor: v.trim() || "#f43f5e" }),
+
+      setProfileFavoriteMovie: (v) => set({ profileFavoriteMovie: v }),
+
       applyGlassPreset: (preset) => {
         switch (preset) {
           case "crystal":
@@ -324,6 +362,13 @@ export const useSettingsStore = create<SettingsState>()(
         voiceNoiseSuppression: state.voiceNoiseSuppression,
         voiceAutoGain: state.voiceAutoGain,
         screenAudioVolume: state.screenAudioVolume,
+        micInputGain: state.micInputGain,
+        noiseGateThreshold: state.noiseGateThreshold,
+        screenAntiEcho: state.screenAntiEcho,
+        profileBio: state.profileBio,
+        profileStatus: state.profileStatus,
+        profileBannerColor: state.profileBannerColor,
+        profileFavoriteMovie: state.profileFavoriteMovie,
       }),
     }
   )

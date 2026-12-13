@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import Hls from "hls.js";
 import {
   Bookmark,
@@ -40,7 +41,11 @@ import {
   resolveMedia,
 } from "../hooks/useTauriApi";
 import type { UseWebRTCReturn } from "../hooks/useWebRTC";
-import type { MediaQuality, NativeScreenFrame } from "../types/protocol";
+import type {
+  CaptureSource,
+  MediaQuality,
+  NativeScreenFrame,
+} from "../types/protocol";
 
 interface VideoPlayerProps {
   webrtc: UseWebRTCReturn;
@@ -1284,6 +1289,72 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     void closeCinemaWebview().catch(() => {});
   };
 
+  const handleQuickShareCinemaBrowser = useCallback(async () => {
+    if (!isTauriEnv()) {
+      onOpenScreenShare();
+      return;
+    }
+
+    try {
+      const sources = await invoke<CaptureSource[]>("list_capture_sources");
+      const safeSources = Array.isArray(sources) ? sources : [];
+
+      let siteHostHint = "";
+      if (inlineCinemaUrl) {
+        try {
+          siteHostHint = new URL(inlineCinemaUrl).hostname
+            .replace(/^www\./i, "")
+            .split(".")[0]
+            .toLowerCase();
+        } catch {
+          siteHostHint = "";
+        }
+      }
+      const titleHint = (item?.title || "").trim().toLowerCase().slice(0, 24);
+
+      const cinemaWin =
+        safeSources.find(
+          (s) => s.source_type === "window" && s.is_cinema_window === true
+        ) ??
+        safeSources.find((s) => {
+          if (s.source_type !== "window") return false;
+          const lower = (s.name || "").toLowerCase();
+          return (
+            lower.includes("velvetsync кино") ||
+            lower.includes("кино") ||
+            (siteHostHint.length >= 3 && lower.includes(siteHostHint)) ||
+            (titleHint.length >= 4 && lower.includes(titleHint))
+          );
+        });
+
+      if (cinemaWin) {
+        await webrtc.startScreenShare({
+          width: 1920,
+          height: 1080,
+          fps: 60,
+          maxBitrateKbps: 8000,
+          includeAudio: true,
+          sourceId: cinemaWin.id,
+          sourceType: "window",
+          quality: 74,
+        });
+        return;
+      }
+
+      pushToast(
+        "Окно кинобраузера пока не найдено — выберите окно или экран вручную",
+        "info"
+      );
+      onOpenScreenShare();
+    } catch {
+      pushToast(
+        "Не удалось автоматически найти окно кинобраузера — выберите источник вручную",
+        "info"
+      );
+      onOpenScreenShare();
+    }
+  }, [inlineCinemaUrl, item?.title, onOpenScreenShare, pushToast, webrtc]);
+
   const handleTogglePlay = () => {
     const video = videoRef.current;
     if (!video || !item) return;
@@ -1993,7 +2064,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
               <button
                 type="button"
-                onClick={onOpenScreenShare}
+                onClick={() => void handleQuickShareCinemaBrowser()}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-xl bg-gradient-to-r from-[#FF4D4D] to-[#FF6B4A] hover:brightness-110 text-white shadow-lg shadow-[#FF4D4D]/25 border border-white/15 transition-all active:scale-95"
                 title="Показать этот фильм друзьям напрямую со звуком — вы управляете паузой, сериями и громкостью"
               >

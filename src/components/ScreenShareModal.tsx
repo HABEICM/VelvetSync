@@ -23,7 +23,9 @@ interface ScreenShareModalProps {
   onStart: (options: ScreenShareOptions) => Promise<void> | void;
 }
 
-type PresetId = "cinema" | "smooth" | "text";
+type PresetId = "ultra60" | "cinema60" | "text";
+
+const FPS_OPTIONS = [15, 30, 60] as const;
 
 const PRESETS: Array<{
   id: PresetId;
@@ -38,27 +40,27 @@ const PRESETS: Array<{
   includeAudio: boolean;
 }> = [
   {
-    id: "cinema",
-    emoji: "🎬",
-    title: "Фильм / Кино",
-    subtitle: "1080p · 30fps · Звук",
-    width: 1920,
-    height: 1080,
-    fps: 30,
-    maxBitrateKbps: 8000,
-    quality: 76,
+    id: "ultra60",
+    emoji: "🚀",
+    title: "Ультра-плавный 60 FPS",
+    subtitle: "720p · 60fps · Анти-эхо",
+    width: 1280,
+    height: 720,
+    fps: 60,
+    maxBitrateKbps: 6500,
+    quality: 70,
     includeAudio: true,
   },
   {
-    id: "smooth",
-    emoji: "⚡",
-    title: "Плавный",
-    subtitle: "720p · 30fps · Звук",
-    width: 1280,
-    height: 720,
-    fps: 30,
-    maxBitrateKbps: 5000,
-    quality: 68,
+    id: "cinema60",
+    emoji: "🎬",
+    title: "Кино HD",
+    subtitle: "1080p · 60fps · Анти-эхо",
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    maxBitrateKbps: 8500,
+    quality: 76,
     includeAudio: true,
   },
   {
@@ -87,11 +89,11 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
   const [sourceTab, setSourceTab] = useState<"monitor" | "window">("monitor");
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
 
-  const [presetId, setPresetId] = useState<PresetId>("cinema");
+  const [presetId, setPresetId] = useState<PresetId>("cinema60");
   const [width, setWidth] = useState(1920);
   const [height, setHeight] = useState(1080);
-  const [fps, setFps] = useState(30);
-  const [maxBitrateKbps, setMaxBitrateKbps] = useState(8000);
+  const [fps, setFps] = useState(60);
+  const [maxBitrateKbps, setMaxBitrateKbps] = useState(8500);
   const [quality, setQuality] = useState(76);
   const [includeAudio, setIncludeAudio] = useState(true);
   const [starting, setStarting] = useState(false);
@@ -416,53 +418,82 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
                 <span>{width}×{height} · {fps} FPS</span>
                 <span>85% · Чётче</span>
               </div>
+              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/[0.07]">
+                <span className="text-[11px] font-medium text-zinc-300">
+                  Частота кадров (FPS)
+                </span>
+                <div className="inline-flex items-center gap-1 p-0.5 rounded-xl bg-black/35 border border-white/[0.08]">
+                  {FPS_OPTIONS.map((opt) => (
+                    <button
+                      key={opt}
+                      type="button"
+                      onClick={() => setFps(opt)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-semibold transition-all ${
+                        fps === opt
+                          ? "accent-pill-active"
+                          : "text-zinc-400 hover:text-white"
+                      }`}
+                    >
+                      {opt}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setIncludeAudio((v) => !v)}
-              className={`flex items-center justify-between gap-3 rounded-2xl p-3.5 border transition-all text-left ${
-                includeAudio
-                  ? "accent-pill-active"
-                  : "bg-white/[0.04] border-white/[0.08] hover:bg-white/[0.08]"
-              }`}
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <div
-                  className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                    includeAudio
-                      ? "velvet-gradient"
-                      : "bg-white/5 text-zinc-400"
-                  }`}
-                >
-                  {includeAudio ? (
-                    <Volume2 className="w-4 h-4" />
-                  ) : (
-                    <VolumeX className="w-4 h-4" />
-                  )}
-                </div>
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-white">
-                    🔊 Передавать системный звук (WASAPI)
-                  </div>
-                  <div className="text-[11px] text-zinc-400 mt-0.5">
-                    Звук фильмов, игр и музыки в реальном времени
-                  </div>
-                </div>
-              </div>
-
-              <div
-                className={`w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 ${
-                  includeAudio ? "velvet-gradient" : "bg-white/15"
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => setIncludeAudio((v) => !v)}
+                className={`flex items-center justify-between gap-3 rounded-2xl p-3.5 border transition-all text-left flex-1 ${
+                  includeAudio
+                    ? "accent-pill-active"
+                    : "bg-white/[0.04] border-white/[0.08] hover:bg-white/[0.08]"
                 }`}
               >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                      includeAudio
+                        ? "velvet-gradient"
+                        : "bg-white/5 text-zinc-400"
+                    }`}
+                  >
+                    {includeAudio ? (
+                      <Volume2 className="w-4 h-4" />
+                    ) : (
+                      <VolumeX className="w-4 h-4" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-white">
+                      🔊 Передавать системный звук (WASAPI)
+                    </div>
+                    <div className="text-[11px] text-zinc-400 mt-0.5">
+                      Звук фильмов, игр и музыки в реальном времени
+                    </div>
+                  </div>
+                </div>
+
                 <div
-                  className={`w-5 h-5 rounded-full bg-white shadow transition-transform ${
-                    includeAudio ? "translate-x-5" : "translate-x-0"
+                  className={`w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 ${
+                    includeAudio ? "velvet-gradient" : "bg-white/15"
                   }`}
-                />
-              </div>
-            </button>
+                >
+                  <div
+                    className={`w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                      includeAudio ? "translate-x-5" : "translate-x-0"
+                    }`}
+                  />
+                </div>
+              </button>
+
+              {includeAudio && (
+                <div className="px-3 py-1.5 rounded-xl bg-emerald-500/12 border border-emerald-500/30 text-[11px] font-medium text-emerald-200 flex items-center gap-1.5">
+                  <span>🛡️ Анти-эхо активно (голос друзей исключён)</span>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 

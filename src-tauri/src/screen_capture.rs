@@ -14,6 +14,7 @@ pub struct CaptureSource {
     pub width: u32,
     pub height: u32,
     pub thumbnail_b64: String,
+    pub is_cinema_window: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -210,6 +211,15 @@ mod win {
         1
     }
 
+    fn is_cinema_window_title(title: &str) -> bool {
+        let lower = title.to_lowercase();
+        title.contains("VelvetSync Кино")
+            || title.contains("Кинобраузер")
+            || lower.contains("velvetsync кино")
+            || lower.contains("кинобраузер")
+            || lower.contains("кино-браузер")
+    }
+
     fn is_system_overlay_title(title: &str) -> bool {
         matches!(
             title,
@@ -280,45 +290,46 @@ mod win {
         windows
     }
 
-    fn capture_bgra_region(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
+    fn capture_bgra_region_into(
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        bgra_buf: &mut Vec<u8>,
+    ) -> bool {
         if w <= 0 || h <= 0 {
-            return None;
+            return false;
         }
         unsafe {
             let screen_dc = GetDC(ptr::null_mut());
             if screen_dc.is_null() {
-                return None;
+                return false;
             }
             let mem_dc = CreateCompatibleDC(screen_dc);
             if mem_dc.is_null() {
                 ReleaseDC(ptr::null_mut(), screen_dc);
-                return None;
+                return false;
             }
             let hbm = CreateCompatibleBitmap(screen_dc, w, h);
             if hbm.is_null() {
                 DeleteDC(mem_dc);
                 ReleaseDC(ptr::null_mut(), screen_dc);
-                return None;
+                return false;
             }
             let old_obj = SelectObject(mem_dc, hbm as HGDIOBJ);
-            let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY) != 0;
-
-            let mut bgra = if ok {
-                extract_dib_bgra(mem_dc, hbm, w, h)
-            } else {
-                None
-            };
+            let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY) != 0
+                && extract_dib_bgra_into(mem_dc, hbm, w, h, bgra_buf);
 
             SelectObject(mem_dc, old_obj);
             DeleteObject(hbm as HGDIOBJ);
             DeleteDC(mem_dc);
             ReleaseDC(ptr::null_mut(), screen_dc);
 
-            bgra.take()
+            ok
         }
     }
 
-    fn capture_bgra_window(hwnd_val: usize) -> Option<(Vec<u8>, u32, u32)> {
+    fn capture_bgra_window_into(hwnd_val: usize, bgra_buf: &mut Vec<u8>) -> Option<(u32, u32)> {
         let hwnd = hwnd_val as HWND;
         unsafe {
             if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
@@ -356,22 +367,28 @@ mod win {
                 captured = BitBlt(mem_dc, 0, 0, w, h, screen_dc, rect.left, rect.top, SRCCOPY) != 0;
             }
 
-            let bgra = if captured {
-                extract_dib_bgra(mem_dc, hbm, w, h)
-            } else {
-                None
-            };
+            let ok = captured && extract_dib_bgra_into(mem_dc, hbm, w, h, bgra_buf);
 
             SelectObject(mem_dc, old_obj);
             DeleteObject(hbm as HGDIOBJ);
             DeleteDC(mem_dc);
             ReleaseDC(ptr::null_mut(), screen_dc);
 
-            bgra.map(|buf| (buf, w as u32, h as u32))
+            if ok {
+                Some((w as u32, h as u32))
+            } else {
+                None
+            }
         }
     }
 
-    unsafe fn extract_dib_bgra(mem_dc: HDC, hbm: HBITMAP, w: i32, h: i32) -> Option<Vec<u8>> {
+    unsafe fn extract_dib_bgra_into(
+        mem_dc: HDC,
+        hbm: HBITMAP,
+        w: i32,
+        h: i32,
+        buf: &mut Vec<u8>,
+    ) -> bool {
         let mut bmi = BITMAPINFO {
             bmi_header: BITMAPINFOHEADER {
                 bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -394,8 +411,13 @@ mod win {
             }],
         };
 
-        let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-        let mut buf = vec![0u8; byte_len];
+        let Some(byte_len) = (w as usize).checked_mul(h as usize).and_then(|v| v.checked_mul(4))
+        else {
+            return false;
+        };
+        if buf.len() != byte_len {
+            buf.resize(byte_len, 0);
+        }
         let lines = GetDIBits(
             mem_dc,
             hbm,
@@ -405,30 +427,31 @@ mod win {
             &mut bmi,
             DIB_RGB_COLORS,
         );
-        if lines == 0 {
-            None
-        } else {
-            Some(buf)
-        }
+        lines != 0
     }
 
-    fn downscale_bgra_to_rgb(
+    fn downscale_bgra_to_rgb_into(
         bgra: &[u8],
         src_w: u32,
         src_h: u32,
         max_width: u32,
-    ) -> (Vec<u8>, u32, u32) {
+        rgb: &mut Vec<u8>,
+    ) -> (u32, u32) {
         let src_w_usize = src_w as usize;
         let src_h_usize = src_h as usize;
 
         if src_w <= max_width {
-            let mut rgb = Vec::with_capacity(src_w_usize * src_h_usize * 3);
+            let needed = src_w_usize * src_h_usize * 3;
+            rgb.clear();
+            if rgb.capacity() < needed {
+                rgb.reserve(needed - rgb.capacity());
+            }
             for px in bgra.chunks_exact(4) {
                 rgb.push(px[2]); // R
                 rgb.push(px[1]); // G
                 rgb.push(px[0]); // B
             }
-            return (rgb, src_w, src_h);
+            return (src_w, src_h);
         }
 
         let dst_w = max_width.max(1);
@@ -436,7 +459,10 @@ mod win {
         let dst_w_usize = dst_w as usize;
         let dst_h_usize = dst_h as usize;
 
-        let mut rgb = vec![0u8; dst_w_usize * dst_h_usize * 3];
+        let needed = dst_w_usize * dst_h_usize * 3;
+        if rgb.len() != needed {
+            rgb.resize(needed, 0);
+        }
         let x_ratio = (src_w as f32) / (dst_w as f32);
         let y_ratio = (src_h as f32) / (dst_h as f32);
 
@@ -488,27 +514,32 @@ mod win {
             }
         }
 
-        (rgb, dst_w, dst_h)
+        (dst_w, dst_h)
     }
 
-    fn encode_bgra_jpeg_b64(
+    fn encode_bgra_jpeg_b64_into(
         bgra: &[u8],
         src_w: u32,
         src_h: u32,
         max_width: u32,
         quality: u8,
+        rgb_buf: &mut Vec<u8>,
+        jpeg_buf: &mut Vec<u8>,
     ) -> Result<(String, u32, u32), String> {
-        let (rgb, dst_w, dst_h) = downscale_bgra_to_rgb(bgra, src_w, src_h, max_width);
-        let mut jpeg_buf = Vec::with_capacity((dst_w * dst_h / 4) as usize);
-        let encoder = jpeg_encoder::Encoder::new(&mut jpeg_buf, quality.clamp(30, 95));
+        let (dst_w, dst_h) = downscale_bgra_to_rgb_into(bgra, src_w, src_h, max_width, rgb_buf);
+        jpeg_buf.clear();
+        let encoder = jpeg_encoder::Encoder::new(&mut *jpeg_buf, quality.clamp(30, 95));
         encoder
-            .encode(&rgb, dst_w as u16, dst_h as u16, jpeg_encoder::ColorType::Rgb)
+            .encode(rgb_buf, dst_w as u16, dst_h as u16, jpeg_encoder::ColorType::Rgb)
             .map_err(|e| format!("JPEG encode failed: {e}"))?;
         Ok((B64.encode(&jpeg_buf), dst_w, dst_h))
     }
 
     pub fn list_capture_sources_impl() -> Result<Vec<CaptureSource>, String> {
         let mut sources = Vec::new();
+        let mut bgra_buf = Vec::new();
+        let mut rgb_buf = Vec::new();
+        let mut jpeg_buf = Vec::new();
 
         let monitors = enumerate_monitors();
         for (idx, mon) in monitors.iter().enumerate() {
@@ -517,10 +548,28 @@ mod win {
             if w == 0 || h == 0 {
                 continue;
             }
-            let thumb = capture_bgra_region(mon.rect.left, mon.rect.top, w as i32, h as i32)
-                .and_then(|bgra| encode_bgra_jpeg_b64(&bgra, w, h, 320, 65).ok())
+            let thumb = if capture_bgra_region_into(
+                mon.rect.left,
+                mon.rect.top,
+                w as i32,
+                h as i32,
+                &mut bgra_buf,
+            ) {
+                encode_bgra_jpeg_b64_into(
+                    &bgra_buf,
+                    w,
+                    h,
+                    320,
+                    65,
+                    &mut rgb_buf,
+                    &mut jpeg_buf,
+                )
+                .ok()
                 .map(|(b64, _, _)| b64)
-                .unwrap_or_default();
+                .unwrap_or_default()
+            } else {
+                String::new()
+            };
 
             sources.push(CaptureSource {
                 id: format!("monitor:{idx}"),
@@ -529,6 +578,7 @@ mod win {
                 width: w,
                 height: h,
                 thumbnail_b64: thumb,
+                is_cinema_window: false,
             });
         }
 
@@ -536,11 +586,23 @@ mod win {
         for win in windows.into_iter().take(24) {
             let w = (win.rect.right - win.rect.left).max(0) as u32;
             let h = (win.rect.bottom - win.rect.top).max(0) as u32;
-            let thumb = capture_bgra_window(win.hwnd)
-                .and_then(|(bgra, cw, ch)| encode_bgra_jpeg_b64(&bgra, cw, ch, 320, 65).ok())
+            let thumb = capture_bgra_window_into(win.hwnd, &mut bgra_buf)
+                .and_then(|(cw, ch)| {
+                    encode_bgra_jpeg_b64_into(
+                        &bgra_buf,
+                        cw,
+                        ch,
+                        320,
+                        65,
+                        &mut rgb_buf,
+                        &mut jpeg_buf,
+                    )
+                    .ok()
+                })
                 .map(|(b64, _, _)| b64)
                 .unwrap_or_default();
 
+            let is_cinema = is_cinema_window_title(&win.title);
             sources.push(CaptureSource {
                 id: format!("window:{}", win.hwnd),
                 source_type: "window".to_string(),
@@ -548,6 +610,7 @@ mod win {
                 width: w,
                 height: h,
                 thumbnail_b64: thumb,
+                is_cinema_window: is_cinema,
             });
         }
 
@@ -612,7 +675,553 @@ mod win {
         }
     }
 
+    mod process_loopback {
+        use super::*;
+        use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32};
+
+        type HRESULT = i32;
+        type HANDLE = *mut c_void;
+        type HMODULE = *mut c_void;
+
+        const S_OK: HRESULT = 0;
+        const S_FALSE: HRESULT = 1;
+        const E_NOINTERFACE: HRESULT = 0x8000_4002u32 as i32;
+        const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
+        const COINIT_MULTITHREADED: u32 = 0x0;
+        const WAIT_OBJECT_0: u32 = 0;
+
+        const VT_BLOB: u16 = 65;
+        const AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK: u32 = 1;
+        const PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE: u32 = 1;
+        const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
+        const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
+        const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
+        const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
+        const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+
+        #[repr(C)]
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct GUID {
+            data1: u32,
+            data2: u16,
+            data3: u16,
+            data4: [u8; 8],
+        }
+
+        const IID_IUNKNOWN: GUID = GUID {
+            data1: 0x0000_0000,
+            data2: 0x0000,
+            data3: 0x0000,
+            data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+        };
+
+        const IID_IAGILE_OBJECT: GUID = GUID {
+            data1: 0x94EA_2B94,
+            data2: 0xE9CC,
+            data3: 0x49E0,
+            data4: [0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90],
+        };
+
+        const IID_IACTIVATE_AUDIO_INTERFACE_COMPLETION_HANDLER: GUID = GUID {
+            data1: 0x41D9_49AB,
+            data2: 0x9862,
+            data3: 0x444A,
+            data4: [0x80, 0xF6, 0xC2, 0x61, 0x33, 0x4D, 0xA5, 0xEB],
+        };
+
+        const IID_IAUDIO_CLIENT: GUID = GUID {
+            data1: 0x1CB9_AD4C,
+            data2: 0xDBFA,
+            data3: 0x4C32,
+            data4: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2],
+        };
+
+        const IID_IAUDIO_CAPTURE_CLIENT: GUID = GUID {
+            data1: 0xC8AD_BD64,
+            data2: 0xE71E,
+            data3: 0x48A0,
+            data4: [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17],
+        };
+
+        #[repr(C)]
+        struct AudioClientProcessLoopbackParams {
+            target_process_id: u32,
+            process_loopback_mode: u32,
+        }
+
+        #[repr(C)]
+        struct AudioClientActivationParams {
+            activation_type: u32,
+            process_loopback_params: AudioClientProcessLoopbackParams,
+        }
+
+        #[repr(C)]
+        struct PropVariantBlob {
+            vt: u16,
+            w_reserved1: u16,
+            w_reserved2: u16,
+            w_reserved3: u16,
+            cb_size: u32,
+            _pad: u32,
+            p_blob_data: *mut u8,
+        }
+
+        #[repr(C)]
+        struct WAVEFORMATEX {
+            w_format_tag: u16,
+            n_channels: u16,
+            n_samples_per_sec: u32,
+            n_avg_bytes_per_sec: u32,
+            n_block_align: u16,
+            w_bits_per_sample: u16,
+            cb_size: u16,
+        }
+
+        #[repr(C)]
+        struct IUnknownVtbl {
+            query_interface:
+                unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+        }
+
+        #[repr(C)]
+        struct IActivateAudioInterfaceAsyncOperationVtbl {
+            base: IUnknownVtbl,
+            get_activate_result:
+                unsafe extern "system" fn(*mut c_void, *mut HRESULT, *mut *mut c_void) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct IAudioClientVtbl {
+            base: IUnknownVtbl,
+            initialize: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                u32,
+                i64,
+                i64,
+                *const WAVEFORMATEX,
+                *const GUID,
+            ) -> HRESULT,
+            get_buffer_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+            get_stream_latency: unsafe extern "system" fn(*mut c_void, *mut i64) -> HRESULT,
+            get_current_padding: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+            is_format_supported: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                *const WAVEFORMATEX,
+                *mut *mut WAVEFORMATEX,
+            ) -> HRESULT,
+            get_mix_format:
+                unsafe extern "system" fn(*mut c_void, *mut *mut WAVEFORMATEX) -> HRESULT,
+            get_device_period:
+                unsafe extern "system" fn(*mut c_void, *mut i64, *mut i64) -> HRESULT,
+            start: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+            stop: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+            reset: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+            set_event_handle: unsafe extern "system" fn(*mut c_void, HANDLE) -> HRESULT,
+            get_service:
+                unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct IAudioCaptureClientVtbl {
+            base: IUnknownVtbl,
+            get_buffer: unsafe extern "system" fn(
+                *mut c_void,
+                *mut *mut u8,
+                *mut u32,
+                *mut u32,
+                *mut u64,
+                *mut u64,
+            ) -> HRESULT,
+            release_buffer: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+            get_next_packet_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct CompletionHandlerVtbl {
+            query_interface:
+                unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            activate_completed: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct CompletionHandler {
+            vtbl: *const CompletionHandlerVtbl,
+            ref_count: AtomicU32,
+            event: HANDLE,
+            activate_hr: AtomicI32,
+            audio_client: AtomicPtr<c_void>,
+        }
+
+        static COMPLETION_HANDLER_VTBL: CompletionHandlerVtbl = CompletionHandlerVtbl {
+            query_interface: handler_qi,
+            add_ref: handler_add_ref,
+            release: handler_release,
+            activate_completed: handler_activate_completed,
+        };
+
+        unsafe extern "system" fn handler_qi(
+            this: *mut c_void,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            if ppv.is_null() || riid.is_null() {
+                return E_NOINTERFACE;
+            }
+            let id = *riid;
+            if id == IID_IUNKNOWN
+                || id == IID_IACTIVATE_AUDIO_INTERFACE_COMPLETION_HANDLER
+                || id == IID_IAGILE_OBJECT
+            {
+                handler_add_ref(this);
+                *ppv = this;
+                S_OK
+            } else {
+                *ppv = ptr::null_mut();
+                E_NOINTERFACE
+            }
+        }
+
+        unsafe extern "system" fn handler_add_ref(this: *mut c_void) -> u32 {
+            let obj = &*(this as *const CompletionHandler);
+            obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+        }
+
+        unsafe extern "system" fn handler_release(this: *mut c_void) -> u32 {
+            let obj = &*(this as *const CompletionHandler);
+            let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 {
+                let _ = Box::from_raw(this as *mut CompletionHandler);
+                0
+            } else {
+                prev - 1
+            }
+        }
+
+        unsafe extern "system" fn handler_activate_completed(
+            this: *mut c_void,
+            operation: *mut c_void,
+        ) -> HRESULT {
+            let obj = &*(this as *const CompletionHandler);
+            if !operation.is_null() {
+                let op_vtbl = *(operation as *const *const IActivateAudioInterfaceAsyncOperationVtbl);
+                let mut hr: HRESULT = -1;
+                let mut activated: *mut c_void = ptr::null_mut();
+                let res = ((*op_vtbl).get_activate_result)(operation, &mut hr, &mut activated);
+                if res >= 0 && hr >= 0 && !activated.is_null() {
+                    obj.activate_hr.store(hr, Ordering::Release);
+                    obj.audio_client.store(activated, Ordering::Release);
+                } else {
+                    obj.activate_hr
+                        .store(if res < 0 { res } else { hr }, Ordering::Release);
+                }
+            }
+            SetEvent(obj.event);
+            S_OK
+        }
+
+        type ActivateAudioInterfaceAsyncFn = unsafe extern "system" fn(
+            *const u16,
+            *const GUID,
+            *mut PropVariantBlob,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> HRESULT;
+
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> HRESULT;
+            fn CoUninitialize();
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcessId() -> u32;
+            fn CreateEventW(
+                lp_event_attributes: *mut c_void,
+                b_manual_reset: BOOL,
+                b_initial_state: BOOL,
+                lp_name: *const u16,
+            ) -> HANDLE;
+            fn SetEvent(h_event: HANDLE) -> BOOL;
+            fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: u32) -> u32;
+            fn CloseHandle(h_object: HANDLE) -> BOOL;
+            fn LoadLibraryW(lp_lib_file_name: *const u16) -> HMODULE;
+            fn GetProcAddress(h_module: HMODULE, lp_proc_name: *const u8) -> *const c_void;
+        }
+
+        unsafe fn com_release(ptr: *mut c_void) {
+            if !ptr.is_null() {
+                let vtbl = *(ptr as *const *const IUnknownVtbl);
+                ((*vtbl).release)(ptr);
+            }
+        }
+
+        pub fn try_run_excluded_loopback(
+            app: &tauri::AppHandle,
+            running: &Arc<AtomicBool>,
+        ) -> Result<(), String> {
+            unsafe {
+                let mmdevapi_name: Vec<u16> = "Mmdevapi.dll\0".encode_utf16().collect();
+                let module = LoadLibraryW(mmdevapi_name.as_ptr());
+                if module.is_null() {
+                    return Err("Mmdevapi.dll unavailable".to_string());
+                }
+                let proc_ptr =
+                    GetProcAddress(module, b"ActivateAudioInterfaceAsync\0".as_ptr());
+                if proc_ptr.is_null() {
+                    return Err("ActivateAudioInterfaceAsync unavailable".to_string());
+                }
+                let activate_fn: ActivateAudioInterfaceAsyncFn = std::mem::transmute(proc_ptr);
+
+                let co_hr = CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED);
+                let should_uninit = co_hr == S_OK || co_hr == S_FALSE;
+                if co_hr < 0 && co_hr != RPC_E_CHANGED_MODE {
+                    return Err(format!("CoInitializeEx failed: 0x{:08x}", co_hr as u32));
+                }
+
+                let result = run_com_loopback(activate_fn, app, running);
+
+                if should_uninit {
+                    CoUninitialize();
+                }
+
+                result
+            }
+        }
+
+        unsafe fn run_com_loopback(
+            activate_fn: ActivateAudioInterfaceAsyncFn,
+            app: &tauri::AppHandle,
+            running: &Arc<AtomicBool>,
+        ) -> Result<(), String> {
+            let activate_event = CreateEventW(ptr::null_mut(), 0, 0, ptr::null());
+            if activate_event.is_null() {
+                return Err("CreateEventW (activate) failed".to_string());
+            }
+
+            let handler = Box::into_raw(Box::new(CompletionHandler {
+                vtbl: &COMPLETION_HANDLER_VTBL,
+                ref_count: AtomicU32::new(1),
+                event: activate_event,
+                activate_hr: AtomicI32::new(-1),
+                audio_client: AtomicPtr::new(ptr::null_mut()),
+            }));
+
+            let mut params = AudioClientActivationParams {
+                activation_type: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+                process_loopback_params: AudioClientProcessLoopbackParams {
+                    target_process_id: GetCurrentProcessId(),
+                    process_loopback_mode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                },
+            };
+
+            let mut prop = PropVariantBlob {
+                vt: VT_BLOB,
+                w_reserved1: 0,
+                w_reserved2: 0,
+                w_reserved3: 0,
+                cb_size: std::mem::size_of::<AudioClientActivationParams>() as u32,
+                _pad: 0,
+                p_blob_data: (&mut params as *mut AudioClientActivationParams) as *mut u8,
+            };
+
+            let device_id: Vec<u16> = "VAD\\Process_Loopback\0".encode_utf16().collect();
+            let mut op_ptr: *mut c_void = ptr::null_mut();
+
+            let hr = activate_fn(
+                device_id.as_ptr(),
+                &IID_IAUDIO_CLIENT,
+                &mut prop,
+                handler as *mut c_void,
+                &mut op_ptr,
+            );
+            if hr < 0 {
+                com_release(handler as *mut c_void);
+                CloseHandle(activate_event);
+                return Err(format!(
+                    "ActivateAudioInterfaceAsync failed: 0x{:08x}",
+                    hr as u32
+                ));
+            }
+
+            let wait_res = WaitForSingleObject(activate_event, 3000);
+            com_release(op_ptr);
+
+            let (activate_hr, audio_client) = if wait_res == WAIT_OBJECT_0 {
+                let obj = &*handler;
+                (
+                    obj.activate_hr.load(Ordering::Acquire),
+                    obj.audio_client.swap(ptr::null_mut(), Ordering::AcqRel),
+                )
+            } else {
+                (-1, ptr::null_mut())
+            };
+
+            com_release(handler as *mut c_void);
+            CloseHandle(activate_event);
+
+            if activate_hr < 0 || audio_client.is_null() {
+                com_release(audio_client);
+                return Err(format!(
+                    "Process loopback activation failed: 0x{:08x}",
+                    activate_hr as u32
+                ));
+            }
+
+            let capture_res = run_audio_client_capture(audio_client, app, running);
+            com_release(audio_client);
+            capture_res
+        }
+
+        unsafe fn run_audio_client_capture(
+            audio_client: *mut c_void,
+            app: &tauri::AppHandle,
+            running: &Arc<AtomicBool>,
+        ) -> Result<(), String> {
+            let client_vtbl = *(audio_client as *const *const IAudioClientVtbl);
+
+            let sample_rate = 48_000u32;
+            let channels = 2u16;
+            let bits_per_sample = 32u16;
+            let block_align = channels * (bits_per_sample / 8);
+            let wfx = WAVEFORMATEX {
+                w_format_tag: WAVE_FORMAT_IEEE_FLOAT,
+                n_channels: channels,
+                n_samples_per_sec: sample_rate,
+                n_avg_bytes_per_sec: sample_rate * block_align as u32,
+                n_block_align: block_align,
+                w_bits_per_sample: bits_per_sample,
+                cb_size: 0,
+            };
+
+            let hr = ((*client_vtbl).initialize)(
+                audio_client,
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                0,
+                0,
+                &wfx,
+                ptr::null(),
+            );
+            if hr < 0 {
+                return Err(format!("IAudioClient::Initialize failed: 0x{:08x}", hr as u32));
+            }
+
+            let sample_ready = CreateEventW(ptr::null_mut(), 0, 0, ptr::null());
+            if sample_ready.is_null() {
+                return Err("CreateEventW (sample_ready) failed".to_string());
+            }
+
+            let hr = ((*client_vtbl).set_event_handle)(audio_client, sample_ready);
+            if hr < 0 {
+                CloseHandle(sample_ready);
+                return Err(format!(
+                    "IAudioClient::SetEventHandle failed: 0x{:08x}",
+                    hr as u32
+                ));
+            }
+
+            let mut capture_client: *mut c_void = ptr::null_mut();
+            let hr = ((*client_vtbl).get_service)(
+                audio_client,
+                &IID_IAUDIO_CAPTURE_CLIENT,
+                &mut capture_client,
+            );
+            if hr < 0 || capture_client.is_null() {
+                CloseHandle(sample_ready);
+                return Err(format!(
+                    "IAudioClient::GetService(IAudioCaptureClient) failed: 0x{:08x}",
+                    hr as u32
+                ));
+            }
+
+            let hr = ((*client_vtbl).start)(audio_client);
+            if hr < 0 {
+                com_release(capture_client);
+                CloseHandle(sample_ready);
+                return Err(format!("IAudioClient::Start failed: 0x{:08x}", hr as u32));
+            }
+
+            let capture_vtbl = *(capture_client as *const *const IAudioCaptureClientVtbl);
+            let mut resampler = AudioResampler::new(sample_rate, TARGET_AUDIO_SAMPLE_RATE);
+
+            while running.load(Ordering::Relaxed) {
+                WaitForSingleObject(sample_ready, 50);
+
+                loop {
+                    if !running.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut packet_frames: u32 = 0;
+                    let hr = ((*capture_vtbl).get_next_packet_size)(
+                        capture_client,
+                        &mut packet_frames,
+                    );
+                    if hr < 0 || packet_frames == 0 {
+                        break;
+                    }
+
+                    let mut data_ptr: *mut u8 = ptr::null_mut();
+                    let mut num_frames: u32 = 0;
+                    let mut flags: u32 = 0;
+                    let mut dev_pos: u64 = 0;
+                    let mut qpc_pos: u64 = 0;
+
+                    let hr = ((*capture_vtbl).get_buffer)(
+                        capture_client,
+                        &mut data_ptr,
+                        &mut num_frames,
+                        &mut flags,
+                        &mut dev_pos,
+                        &mut qpc_pos,
+                    );
+                    if hr < 0 {
+                        break;
+                    }
+
+                    if num_frames > 0
+                        && (flags & AUDCLNT_BUFFERFLAGS_SILENT) == 0
+                        && !data_ptr.is_null()
+                    {
+                        let sample_count = (num_frames as usize) * (channels as usize);
+                        let samples = std::slice::from_raw_parts(
+                            data_ptr as *const f32,
+                            sample_count,
+                        );
+                        resampler.push_interleaved_f32(samples, channels as usize, app);
+                    }
+
+                    let _ = ((*capture_vtbl).release_buffer)(capture_client, num_frames);
+                }
+            }
+
+            let _ = ((*client_vtbl).stop)(audio_client);
+            com_release(capture_client);
+            CloseHandle(sample_ready);
+            Ok(())
+        }
+    }
+
     fn run_wasapi_loopback(app: tauri::AppHandle, running: Arc<AtomicBool>) {
+        // First try Windows 10 20348+ / Windows 11 Process Loopback Exclusion
+        // so VelvetSync's own voice chat audio is excluded (no echo for friends).
+        if process_loopback::try_run_excluded_loopback(&app, &running).is_ok() {
+            return;
+        }
+        if !running.load(Ordering::Relaxed) {
+            return;
+        }
+        // Fallback to standard cpal WASAPI loopback on older Windows builds
+        run_cpal_wasapi_loopback(app, running);
+    }
+
+    fn run_cpal_wasapi_loopback(app: tauri::AppHandle, running: Arc<AtomicBool>) {
         let host = cpal::default_host();
         let Some(device) = host.default_output_device() else {
             let _ = app.emit(
@@ -782,33 +1391,51 @@ mod win {
         let running = Arc::new(AtomicBool::new(true));
         replace_active_capture(Some(Arc::clone(&running)));
 
-        // Video capture thread
+        // Video capture thread (drift-free Instant pacing + buffer reuse for smooth 60 FPS)
         let video_running = Arc::clone(&running);
         let video_app = app.clone();
         std::thread::spawn(move || {
-            let frame_interval = Duration::from_micros(1_000_000 / clamped_fps as u64);
+            let frame_interval = Duration::from_nanos(1_000_000_000 / clamped_fps as u64);
             let monitors = enumerate_monitors();
 
-            while video_running.load(Ordering::Relaxed) {
-                let started = Instant::now();
+            let mut bgra_buf: Vec<u8> = Vec::new();
+            let mut rgb_buf: Vec<u8> = Vec::new();
+            let mut jpeg_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+            let mut next_frame_at = Instant::now();
 
-                let captured = match target {
+            while video_running.load(Ordering::Relaxed) {
+                let captured_dims = match target {
                     Target::Monitor(idx) => {
                         let mon = monitors.get(idx).or_else(|| monitors.first()).copied();
                         mon.and_then(|m| {
                             let w = (m.rect.right - m.rect.left).max(0) as u32;
                             let h = (m.rect.bottom - m.rect.top).max(0) as u32;
-                            capture_bgra_region(m.rect.left, m.rect.top, w as i32, h as i32)
-                                .map(|buf| (buf, w, h))
+                            if capture_bgra_region_into(
+                                m.rect.left,
+                                m.rect.top,
+                                w as i32,
+                                h as i32,
+                                &mut bgra_buf,
+                            ) {
+                                Some((w, h))
+                            } else {
+                                None
+                            }
                         })
                     }
-                    Target::Window(hwnd) => capture_bgra_window(hwnd),
+                    Target::Window(hwnd) => capture_bgra_window_into(hwnd, &mut bgra_buf),
                 };
 
-                if let Some((bgra, src_w, src_h)) = captured {
-                    if let Ok((data_b64, width, height)) =
-                        encode_bgra_jpeg_b64(&bgra, src_w, src_h, clamped_width, clamped_quality)
-                    {
+                if let Some((src_w, src_h)) = captured_dims {
+                    if let Ok((data_b64, width, height)) = encode_bgra_jpeg_b64_into(
+                        &bgra_buf,
+                        src_w,
+                        src_h,
+                        clamped_width,
+                        clamped_quality,
+                        &mut rgb_buf,
+                        &mut jpeg_buf,
+                    ) {
                         let _ = video_app.emit(
                             "native-screen-frame",
                             NativeScreenFrameEvent {
@@ -820,9 +1447,12 @@ mod win {
                     }
                 }
 
-                let elapsed = started.elapsed();
-                if elapsed < frame_interval {
-                    std::thread::sleep(frame_interval - elapsed);
+                next_frame_at += frame_interval;
+                let now = Instant::now();
+                if next_frame_at > now {
+                    std::thread::sleep(next_frame_at - now);
+                } else if now.duration_since(next_frame_at) > frame_interval * 2 {
+                    next_frame_at = now;
                 }
             }
         });

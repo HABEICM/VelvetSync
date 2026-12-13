@@ -1,9 +1,11 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   BarChart3,
   Crown,
   ExternalLink,
+  Film,
   Globe,
+  Image as ImageIcon,
   Loader2,
   Lock,
   Megaphone,
@@ -13,6 +15,7 @@ import {
   Send,
   Sparkles,
   Trash2,
+  Upload,
   Users,
   X,
 } from "lucide-react";
@@ -46,6 +49,30 @@ interface AdminStatsResponse {
 
 type AdminTab = "ads" | "broadcast" | "stats";
 
+const MAX_AD_MEDIA_BYTES = 6 * 1024 * 1024; // 6 MB
+
+function inferAdMediaType(url: string, mime?: string): AdBanner["media_type"] {
+  const m = (mime || "").toLowerCase();
+  const u = url.trim().toLowerCase();
+  if (!u) return "none";
+  if (
+    m === "video/mp4" ||
+    m === "video/webm" ||
+    u.startsWith("data:video/") ||
+    /\.(mp4|webm)(\?.*)?$/.test(u)
+  ) {
+    return "video";
+  }
+  if (
+    m === "image/gif" ||
+    u.startsWith("data:image/gif") ||
+    /\.gif(\?.*)?$/.test(u)
+  ) {
+    return "gif";
+  }
+  return "image";
+}
+
 const DEFAULT_AD: AdBanner = {
   active: false,
   title: "Здесь могла быть ваша реклама",
@@ -57,6 +84,7 @@ const DEFAULT_AD: AdBanner = {
   badge: "РЕКЛАМА",
   accent_color: "#FF4D4D",
   updated_at: 0,
+  media_type: "none",
 };
 
 export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
@@ -75,6 +103,10 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     currentAd ? { ...DEFAULT_AD, ...currentAd } : { ...DEFAULT_AD }
   );
   const [savingAd, setSavingAd] = useState(false);
+  const [uploadedMediaName, setUploadedMediaName] = useState<string | null>(
+    null
+  );
+  const mediaFileInputRef = useRef<HTMLInputElement>(null);
 
   const [broadcastText, setBroadcastText] = useState("");
   const [sendingBroadcast, setSendingBroadcast] = useState(false);
@@ -181,7 +213,49 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       active: false,
       updated_at: Date.now(),
     };
+    setUploadedMediaName(null);
     await publishAd(resetBanner, "Баннер сброшен к заглушке");
+  };
+
+  const handleAdMediaFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    if (file.size > MAX_AD_MEDIA_BYTES) {
+      pushToast("Файл слишком большой — максимум 6 МБ", "error");
+      return;
+    }
+
+    const mediaType = inferAdMediaType(file.name, file.type);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      if (!dataUrl) {
+        pushToast("Не удалось прочитать файл", "error");
+        return;
+      }
+      setUploadedMediaName(
+        `${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} МБ)`
+      );
+      setAdDraft((prev) => ({
+        ...prev,
+        image_url: dataUrl,
+        media_type: mediaType,
+      }));
+      pushToast(
+        mediaType === "video"
+          ? "Видео загружено в баннер!"
+          : mediaType === "gif"
+          ? "GIF-анимация загружена в баннер!"
+          : "Изображение загружено в баннер!",
+        "success"
+      );
+    };
+    reader.onerror = () => {
+      pushToast("Ошибка чтения файла", "error");
+    };
+    reader.readAsDataURL(file);
   };
 
   const handleSendBroadcast = async (e: React.FormEvent) => {
@@ -410,22 +484,81 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                   />
                 </label>
 
-                <label className="space-y-1.5 block">
-                  <span className="text-xs text-zinc-300 font-medium">
-                    URL картинки (опционально)
-                  </span>
+                <div className="space-y-1.5 sm:col-span-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-xs text-zinc-300 font-medium">
+                      Медиа баннера: фото, GIF или видео (MP4/WebM до 6 МБ)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => mediaFileInputRef.current?.click()}
+                        className="glass-btn px-3 py-1.5 text-xs"
+                      >
+                        <Upload className="w-3.5 h-3.5 accent-text" />
+                        <span>Загрузить с ПК</span>
+                      </button>
+                      {adDraft.image_url && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setUploadedMediaName(null);
+                            setAdDraft((p) => ({
+                              ...p,
+                              image_url: "",
+                              media_type: "none",
+                            }));
+                          }}
+                          className="glass-btn px-2.5 py-1.5 text-xs text-zinc-400 hover:text-red-300"
+                          title="Удалить медиа"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
                   <input
-                    type="url"
-                    value={adDraft.image_url}
-                    onChange={(e) =>
-                      setAdDraft((p) => ({ ...p, image_url: e.target.value }))
-                    }
-                    className="glass-input"
-                    placeholder="https://..."
+                    ref={mediaFileInputRef}
+                    type="file"
+                    accept="image/*,video/mp4,video/webm"
+                    onChange={handleAdMediaFileChange}
+                    className="hidden"
                   />
-                </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={
+                        adDraft.image_url.startsWith("data:")
+                          ? uploadedMediaName || "Загруженный локальный медиафайл"
+                          : adDraft.image_url
+                      }
+                      readOnly={adDraft.image_url.startsWith("data:")}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setUploadedMediaName(null);
+                        setAdDraft((p) => ({
+                          ...p,
+                          image_url: val,
+                          media_type: inferAdMediaType(val),
+                        }));
+                      }}
+                      className="glass-input flex-1"
+                      placeholder="https://... или нажмите «Загрузить с ПК»"
+                    />
+                    {adDraft.image_url && (
+                      <span className="px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-white/10 text-[10px] font-mono uppercase text-zinc-300 inline-flex items-center gap-1 shrink-0">
+                        {adDraft.media_type === "video" ? (
+                          <Film className="w-3 h-3 accent-text" />
+                        ) : (
+                          <ImageIcon className="w-3 h-3 accent-text" />
+                        )}
+                        <span>{adDraft.media_type || "image"}</span>
+                      </span>
+                    )}
+                  </div>
+                </div>
 
-                <label className="space-y-1.5 block">
+                <label className="space-y-1.5 block sm:col-span-2">
                   <span className="text-xs text-zinc-300 font-medium">
                     Ссылка кнопки
                   </span>
@@ -501,11 +634,22 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                 >
                   <div className="flex items-center gap-3.5 min-w-0 flex-1">
                     {adDraft.active && adDraft.image_url ? (
-                      <img
-                        src={adDraft.image_url}
-                        alt={adDraft.title}
-                        className="w-14 h-14 rounded-2xl object-cover border border-white/15 shrink-0"
-                      />
+                      adDraft.media_type === "video" ? (
+                        <video
+                          src={adDraft.image_url}
+                          autoPlay
+                          loop
+                          muted
+                          playsInline
+                          className="w-24 h-16 rounded-2xl object-cover border border-white/15 shrink-0"
+                        />
+                      ) : (
+                        <img
+                          src={adDraft.image_url}
+                          alt={adDraft.title}
+                          className="w-24 h-16 rounded-2xl object-cover border border-white/15 shrink-0"
+                        />
+                      )
                     ) : (
                       <div
                         className="w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 text-white"
