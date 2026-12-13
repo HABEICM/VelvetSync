@@ -1,5 +1,5 @@
 # Multi-stage ultra-lightweight Docker image for VelvetSync Rust Sync & Auth Server
-FROM rust:1.85-slim AS builder
+FROM rust:slim AS builder
 WORKDIR /app
 
 # Copy workspace manifests and server crates
