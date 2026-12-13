@@ -29,12 +29,13 @@ const SPEAKING_RMS_THRESHOLD = 0.02;
 const SPEAKING_HOLD_MS = 280;
 const SPEAKING_POLL_MS = 60;
 
-const RELAY_SAMPLE_RATE = 16000;
-const RELAY_BUFFER_SIZE = 2048;
+const RELAY_SAMPLE_RATE = 24000;
+const RELAY_BUFFER_SIZE = 4096;
 const RELAY_VAD_RMS_THRESHOLD = 0.008;
 const RELAY_VAD_HANGOVER_MS = 350;
-const RELAY_FALLBACK_TIMEOUT_MS = 3000;
+const RELAY_FALLBACK_DELAY_MS = 5500;
 const RELAY_CHECK_INTERVAL_MS = 500;
+const MIC_MAX_BITRATE_BPS = 96000;
 
 export type VoiceTransport = "idle" | "connecting" | "p2p" | "relay";
 
@@ -121,25 +122,19 @@ function downsampleToInt16LE(
   const ratio = inputSampleRate / targetSampleRate;
   const outLength = Math.floor(input.length / ratio);
   const out = new Int16Array(outLength);
-  let offsetResult = 0;
-  let offsetBuffer = 0;
 
-  while (offsetResult < outLength) {
-    const nextOffsetBuffer = Math.min(
-      input.length,
-      Math.round((offsetResult + 1) * ratio)
-    );
+  // Boxcar averaging low-pass filter over [start..end) eliminates metallic aliasing
+  for (let i = 0; i < outLength; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(input.length, Math.floor((i + 1) * ratio));
     let accum = 0;
-    let count = 0;
-    for (let i = offsetBuffer; i < nextOffsetBuffer; i++) {
-      accum += input[i];
-      count++;
+    const count = end - start;
+    for (let j = start; j < end; j++) {
+      accum += input[j];
     }
     const sample = count > 0 ? accum / count : 0;
     const clamped = Math.max(-1, Math.min(1, sample));
-    out[offsetResult] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
-    offsetResult++;
-    offsetBuffer = nextOffsetBuffer;
+    out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
   }
 
   return out;
@@ -249,6 +244,19 @@ function filterAudioDevices(
     result.push(d);
   }
   return result;
+}
+
+async function applyMicAudioEncoding(sender: RTCRtpSender): Promise<void> {
+  try {
+    const params = sender.getParameters();
+    if (!params.encodings || params.encodings.length === 0) {
+      params.encodings = [{}];
+    }
+    params.encodings[0].maxBitrate = MIC_MAX_BITRATE_BPS;
+    await sender.setParameters(params);
+  } catch {
+    // Some WebView/browser builds reject audio encoding params; ignore gracefully
+  }
 }
 
 async function applyScreenVideoEncoding(
@@ -518,7 +526,7 @@ export function useWebRTC(): UseWebRTCReturn {
       if (
         state === "failed" ||
         state === "disconnected" ||
-        now - checkStart >= RELAY_FALLBACK_TIMEOUT_MS
+        now - checkStart >= RELAY_FALLBACK_DELAY_MS
       ) {
         needsRelay = true;
       }
@@ -537,7 +545,7 @@ export function useWebRTC(): UseWebRTCReturn {
     }
   }, []);
 
-  // Periodic transport evaluation while voice is active (handles 3.0s fallback timeout)
+  // Periodic transport evaluation while voice is active (handles 5.5s fallback timeout)
   useEffect(() => {
     evaluateVoiceTransport();
     if (!voiceActive || !connected) return;
@@ -896,6 +904,7 @@ export function useWebRTC(): UseWebRTCReturn {
         const audioTrack = micStream.getAudioTracks()[0];
         if (audioTrack) {
           entry.micSender = pc.addTrack(audioTrack, micStream);
+          void applyMicAudioEncoding(entry.micSender);
         }
       }
 
@@ -962,6 +971,7 @@ export function useWebRTC(): UseWebRTCReturn {
             audioTrack,
             localMicStreamRef.current
           );
+          void applyMicAudioEncoding(entry.micSender);
         }
       }
     }
@@ -1278,6 +1288,8 @@ export function useWebRTC(): UseWebRTCReturn {
 
   const captureMicStream = useCallback(async (deviceId: string): Promise<MediaStream> => {
     const baseAudio: MediaTrackConstraints = {
+      sampleRate: 48000,
+      channelCount: 1,
       echoCancellation: true,
       noiseSuppression: true,
       autoGainControl: true,
@@ -1381,8 +1393,10 @@ export function useWebRTC(): UseWebRTCReturn {
       for (const entry of peersMapRef.current.values()) {
         if (entry.micSender) {
           await entry.micSender.replaceTrack(audioTrack).catch(() => {});
+          void applyMicAudioEncoding(entry.micSender);
         } else {
           entry.micSender = entry.pc.addTrack(audioTrack, stream);
+          void applyMicAudioEncoding(entry.micSender);
         }
       }
 
@@ -1461,8 +1475,10 @@ export function useWebRTC(): UseWebRTCReturn {
         for (const entry of peersMapRef.current.values()) {
           if (entry.micSender) {
             await entry.micSender.replaceTrack(newTrack).catch(() => {});
+            void applyMicAudioEncoding(entry.micSender);
           } else {
             entry.micSender = entry.pc.addTrack(newTrack, newStream);
+            void applyMicAudioEncoding(entry.micSender);
           }
         }
 
@@ -1641,27 +1657,47 @@ export function useWebRTC(): UseWebRTCReturn {
         stopScreenShare();
       }
 
+      const isAbortCancel = (err: unknown): boolean =>
+        err instanceof DOMException && err.name === "AbortError";
+
       try {
-        const displayConstraints = {
+        let displayStream: MediaStream;
+        let fellBackToNoAudio = false;
+
+        // 3-step bulletproof getDisplayMedia fallback for Windows WebView2 / browsers
+        const step1Constraints = {
           video: {
             width: { ideal: options.width },
             height: { ideal: options.height },
             frameRate: { ideal: options.fps, max: options.fps },
           },
-          audio: options.includeAudio
-            ? {
-                echoCancellation: false,
-                noiseSuppression: false,
-                autoGainControl: false,
-                suppressLocalAudioPlayback: false,
-              }
-            : false,
-          systemAudio: options.includeAudio ? "include" : "exclude",
-          surfaceSwitching: "include",
+          audio: options.includeAudio ? true : false,
+          ...(options.includeAudio ? { systemAudio: "include" } : {}),
         } as DisplayMediaStreamOptions;
 
-        const displayStream =
-          await navigator.mediaDevices.getDisplayMedia(displayConstraints);
+        try {
+          displayStream =
+            await navigator.mediaDevices.getDisplayMedia(step1Constraints);
+        } catch (step1Err) {
+          if (isAbortCancel(step1Err)) {
+            throw step1Err;
+          }
+          try {
+            displayStream = await navigator.mediaDevices.getDisplayMedia({
+              video: true,
+              audio: options.includeAudio,
+            });
+          } catch (step2Err) {
+            if (isAbortCancel(step2Err) || !options.includeAudio) {
+              throw step2Err;
+            }
+            displayStream = await navigator.mediaDevices.getDisplayMedia({
+              video: true,
+              audio: false,
+            });
+            fellBackToNoAudio = true;
+          }
+        }
 
         const videoTrack = displayStream.getVideoTracks()[0];
         if (!videoTrack) {
@@ -1669,7 +1705,17 @@ export function useWebRTC(): UseWebRTCReturn {
           throw new Error("Видеопоток экрана недоступен");
         }
 
-        if (options.includeAudio && displayStream.getAudioTracks().length === 0) {
+        if (fellBackToNoAudio) {
+          useRoomStore
+            .getState()
+            .pushToast(
+              "Захват системного звука не поддерживается — экран запущен без звука",
+              "warning"
+            );
+        } else if (
+          options.includeAudio &&
+          displayStream.getAudioTracks().length === 0
+        ) {
           useRoomStore
             .getState()
             .pushToast(
@@ -1686,6 +1732,16 @@ export function useWebRTC(): UseWebRTCReturn {
           stopScreenShare();
         };
 
+        // Ensure PeerConnections exist for ALL remote peers before attaching tracks
+        const roomState = useRoomStore.getState();
+        if (roomState.connected && roomState.selfPeerId) {
+          for (const p of roomState.peers) {
+            if (p.peer_id !== roomState.selfPeerId) {
+              getOrCreatePeer(p.peer_id);
+            }
+          }
+        }
+
         localScreenStreamRef.current = displayStream;
         screenOptionsRef.current = options;
         screenSharingRef.current = true;
@@ -1693,6 +1749,7 @@ export function useWebRTC(): UseWebRTCReturn {
         setScreenSharing(true);
 
         for (const entry of peersMapRef.current.values()) {
+          if (entry.screenSenders.length > 0) continue;
           for (const track of displayStream.getTracks()) {
             const sender = entry.pc.addTrack(track, displayStream);
             entry.screenSenders.push(sender);
@@ -1703,13 +1760,24 @@ export function useWebRTC(): UseWebRTCReturn {
         }
 
         broadcastVoiceState({ screenSharing: true });
-        useRoomStore.getState().pushToast("Демонстрация экрана запущена", "success");
+        useRoomStore
+          .getState()
+          .pushToast("Демонстрация экрана запущена", "success");
       } catch (err) {
-        // User cancelling screen picker throws AbortError / NotAllowedError
-        if (
-          err instanceof DOMException &&
-          (err.name === "AbortError" || err.name === "NotAllowedError")
-        ) {
+        if (isAbortCancel(err)) {
+          return;
+        }
+        if (err instanceof DOMException && err.name === "NotAllowedError") {
+          const msgLower = (err.message || "").toLowerCase();
+          if (msgLower.includes("cancel")) {
+            return;
+          }
+          useRoomStore
+            .getState()
+            .pushToast(
+              `Доступ к демонстрации экрана отклонён (${err.message || "NotAllowedError"}). Разрешите захват экрана или выберите окно.`,
+              "error"
+            );
           return;
         }
         const msg =
@@ -1719,7 +1787,7 @@ export function useWebRTC(): UseWebRTCReturn {
         useRoomStore.getState().pushToast(msg, "error");
       }
     },
-    [broadcastVoiceState, stopScreenShare]
+    [broadcastVoiceState, getOrCreatePeer, stopScreenShare]
   );
 
   // Full cleanup when leaving room or unmounting

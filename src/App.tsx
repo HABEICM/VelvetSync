@@ -47,7 +47,59 @@ import { ChatPanel } from "./components/ChatPanel";
 import { BottomDock } from "./components/BottomDock";
 import { ScreenShareModal } from "./components/ScreenShareModal";
 import { ToastContainer } from "./components/ToastContainer";
+import { AnimatedBackground } from "./components/AnimatedBackground";
+import { DesktopPet } from "./components/DesktopPet";
 import type { FriendItem } from "./components/FriendsPanel";
+
+interface ClickRipple {
+  id: number;
+  x: number;
+  y: number;
+}
+
+const ClickFxLayer: React.FC = () => {
+  const clickFxEnabled = useSettingsStore(
+    (s) =>
+      (s as typeof s & { clickFxEnabled?: boolean }).clickFxEnabled ?? true
+  );
+  const [ripples, setRipples] = useState<ClickRipple[]>([]);
+  const nextIdRef = useRef(0);
+
+  useEffect(() => {
+    if (!clickFxEnabled) {
+      setRipples([]);
+      return;
+    }
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      nextIdRef.current += 1;
+      const id = nextIdRef.current;
+      setRipples((prev) => [...prev.slice(-6), { id, x: e.clientX, y: e.clientY }]);
+      setTimeout(() => {
+        setRipples((prev) => prev.filter((r) => r.id !== id));
+      }, 390);
+    };
+
+    window.addEventListener("pointerdown", onPointerDown, { passive: true });
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [clickFxEnabled]);
+
+  if (!clickFxEnabled || ripples.length === 0) return null;
+
+  return (
+    <>
+      {ripples.map((r) => (
+        <span
+          key={r.id}
+          className="click-fx-ring"
+          style={{ left: r.x, top: r.y }}
+          aria-hidden="true"
+        />
+      ))}
+    </>
+  );
+};
 
 const logoUrl = new URL("./assets/velvetsync-logo.png", import.meta.url).href;
 
@@ -350,8 +402,10 @@ export const App: React.FC = () => {
   if (!session) {
     return (
       <>
+        <AnimatedBackground />
+        <ClickFxLayer />
         <SplashScreen />
-        <div className="h-screen w-screen overflow-hidden bg-[#0B0D12]">
+        <div className="relative z-10 h-screen w-screen overflow-hidden bg-transparent">
           <AuthScreen onAuthenticated={(s) => setSession(s)} />
           <ToastContainer />
         </div>
@@ -363,8 +417,10 @@ export const App: React.FC = () => {
   if (!connected) {
     return (
       <>
+        <AnimatedBackground />
+        <ClickFxLayer />
         <SplashScreen />
-        <div className="h-screen w-screen overflow-hidden bg-[#0B0D12]">
+        <div className="relative z-10 h-screen w-screen overflow-hidden bg-transparent">
           <MainMenu
             session={session}
             onLogout={handleLogout}
@@ -373,6 +429,7 @@ export const App: React.FC = () => {
               pendingAutoVoiceRef.current = true;
             }}
           />
+          <DesktopPet />
           <ToastContainer />
         </div>
       </>
@@ -399,9 +456,11 @@ export const App: React.FC = () => {
 
   return (
     <>
+      <AnimatedBackground />
+      <ClickFxLayer />
       <SplashScreen />
       <div
-        className={`relative h-screen w-screen overflow-hidden studio-backdrop flex flex-col animate-fade-in transition-all duration-200 ${
+        className={`relative z-10 h-screen w-screen overflow-hidden studio-backdrop flex flex-col animate-fade-in transition-all duration-200 ${
           theaterMode ? "p-1.5 gap-1.5" : "p-3 gap-3"
         }`}
       >
@@ -806,6 +865,9 @@ export const App: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Interactive Desktop Pet (collapses cleanly in Theater Mode) */}
+      <DesktopPet hidden={theaterMode} />
 
       {/* Global Toasts */}
       <ToastContainer />

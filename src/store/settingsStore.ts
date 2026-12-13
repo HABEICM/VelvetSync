@@ -1,8 +1,10 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import type {
+  BackgroundStyle,
   BookmarkItem,
   PersonalRatingItem,
+  PetType,
   ThemePreset,
 } from "../types/protocol";
 
@@ -23,6 +25,9 @@ export interface SettingsState {
   pushToTalkEnabled: boolean;
   pushToTalkKey: string;
   bookmarks: BookmarkItem[];
+  backgroundStyle: BackgroundStyle;
+  petType: PetType;
+  clickFxEnabled: boolean;
 
   setPeerVolume: (key: string, vol: number) => void;
   togglePeerMute: (key: string) => void;
@@ -42,6 +47,9 @@ export interface SettingsState {
   setPushToTalkKey: (k: string) => void;
   addBookmark: (item: Omit<BookmarkItem, "id" | "addedAt">) => void;
   removeBookmark: (id: string) => void;
+  setBackgroundStyle: (s: BackgroundStyle) => void;
+  setPetType: (p: PetType) => void;
+  setClickFxEnabled: (b: boolean) => void;
 }
 
 const clamp = (value: number, min: number, max: number): number =>
@@ -66,6 +74,9 @@ export const useSettingsStore = create<SettingsState>()(
       pushToTalkEnabled: false,
       pushToTalkKey: "KeyV",
       bookmarks: [],
+      backgroundStyle: "carbon",
+      petType: "cat",
+      clickFxEnabled: true,
 
       setPeerVolume: (key, vol) =>
         set((state) => ({
@@ -160,6 +171,12 @@ export const useSettingsStore = create<SettingsState>()(
         set((state) => ({
           bookmarks: state.bookmarks.filter((b) => b.id !== id),
         })),
+
+      setBackgroundStyle: (s) => set({ backgroundStyle: s }),
+
+      setPetType: (p) => set({ petType: p }),
+
+      setClickFxEnabled: (b) => set({ clickFxEnabled: b }),
     }),
     {
       name: "velvetsync_settings_v2",
@@ -180,6 +197,9 @@ export const useSettingsStore = create<SettingsState>()(
         pushToTalkEnabled: state.pushToTalkEnabled,
         pushToTalkKey: state.pushToTalkKey,
         bookmarks: state.bookmarks,
+        backgroundStyle: state.backgroundStyle,
+        petType: state.petType,
+        clickFxEnabled: state.clickFxEnabled,
       }),
     }
   )

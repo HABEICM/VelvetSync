@@ -17,6 +17,7 @@ import { playUiSound } from "../hooks/useUiSounds";
 
 const SNAKE_HIGH_SCORE_KEY = "velvetsync_highscore_v1";
 const ARKANOID_HIGH_SCORE_KEY = "velvetsync_arkanoid_highscore_v1";
+const FLAPPY_HIGH_SCORE_KEY = "velvetsync_flappy_highscore_v1";
 
 const COLS = 20;
 const ROWS = 16;
@@ -24,7 +25,7 @@ const CELL = 30;
 const BOARD_W = COLS * CELL; // 600
 const BOARD_H = ROWS * CELL; // 480
 
-type GameMode = "snake" | "arkanoid";
+type GameMode = "snake" | "arkanoid" | "flappy";
 type Dir = "UP" | "DOWN" | "LEFT" | "RIGHT";
 type GameStatus = "idle" | "playing" | "paused" | "gameover";
 
@@ -1661,6 +1662,733 @@ const NeonBrickBreakerGame: React.FC = () => {
 };
 
 /* =========================================================
+   GAME 3: FLAPPY POPCORN (60 FPS Canvas Arcade)
+   ========================================================= */
+interface FlappyPipe {
+  x: number;
+  w: number;
+  gapY: number;
+  gapH: number;
+  passed: boolean;
+  hasRing: boolean;
+  ringY: number;
+  ringCollected: boolean;
+}
+
+const FLAPPY_MILESTONES: Array<{ score: number; text: string }> = [
+  { score: 5, text: "Разогрев пошёл! 🍿" },
+  { score: 10, text: "Оскар за полёт! 🏆" },
+  { score: 20, text: "Кинокритики в шоке! 🎬" },
+  { score: 35, text: "Блокбастер года! 🔥" },
+  { score: 50, text: "Легенда кинозала! 👑" },
+];
+
+const FlappyPopcornGame: React.FC = () => {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  const [status, setStatus] = useState<GameStatus>("idle");
+  const [score, setScore] = useState(0);
+  const [highScore, setHighScore] = useState(() =>
+    loadHighScore(FLAPPY_HIGH_SCORE_KEY)
+  );
+  const [milestoneBanner, setMilestoneBanner] = useState<string | null>(null);
+  const milestoneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const simRef = useRef<{
+    status: GameStatus;
+    birdX: number;
+    birdY: number;
+    birdVy: number;
+    birdR: number;
+    flapPulse: number;
+    pipes: FlappyPipe[];
+    particles: Particle[];
+    popups: ScorePopup[];
+    stars: Array<{ x: number; y: number; r: number; speed: number }>;
+    score: number;
+    highScore: number;
+    shownMilestones: Set<number>;
+    lastFrameMs: number;
+    trailAccum: number;
+  }>({
+    status: "idle",
+    birdX: 156,
+    birdY: BOARD_H / 2,
+    birdVy: 0,
+    birdR: 15,
+    flapPulse: 0,
+    pipes: [],
+    particles: [],
+    popups: [],
+    stars: Array.from({ length: 32 }, () => ({
+      x: Math.random() * BOARD_W,
+      y: Math.random() * BOARD_H,
+      r: 0.8 + Math.random() * 1.4,
+      speed: 14 + Math.random() * 26,
+    })),
+    score: 0,
+    highScore: loadHighScore(FLAPPY_HIGH_SCORE_KEY),
+    shownMilestones: new Set(),
+    lastFrameMs: 0,
+    trailAccum: 0,
+  });
+
+  useEffect(() => {
+    return () => {
+      if (milestoneTimerRef.current) clearTimeout(milestoneTimerRef.current);
+    };
+  }, []);
+
+  const triggerMilestone = useCallback((nextScore: number) => {
+    const s = simRef.current;
+    for (const m of FLAPPY_MILESTONES) {
+      if (nextScore >= m.score && !s.shownMilestones.has(m.score)) {
+        s.shownMilestones.add(m.score);
+        setMilestoneBanner(m.text);
+        if (milestoneTimerRef.current) clearTimeout(milestoneTimerRef.current);
+        milestoneTimerRef.current = setTimeout(
+          () => setMilestoneBanner(null),
+          2200
+        );
+      }
+    }
+  }, []);
+
+  const spawnPipe = useCallback((startX: number, currentScore: number): FlappyPipe => {
+    const gapH = Math.max(122, 156 - Math.min(28, Math.floor(currentScore / 4) * 3));
+    const minTop = 58;
+    const maxTop = BOARD_H - 58 - gapH;
+    const gapY = minTop + Math.random() * Math.max(40, maxTop - minTop);
+    const hasRing = Math.random() < 0.45;
+    const ringOffset = (Math.random() - 0.5) * Math.min(36, gapH * 0.28);
+    return {
+      x: startX,
+      w: 56,
+      gapY,
+      gapH,
+      passed: false,
+      hasRing,
+      ringY: gapY + gapH / 2 + ringOffset,
+      ringCollected: false,
+    };
+  }, []);
+
+  const spawnFlappyBurst = useCallback(
+    (x: number, y: number, colors: string[], count: number) => {
+      for (let i = 0; i < count; i++) {
+        const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.5;
+        const speed = 1.4 + Math.random() * 3.8;
+        simRef.current.particles.push({
+          x,
+          y,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          life: 1,
+          maxLife: 0.7,
+          color: colors[Math.floor(Math.random() * colors.length)],
+          size: 2.4 + Math.random() * 3,
+        });
+      }
+    },
+    []
+  );
+
+  const resetAndStart = useCallback(() => {
+    const s = simRef.current;
+    s.birdY = BOARD_H / 2 - 12;
+    s.birdVy = -300;
+    s.flapPulse = 1;
+    s.pipes = [spawnPipe(BOARD_W + 80, 0), spawnPipe(BOARD_W + 320, 0)];
+    s.particles = [];
+    s.popups = [];
+    s.score = 0;
+    s.shownMilestones = new Set();
+    s.lastFrameMs = performance.now();
+    s.status = "playing";
+
+    setScore(0);
+    setMilestoneBanner(null);
+    setStatus("playing");
+    playUiSound("play");
+  }, [spawnPipe]);
+
+  const flap = useCallback(() => {
+    const s = simRef.current;
+    if (s.status === "idle" || s.status === "gameover") {
+      resetAndStart();
+      return;
+    }
+    if (s.status === "paused") {
+      s.status = "playing";
+      s.lastFrameMs = performance.now();
+      setStatus("playing");
+    }
+    if (s.status !== "playing") return;
+
+    s.birdVy = -315;
+    s.flapPulse = 1;
+    const theme = getThemeColors();
+    spawnFlappyBurst(
+      s.birdX - 10,
+      s.birdY + 6,
+      [theme.accent1, "#FDE68A", "#FFFFFF"],
+      7
+    );
+    playUiSound("play");
+  }, [resetAndStart, spawnFlappyBurst]);
+
+  const togglePause = useCallback(() => {
+    const s = simRef.current;
+    if (s.status === "idle" || s.status === "gameover") {
+      resetAndStart();
+      return;
+    }
+    if (s.status === "playing") {
+      s.status = "paused";
+      setStatus("paused");
+    } else if (s.status === "paused") {
+      s.status = "playing";
+      s.lastFrameMs = performance.now();
+      setStatus("playing");
+    }
+  }, [resetAndStart]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+      if (
+        e.key === " " ||
+        e.key === "ArrowUp" ||
+        e.key === "w" ||
+        e.key === "W" ||
+        e.key === "ц" ||
+        e.key === "Ц"
+      ) {
+        e.preventDefault();
+        flap();
+      } else if (e.key === "p" || e.key === "P" || e.key === "з" || e.key === "З") {
+        e.preventDefault();
+        togglePause();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [flap, togglePause]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    let rafId = 0;
+
+    const addPoints = (pts: number, label: string, color: string, px: number, py: number) => {
+      const s = simRef.current;
+      s.score += pts;
+      setScore(s.score);
+      triggerMilestone(s.score);
+      s.popups.push({ x: px, y: py, text: label, color, life: 1.15 });
+      if (s.score > s.highScore) {
+        s.highScore = s.score;
+        setHighScore(s.score);
+        saveHighScore(FLAPPY_HIGH_SCORE_KEY, s.score);
+      }
+    };
+
+    const drawFilmPipe = (
+      x: number,
+      y: number,
+      w: number,
+      h: number,
+      isTop: boolean,
+      accent1: string
+    ) => {
+      if (h <= 0) return;
+      ctx.save();
+      // Metallic dark film strip body
+      const grad = ctx.createLinearGradient(x, 0, x + w, 0);
+      grad.addColorStop(0, "#141824");
+      grad.addColorStop(0.5, "#1E2436");
+      grad.addColorStop(1, "#11141F");
+      ctx.fillStyle = grad;
+      ctx.fillRect(x, y, w, h);
+
+      ctx.strokeStyle = "rgba(255,255,255,0.12)";
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+
+      // Cinema sprocket holes along left & right edges
+      ctx.fillStyle = "rgba(255,255,255,0.16)";
+      const holeW = 6;
+      const holeH = 9;
+      const step = 18;
+      const startY = isTop ? y + h - 24 : y + 14;
+      if (isTop) {
+        for (let hy = startY; hy > y + 4; hy -= step) {
+          ctx.fillRect(x + 4, hy, holeW, holeH);
+          ctx.fillRect(x + w - 4 - holeW, hy, holeW, holeH);
+        }
+      } else {
+        for (let hy = startY; hy < y + h - 12; hy += step) {
+          ctx.fillRect(x + 4, hy, holeW, holeH);
+          ctx.fillRect(x + w - 4 - holeW, hy, holeW, holeH);
+        }
+      }
+
+      // Glowing theme-accent lip cap
+      const capH = 12;
+      const capY = isTop ? y + h - capH : y;
+      ctx.fillStyle = accent1;
+      ctx.shadowColor = accent1;
+      ctx.shadowBlur = 10;
+      ctx.beginPath();
+      ctx.roundRect(x - 4, capY, w + 8, capH, 4);
+      ctx.fill();
+      ctx.restore();
+    };
+
+    const render = (now: number) => {
+      const s = simRef.current;
+      const theme = getThemeColors();
+      const dt = s.lastFrameMs
+        ? Math.min(0.035, Math.max(0.004, (now - s.lastFrameMs) / 1000))
+        : 0.016;
+      s.lastFrameMs = now;
+
+      // Update background stars
+      for (const st of s.stars) {
+        st.x -= st.speed * dt * (s.status === "playing" ? 1.5 : 0.45);
+        if (st.x < -4) {
+          st.x = BOARD_W + 4;
+          st.y = Math.random() * BOARD_H;
+        }
+      }
+
+      if (s.status === "idle") {
+        s.birdY = BOARD_H / 2 + Math.sin(now * 0.0045) * 10;
+      }
+
+      if (s.status === "playing") {
+        const gravity = 920;
+        const speed = Math.min(270, 175 + s.score * 2.2);
+
+        s.birdVy = Math.min(460, s.birdVy + gravity * dt);
+        s.birdY += s.birdVy * dt;
+        s.flapPulse = Math.max(0, s.flapPulse - dt * 4.5);
+
+        // Glowing particle trail
+        s.trailAccum += dt;
+        if (s.trailAccum >= 0.032) {
+          s.trailAccum = 0;
+          s.particles.push({
+            x: s.birdX - 11,
+            y: s.birdY + (Math.random() - 0.5) * 6,
+            vx: -1.4 - Math.random() * 0.8,
+            vy: (Math.random() - 0.5) * 0.6,
+            life: 0.85,
+            maxLife: 0.85,
+            color: Math.random() < 0.45 ? theme.accent1 : "#FDE68A",
+            size: 2.2 + Math.random() * 2,
+          });
+        }
+
+        // Move pipes & check scoring / collisions
+        let crashed =
+          s.birdY - s.birdR < 0 || s.birdY + s.birdR > BOARD_H;
+
+        for (let i = s.pipes.length - 1; i >= 0; i--) {
+          const p = s.pipes[i];
+          p.x -= speed * dt;
+
+          // Score for passing pipe
+          if (!p.passed && p.x + p.w < s.birdX) {
+            p.passed = true;
+            addPoints(1, "+1", theme.accent1, s.birdX, s.birdY - 22);
+            playUiSound("reaction");
+          }
+
+          // Check golden ticket bonus ring (+5)
+          if (p.hasRing && !p.ringCollected) {
+            const rx = p.x + p.w / 2;
+            const ry = p.ringY;
+            const dx = s.birdX - rx;
+            const dy = s.birdY - ry;
+            if (dx * dx + dy * dy <= (s.birdR + 15) * (s.birdR + 15)) {
+              p.ringCollected = true;
+              addPoints(5, "+5 🎟️", "#F5A623", rx, ry - 12);
+              spawnFlappyBurst(
+                rx,
+                ry,
+                ["#F5A623", "#FDE047", "#FFFFFF", theme.accent1],
+                22
+              );
+              playUiSound("reaction");
+            }
+          }
+
+          // Pipe collision (forgiving 2px inset hitbox)
+          const r = s.birdR - 2;
+          const withinX = s.birdX + r > p.x && s.birdX - r < p.x + p.w;
+          if (withinX) {
+            if (
+              s.birdY - r < p.gapY ||
+              s.birdY + r > p.gapY + p.gapH
+            ) {
+              crashed = true;
+            }
+          }
+
+          if (p.x + p.w < -20) {
+            s.pipes.splice(i, 1);
+          }
+        }
+
+        // Spawn next pipe
+        const rightmost = s.pipes.reduce((mx, p) => Math.max(mx, p.x), 0);
+        if (rightmost < BOARD_W - 220) {
+          s.pipes.push(spawnPipe(BOARD_W + 40, s.score));
+        }
+
+        if (crashed) {
+          s.status = "gameover";
+          setStatus("gameover");
+          spawnFlappyBurst(
+            s.birdX,
+            s.birdY,
+            [theme.accent1, "#F5A623", "#FFFFFF"],
+            30
+          );
+          playUiSound("pause");
+        }
+      }
+
+      // Draw dark cinema sky backdrop
+      ctx.fillStyle = "#0D1017";
+      ctx.fillRect(0, 0, BOARD_W, BOARD_H);
+
+      // Subtle horizon glow
+      const bgGrad = ctx.createRadialGradient(
+        BOARD_W * 0.5,
+        BOARD_H * 0.85,
+        20,
+        BOARD_W * 0.5,
+        BOARD_H * 0.85,
+        340
+      );
+      bgGrad.addColorStop(0, theme.glow);
+      bgGrad.addColorStop(1, "rgba(13, 16, 23, 0)");
+      ctx.save();
+      ctx.globalAlpha = 0.22;
+      ctx.fillStyle = bgGrad;
+      ctx.fillRect(0, 0, BOARD_W, BOARD_H);
+      ctx.restore();
+
+      // Background drifting stars
+      ctx.fillStyle = "rgba(255,255,255,0.45)";
+      for (const st of s.stars) {
+        ctx.beginPath();
+        ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Film-reel pipes & Golden Ticket bonus rings
+      for (const p of s.pipes) {
+        drawFilmPipe(p.x, 0, p.w, p.gapY, true, theme.accent1);
+        drawFilmPipe(
+          p.x,
+          p.gapY + p.gapH,
+          p.w,
+          BOARD_H - (p.gapY + p.gapH),
+          false,
+          theme.accent1
+        );
+
+        if (p.hasRing && !p.ringCollected) {
+          const rx = p.x + p.w / 2;
+          const ry = p.ringY + Math.sin(now * 0.006 + p.x * 0.02) * 5;
+          const pulse = 1 + Math.sin(now * 0.01) * 0.1;
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(rx, ry, 16 * pulse, 0, Math.PI * 2);
+          ctx.strokeStyle = "#F5A623";
+          ctx.lineWidth = 2.6;
+          ctx.shadowColor = "rgba(245,166,35,0.75)";
+          ctx.shadowBlur = 12;
+          ctx.stroke();
+
+          ctx.shadowBlur = 0;
+          ctx.font = '15px "Segoe UI Emoji", "Apple Color Emoji", sans-serif';
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText("🎟️", rx, ry + 1);
+          ctx.restore();
+        }
+      }
+
+      // Particles
+      for (let i = s.particles.length - 1; i >= 0; i--) {
+        const p = s.particles[i];
+        p.x += p.vx;
+        p.y += p.vy;
+        p.vx *= 0.96;
+        p.vy *= 0.96;
+        p.life -= 0.028;
+        if (p.life <= 0) {
+          s.particles.splice(i, 1);
+          continue;
+        }
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, p.life);
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, Math.max(0.6, p.size * p.life), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Cute Glowing Popcorn Kernel Bird
+      {
+        const tilt =
+          s.status === "playing"
+            ? Math.max(-0.48, Math.min(0.85, s.birdVy / 420))
+            : 0;
+        const scalePop = 1 + s.flapPulse * 0.12;
+
+        ctx.save();
+        ctx.translate(s.birdX, s.birdY);
+        ctx.rotate(tilt);
+        ctx.scale(scalePop, 2 - scalePop);
+
+        // Outer aura
+        ctx.shadowColor = theme.glow;
+        ctx.shadowBlur = 18;
+
+        // Fluffy popcorn lobes
+        ctx.fillStyle = "#FFF7DC";
+        ctx.beginPath();
+        ctx.arc(-6, -5, 10, 0, Math.PI * 2);
+        ctx.arc(6, -6, 9.5, 0, Math.PI * 2);
+        ctx.arc(8, 5, 9, 0, Math.PI * 2);
+        ctx.arc(-5, 6, 9.5, 0, Math.PI * 2);
+        ctx.arc(0, 0, 11, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Warm buttery kernel core accent
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = "#F5A623";
+        ctx.beginPath();
+        ctx.arc(-3, 5, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Expressive eyes
+        ctx.fillStyle = "#0B0D12";
+        ctx.beginPath();
+        ctx.arc(5, -2, 2.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#FFFFFF";
+        ctx.beginPath();
+        ctx.arc(6, -2.8, 0.9, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Little rosy cheek
+        ctx.fillStyle = "rgba(255, 107, 129, 0.55)";
+        ctx.beginPath();
+        ctx.ellipse(3, 3, 2.8, 1.6, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.restore();
+      }
+
+      // Score popups
+      for (let i = s.popups.length - 1; i >= 0; i--) {
+        const pop = s.popups[i];
+        pop.y -= 1.05;
+        pop.life -= 0.022;
+        if (pop.life <= 0) {
+          s.popups.splice(i, 1);
+          continue;
+        }
+        ctx.save();
+        ctx.globalAlpha = Math.min(1, pop.life);
+        ctx.font = 'bold 15px "Inter", sans-serif';
+        ctx.textAlign = "center";
+        ctx.fillStyle = pop.color;
+        ctx.fillText(pop.text, pop.x, pop.y);
+        ctx.restore();
+      }
+
+      rafId = requestAnimationFrame(render);
+    };
+
+    rafId = requestAnimationFrame(render);
+    return () => cancelAnimationFrame(rafId);
+  }, [spawnPipe, spawnFlappyBurst, triggerMilestone]);
+
+  return (
+    <>
+      {/* Top Scoreboard Bar */}
+      <div className="w-full glass-card rounded-2xl px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
+        <div className="flex items-center gap-2.5">
+          <div className="w-9 h-9 rounded-xl velvet-gradient flex items-center justify-center shadow-md text-base">
+            🐦
+          </div>
+          <div>
+            <div className="text-sm font-bold text-white leading-tight">
+              Flappy Popcorn
+            </div>
+            <div className="text-[11px] text-zinc-400">
+              🎬 Плёнка +1 · 🎟️ Золотое кольцо +5
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <div className="px-3 py-1.5 rounded-xl bg-[#0F1219] border border-white/[0.07] text-center">
+            <div className="text-[10px] uppercase tracking-wider text-zinc-500">
+              Счёт
+            </div>
+            <div className="text-sm font-mono font-bold text-white">{score}</div>
+          </div>
+
+          <div className="px-3 py-1.5 rounded-xl bg-[#F5A623]/10 border border-[#F5A623]/30 text-center">
+            <div className="text-[10px] uppercase tracking-wider text-[#F5A623] flex items-center gap-1 justify-center">
+              <Trophy className="w-2.5 h-2.5" />
+              <span>Рекорд</span>
+            </div>
+            <div className="text-sm font-mono font-bold text-amber-200">
+              {highScore}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Canvas Stage */}
+      <div className="relative w-full max-w-[600px] rounded-3xl overflow-hidden border border-white/10 shadow-2xl bg-[#0D1017] select-none">
+        <canvas
+          ref={canvasRef}
+          width={BOARD_W}
+          height={BOARD_H}
+          onPointerDown={() => flap()}
+          className="w-full h-auto block cursor-pointer"
+        />
+
+        {/* Funny Russian Milestone Toast Banner */}
+        {milestoneBanner && status === "playing" && (
+          <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 px-4 py-1.5 rounded-full glass-panel glow-border text-xs font-bold text-white shadow-xl animate-fade-slide-up">
+            {milestoneBanner}
+          </div>
+        )}
+
+        {status !== "playing" && (
+          <div className="absolute inset-0 bg-[#0B0D12]/76 backdrop-blur-[3px] flex flex-col items-center justify-center p-6 text-center animate-fade-in">
+            {status === "idle" && (
+              <>
+                <div className="text-4xl mb-2">🐦🍿</div>
+                <h3 className="text-xl font-bold text-white">Flappy Popcorn</h3>
+                <p className="text-xs text-zinc-300 mt-1 max-w-xs">
+                  Кликайте по экрану или жмите Пробел, чтобы пролететь сквозь
+                  киноплёнки и собрать золотые кольца (+5)!
+                </p>
+                <button
+                  type="button"
+                  onClick={resetAndStart}
+                  className="velvet-btn mt-4 px-6 py-2.5 text-sm"
+                >
+                  <Play className="w-4 h-4 fill-current" />
+                  <span>Полетели!</span>
+                </button>
+              </>
+            )}
+
+            {status === "paused" && (
+              <>
+                <h3 className="text-xl font-bold text-white">Пауза</h3>
+                <div className="mt-4 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={togglePause}
+                    className="velvet-btn px-5 py-2.5 text-sm"
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                    <span>Продолжить</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={resetAndStart}
+                    className="glass-btn px-4 py-2.5 text-sm"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    <span>Заново</span>
+                  </button>
+                </div>
+              </>
+            )}
+
+            {status === "gameover" && (
+              <>
+                <div className="text-3xl mb-1">🎬</div>
+                <h3 className="text-xl font-bold text-white">Стоп, снято!</h3>
+                <p className="text-sm text-zinc-300 mt-1">
+                  Итоговый счёт:{" "}
+                  <span className="font-mono font-bold accent-text">{score}</span>
+                </p>
+                <button
+                  type="button"
+                  onClick={resetAndStart}
+                  className="velvet-btn mt-4 px-6 py-2.5 text-sm"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  <span>Дубль два!</span>
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Controls */}
+      <div className="w-full max-w-[600px] flex items-center justify-between gap-4 flex-wrap">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={togglePause}
+            className="glass-btn px-3.5 py-2 text-xs rounded-xl"
+          >
+            {status === "playing" ? (
+              <>
+                <Pause className="w-3.5 h-3.5" />
+                <span>Пауза (P)</span>
+              </>
+            ) : (
+              <>
+                <Play className="w-3.5 h-3.5" />
+                <span>{status === "paused" ? "Продолжить" : "Старт"}</span>
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={resetAndStart}
+            className="glass-btn px-3 py-2 text-xs rounded-xl"
+            title="Начать заново"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <span className="text-[11px] text-zinc-400">
+          Клик мышью или Пробел / ↑ — взмах
+        </span>
+      </div>
+    </>
+  );
+};
+
+/* =========================================================
    MINI-GAME WRAPPER WITH TOP GAME SWITCHER
    ========================================================= */
 interface MiniGameProps {
@@ -1676,8 +2404,8 @@ export const MiniGame: React.FC<MiniGameProps> = ({ compact = false }) => {
         compact ? "w-full" : "max-w-3xl mx-auto animate-fade-slide-up"
       }`}
     >
-      {/* Sleek Game Switcher */}
-      <div className="inline-flex items-center p-1 rounded-2xl bg-[#0F1219] border border-white/[0.08] gap-1">
+      {/* Sleek 3-Tab Game Switcher */}
+      <div className="inline-flex items-center p-1 rounded-2xl bg-[#0F1219] border border-white/[0.08] gap-1 flex-wrap justify-center">
         <button
           type="button"
           onClick={() => setGameMode("snake")}
@@ -1700,9 +2428,26 @@ export const MiniGame: React.FC<MiniGameProps> = ({ compact = false }) => {
         >
           🧱 Кино-Арканоид
         </button>
+        <button
+          type="button"
+          onClick={() => setGameMode("flappy")}
+          className={`px-4 py-2 rounded-xl text-xs font-semibold transition-all duration-150 ${
+            gameMode === "flappy"
+              ? "accent-pill-active"
+              : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]"
+          }`}
+        >
+          🐦 Flappy Popcorn
+        </button>
       </div>
 
-      {gameMode === "snake" ? <PopcornRushGame /> : <NeonBrickBreakerGame />}
+      {gameMode === "snake" ? (
+        <PopcornRushGame />
+      ) : gameMode === "arkanoid" ? (
+        <NeonBrickBreakerGame />
+      ) : (
+        <FlappyPopcornGame />
+      )}
     </div>
   );
 };

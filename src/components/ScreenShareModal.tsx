@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { MonitorUp, Volume2, VolumeX, X, Sparkles, Gauge, Tv } from "lucide-react";
+import { MonitorUp, Volume2, VolumeX, X, Sparkles, Gauge, Tv, Film } from "lucide-react";
 import type { ScreenShareOptions } from "../types/protocol";
 
 interface ScreenShareModalProps {
@@ -40,7 +40,27 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
       if (e.key === "Escape" && !starting) onClose();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    const handleBrowserMoviePreset = async () => {
+    setResId("1080p");
+    setFps(60);
+    setBitrateKbps(10000);
+    setIncludeAudio(true);
+    setStarting(true);
+    try {
+      await onStart({
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        maxBitrateKbps: 10000,
+        includeAudio: true,
+      });
+      onClose();
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  return () => window.removeEventListener("keydown", onKey);
   }, [open, starting, onClose]);
 
   if (!open) return null;
@@ -55,6 +75,26 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
         fps,
         maxBitrateKbps: bitrateKbps,
         includeAudio,
+      });
+      onClose();
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const handleBrowserMoviePreset = async () => {
+    setResId("1080p");
+    setFps(60);
+    setBitrateKbps(10000);
+    setIncludeAudio(true);
+    setStarting(true);
+    try {
+      await onStart({
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        maxBitrateKbps: 10000,
+        includeAudio: true,
       });
       onClose();
     } finally {
@@ -97,6 +137,33 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
         </div>
 
         <div className="mt-5 space-y-5">
+          {/* 1-Click Browser Movie Stream Preset Banner */}
+          <button
+            type="button"
+            disabled={starting}
+            onClick={() => void handleBrowserMoviePreset()}
+            className="w-full text-left rounded-2xl p-3.5 border transition-all duration-150 glow-border bg-white/[0.05] hover:bg-white/[0.09] active:scale-[0.98] disabled:opacity-50"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl velvet-gradient flex items-center justify-center shrink-0 shadow-md mt-0.5">
+                  <Film className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white leading-snug">
+                    🎬 Смотрим фильм из браузера (1080p · 60 FPS · 10 Мбит/с · Звук ВКЛ)
+                  </div>
+                  <p className="text-[11px] text-zinc-300/90 mt-1 leading-relaxed">
+                    Откройте фильм в Chrome/Edge (Zona, LordFilm и др.), выберите вкладку или весь экран и отметьте галочку звука
+                  </p>
+                </div>
+              </div>
+              <span className="px-2.5 py-1 rounded-xl text-[10px] font-bold velvet-gradient shrink-0">
+                1 клик
+              </span>
+            </div>
+          </button>
+
           {/* Resolution */}
           <div>
             <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-300 mb-2.5">
@@ -106,7 +173,27 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
             <div className="grid grid-cols-2 gap-2.5">
               {RESOLUTIONS.map((r) => {
                 const active = r.id === resId;
-                return (
+                const handleBrowserMoviePreset = async () => {
+    setResId("1080p");
+    setFps(60);
+    setBitrateKbps(10000);
+    setIncludeAudio(true);
+    setStarting(true);
+    try {
+      await onStart({
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        maxBitrateKbps: 10000,
+        includeAudio: true,
+      });
+      onClose();
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  return (
                   <button
                     key={r.id}
                     type="button"
@@ -138,7 +225,27 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
             <div className="grid grid-cols-3 gap-2">
               {FPS_OPTIONS.map((value) => {
                 const active = value === fps;
-                return (
+                const handleBrowserMoviePreset = async () => {
+    setResId("1080p");
+    setFps(60);
+    setBitrateKbps(10000);
+    setIncludeAudio(true);
+    setStarting(true);
+    try {
+      await onStart({
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        maxBitrateKbps: 10000,
+        includeAudio: true,
+      });
+      onClose();
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  return (
                   <button
                     key={value}
                     type="button"
@@ -165,7 +272,27 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
             <div className="grid grid-cols-3 gap-2">
               {BITRATE_OPTIONS.map((b) => {
                 const active = b.kbps === bitrateKbps;
-                return (
+                const handleBrowserMoviePreset = async () => {
+    setResId("1080p");
+    setFps(60);
+    setBitrateKbps(10000);
+    setIncludeAudio(true);
+    setStarting(true);
+    try {
+      await onStart({
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        maxBitrateKbps: 10000,
+        includeAudio: true,
+      });
+      onClose();
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  return (
                   <button
                     key={b.kbps}
                     type="button"

@@ -24,6 +24,7 @@ import {
   MessageCircle,
   Mic,
   MicOff,
+  MousePointerClick,
   Music,
   Palette,
   Play,
@@ -36,6 +37,7 @@ import {
   Trash2,
   Users,
   Volume2,
+  Wand2,
   Wifi,
 } from "lucide-react";
 import { useRoomStore } from "../store/roomStore";
@@ -65,6 +67,9 @@ import {
 } from "./AuthScreen";
 import { MiniGame } from "./MiniGame";
 import { FriendsPanel } from "./FriendsPanel";
+import { AvatarCropModal } from "./AvatarCropModal";
+import type { BackgroundStyle } from "./AnimatedBackground";
+import type { PetType } from "./DesktopPet";
 
 const logoUrl = new URL("../assets/velvetsync-logo.png", import.meta.url).href;
 const cinemaBgUrl = new URL("../assets/cinema-bg.png", import.meta.url).href;
@@ -144,6 +149,61 @@ const THEME_OPTIONS: Array<{
     c1: "#EC4899",
     c2: "#E11D48",
   },
+];
+
+const BACKGROUND_OPTIONS: Array<{
+  id: BackgroundStyle;
+  name: string;
+  subtitle: string;
+  preview: string;
+}> = [
+  {
+    id: "carbon",
+    name: "Carbon Studio",
+    subtitle: "Матовая виньетка",
+    preview:
+      "radial-gradient(circle at 30% 20%, rgba(255,255,255,0.12), #0B0D12 75%)",
+  },
+  {
+    id: "starfield",
+    name: "Starfield",
+    subtitle: "Звёздный параллакс",
+    preview:
+      "radial-gradient(circle at 22% 30%, #FFFFFF 1px, transparent 2px), radial-gradient(circle at 72% 40%, #38BDF8 1.5px, transparent 2.5px), radial-gradient(circle at 48% 72%, #FFFFFF 1px, transparent 2px), linear-gradient(135deg, #090C15 0%, #121728 100%)",
+  },
+  {
+    id: "aurora",
+    name: "Aurora",
+    subtitle: "Северное сияние",
+    preview:
+      "linear-gradient(135deg, rgba(124,92,255,0.55) 0%, rgba(56,189,248,0.45) 55%, #0B0D12 100%)",
+  },
+  {
+    id: "synth-grid",
+    name: "Synth Grid",
+    subtitle: "Кибер-перспектива",
+    preview:
+      "linear-gradient(transparent 45%, rgba(124,92,255,0.35) 100%), repeating-linear-gradient(90deg, rgba(255,255,255,0.12) 0 1px, transparent 1px 10px), #0B0D12",
+  },
+  {
+    id: "cinema-bokeh",
+    name: "Cinema Bokeh",
+    subtitle: "Огни кинотеатра",
+    preview:
+      "radial-gradient(circle at 28% 35%, rgba(245,166,35,0.6) 0%, transparent 45%), radial-gradient(circle at 75% 68%, rgba(255,77,77,0.5) 0%, transparent 50%), #0E1018",
+  },
+];
+
+const PET_OPTIONS: Array<{
+  id: PetType;
+  emoji: string;
+  name: string;
+}> = [
+  { id: "none", emoji: "🚫", name: "Без питомца" },
+  { id: "cat", emoji: "🐱", name: "Кибер-Кот" },
+  { id: "fox", emoji: "🦊", name: "Лисичка" },
+  { id: "bot", emoji: "🤖", name: "Бот HABEICM" },
+  { id: "slime", emoji: "👾", name: "Кино-Слайм" },
 ];
 
 const STATUS_SUGGESTIONS = [
@@ -346,36 +406,6 @@ function filterMenuAudioDevices(
   return result;
 }
 
-function compressAvatarToDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => reject(new Error("Неподдерживаемый формат изображения"));
-      img.onload = () => {
-        const size = 160;
-        const canvas = document.createElement("canvas");
-        canvas.width = size;
-        canvas.height = size;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-          reject(new Error("Canvas недоступен"));
-          return;
-        }
-        const side = Math.min(img.width, img.height);
-        const sx = (img.width - side) / 2;
-        const sy = (img.height - side) / 2;
-        ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
-        const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
-        resolve(dataUrl);
-      };
-      img.src = String(reader.result);
-    };
-    reader.readAsDataURL(file);
-  });
-}
-
 interface MainMenuProps {
   session: AuthSession;
   onLogout: () => void;
@@ -415,6 +445,33 @@ export const MainMenu: React.FC<MainMenuProps> = ({
     (s) =>
       (s as typeof s & { setPushToTalkEnabled?: (b: boolean) => void })
         .setPushToTalkEnabled
+  );
+  const backgroundStyle = useSettingsStore(
+    (s) =>
+      ((s as typeof s & { backgroundStyle?: BackgroundStyle })
+        .backgroundStyle ?? "carbon") as BackgroundStyle
+  );
+  const setBackgroundStyle = useSettingsStore(
+    (s) =>
+      (s as typeof s & { setBackgroundStyle?: (b: BackgroundStyle) => void })
+        .setBackgroundStyle
+  );
+  const petType = useSettingsStore(
+    (s) =>
+      ((s as typeof s & { petType?: PetType }).petType ?? "none") as PetType
+  );
+  const setPetType = useSettingsStore(
+    (s) =>
+      (s as typeof s & { setPetType?: (p: PetType) => void }).setPetType
+  );
+  const clickFxEnabled = useSettingsStore(
+    (s) =>
+      (s as typeof s & { clickFxEnabled?: boolean }).clickFxEnabled ?? true
+  );
+  const setClickFxEnabled = useSettingsStore(
+    (s) =>
+      (s as typeof s & { setClickFxEnabled?: (b: boolean) => void })
+        .setClickFxEnabled
   );
 
   const { connect } = useRoomSocket();
@@ -457,6 +514,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const [editName, setEditName] = useState(session.user.display_name);
   const [editStatus, setEditStatus] = useState(session.user.status_text || "");
   const [savingProfile, setSavingProfile] = useState(false);
+  const [cropFile, setCropFile] = useState<File | null>(null);
   const avatarFileInputRef = useRef<HTMLInputElement>(null);
 
   // Audio Devices & Mic/Speaker Self-Test state (in «Профиль и Сервер» tab)
@@ -995,20 +1053,13 @@ export const MainMenu: React.FC<MainMenuProps> = ({
     }
   };
 
-  const handleAvatarFileChange = async (
+  const handleAvatarFileChange = (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    try {
-      const dataUrl = await compressAvatarToDataUrl(file);
-      await persistProfilePatch({ avatar_url: dataUrl });
-      pushToast("Фото профиля обновлено!", "success");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Ошибка обработки фото";
-      pushToast(msg, "error");
-    }
+    setCropFile(file);
   };
 
   const avatarGradient =
@@ -1268,7 +1319,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 <div>
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium accent-pill mb-2.5">
                     <Sparkles className="w-3 h-3" />
-                    <span>VelvetSync v0.9.0 · Cinema Pro Edition</span>
+                    <span>VelvetSync v1.0.0 · Ultimate Edition</span>
                   </div>
                   <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
                     Привет, {session.user.display_name}!
@@ -2032,7 +2083,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     ref={avatarFileInputRef}
                     type="file"
                     accept="image/*"
-                    onChange={(e) => void handleAvatarFileChange(e)}
+                    onChange={handleAvatarFileChange}
                     className="hidden"
                   />
 
@@ -2434,6 +2485,137 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               </div>
             </div>
 
+            {/* Customization Card: Animated Backgrounds, Desktop Pet & Click FX */}
+            <div className="glass-card rounded-3xl p-5 space-y-5">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl accent-pill flex items-center justify-center shrink-0">
+                  <Wand2 className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-white">
+                    Кастомизация: Фон, Питомец и Эффекты
+                  </h3>
+                  <p className="text-[11px] text-zinc-400">
+                    Живые фоны, интерактивный питомец в углу экрана и тактильный отклик кликов
+                  </p>
+                </div>
+              </div>
+
+              {/* 5 Animated Background Swatches */}
+              <div className="space-y-2.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Анимированный фон
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                  {BACKGROUND_OPTIONS.map((bg) => {
+                    const active = backgroundStyle === bg.id;
+                    return (
+                      <button
+                        key={bg.id}
+                        type="button"
+                        onClick={() => {
+                          setBackgroundStyle?.(bg.id);
+                          pushToast(`Фон «${bg.name}» активирован`, "success");
+                        }}
+                        className={`group rounded-2xl p-2.5 text-left border transition-all duration-150 active:scale-[0.97] ${
+                          active
+                            ? "glow-border bg-white/[0.08]"
+                            : "bg-[#0F1219] border-white/[0.08] hover:border-white/20 hover:bg-white/[0.04]"
+                        }`}
+                      >
+                        <div className="relative h-11 rounded-xl overflow-hidden border border-white/15 mb-2">
+                          <div
+                            className="w-full h-full"
+                            style={{ background: bg.preview }}
+                          />
+                          {active && (
+                            <span className="absolute top-1.5 right-1.5 w-4 h-4 rounded-full velvet-gradient flex items-center justify-center shadow">
+                              <Check className="w-2.5 h-2.5" />
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs font-bold text-white leading-tight truncate">
+                          {bg.name}
+                        </div>
+                        <div className="text-[10px] text-zinc-400 mt-0.5 truncate">
+                          {bg.subtitle}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 5 Interactive Desktop Pet Buttons */}
+              <div className="space-y-2.5 pt-3 border-t border-white/[0.07]">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Интерактивный питомец
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                  {PET_OPTIONS.map((pet) => {
+                    const active = petType === pet.id;
+                    return (
+                      <button
+                        key={pet.id}
+                        type="button"
+                        onClick={() => {
+                          setPetType?.(pet.id);
+                          pushToast(
+                            pet.id === "none"
+                              ? "Питомец скрыт"
+                              : `Питомец «${pet.name}» появился внизу слева!`,
+                            "info"
+                          );
+                        }}
+                        className={`rounded-2xl px-3 py-2.5 border text-center transition-all duration-150 active:scale-[0.97] ${
+                          active
+                            ? "accent-pill-active"
+                            : "bg-[#0F1219] border-white/[0.08] text-zinc-300 hover:bg-white/[0.05] hover:border-white/15"
+                        }`}
+                      >
+                        <div className="text-lg leading-none mb-1">{pet.emoji}</div>
+                        <div className="text-[11px] font-semibold truncate">
+                          {pet.name}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Tactile Click FX Toggle */}
+              <div className="pt-3 border-t border-white/[0.07]">
+                <button
+                  type="button"
+                  onClick={() => setClickFxEnabled?.(!clickFxEnabled)}
+                  className="w-full rounded-2xl p-3.5 bg-[#0F1219] border border-white/[0.07] hover:border-white/15 flex items-center justify-between gap-3 text-left transition-all active:scale-[0.99]"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <MousePointerClick className="w-4 h-4 accent-text shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-zinc-100">
+                        Эффект клика
+                      </div>
+                      <div className="text-[11px] text-zinc-400">
+                        Мягкое неоновое кольцо отклика в точке нажатия мыши
+                      </div>
+                    </div>
+                  </div>
+                  <div
+                    className={`w-10 h-5 rounded-full p-0.5 transition-colors shrink-0 ${
+                      clickFxEnabled ? "bg-[#22C55E]" : "bg-white/15"
+                    }`}
+                  >
+                    <div
+                      className={`w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                        clickFxEnabled ? "translate-x-5" : "translate-x-0"
+                      }`}
+                    />
+                  </div>
+                </button>
+              </div>
+            </div>
+
             {/* Personal Movie Ratings Card */}
             <div className="glass-card rounded-3xl p-5 space-y-3.5">
               <div className="flex items-center justify-between gap-2">
@@ -2648,7 +2830,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   <div className="text-sm font-semibold text-white flex items-center gap-2">
                     <span>Обновления приложения</span>
                     <span className="px-2 py-0.5 rounded-lg text-[11px] font-mono bg-[#0F1219] border border-white/[0.08] text-zinc-300">
-                      v{updateInfo?.current_version || "0.9.0"}
+                      v{updateInfo?.current_version || "1.0.0"}
                     </span>
                   </div>
                   <div className="text-xs text-zinc-400 mt-0.5">
@@ -2757,6 +2939,17 @@ export const MainMenu: React.FC<MainMenuProps> = ({
           </div>
         )}
       </main>
+
+      {/* Interactive Avatar Crop / Zoom / Rotate Modal */}
+      <AvatarCropModal
+        open={Boolean(cropFile)}
+        file={cropFile}
+        onClose={() => setCropFile(null)}
+        onConfirm={async (dataUrl) => {
+          await persistProfilePatch({ avatar_url: dataUrl });
+          pushToast("Фото профиля обновлено!", "success");
+        }}
+      />
     </div>
   );
 };

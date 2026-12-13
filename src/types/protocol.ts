@@ -382,3 +382,12 @@ export interface BookmarkItem {
   kind: "video" | "music";
   addedAt: number;
 }
+
+export type BackgroundStyle =
+  | "carbon"
+  | "starfield"
+  | "aurora"
+  | "synth-grid"
+  | "cinema-bokeh";
+
+export type PetType = "none" | "cat" | "fox" | "bot" | "slime";

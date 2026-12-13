@@ -104,25 +104,10 @@
 }
 
 @layer components {
-  /* Obsidian Glass studio backdrop: dynamic theme glow + architectural micro-grid */
+  /* Obsidian Glass studio backdrop: transparent layer so AnimatedBackground shines through */
   .studio-backdrop {
-    background-color: #0b0d12;
-    background-image:
-      radial-gradient(
-        ellipse 80% 52% at 50% -14%,
-        var(--accent-soft) 0%,
-        rgba(18, 21, 30, 0.12) 48%,
-        transparent 76%
-      ),
-      radial-gradient(
-        ellipse 55% 40% at 88% 108%,
-        rgba(255, 255, 255, 0.025) 0%,
-        transparent 70%
-      ),
-      linear-gradient(rgba(255, 255, 255, 0.017) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(255, 255, 255, 0.017) 1px, transparent 1px);
-    background-size: 100% 100%, 100% 100%, 44px 44px, 44px 44px;
-    transition: background-image 0.35s ease;
+    background-color: transparent;
+    transition: opacity 0.35s ease;
   }
 
   .glass-panel {
@@ -223,10 +208,15 @@
   }
 
   .velvet-btn:hover {
+    transform: translateY(-1px);
     filter: brightness(1.07);
-    box-shadow: 0 12px 30px -6px var(--accent-glow),
+    box-shadow: 0 14px 32px -6px var(--accent-glow),
       0 0 0 1px var(--accent-border),
       inset 0 1px 0 rgba(255, 255, 255, 0.34);
+  }
+
+  .velvet-btn:active {
+    transform: translateY(0) scale(0.97);
   }
 
   .velvet-btn:focus-visible {
@@ -235,16 +225,21 @@
   }
 
   .glass-btn {
-    @apply inline-flex items-center justify-center gap-2 rounded-2xl px-3.5 py-2 text-sm font-medium text-zinc-200 transition-all duration-150 active:scale-[0.98] disabled:opacity-40 disabled:pointer-events-none;
+    @apply inline-flex items-center justify-center gap-2 rounded-2xl px-3.5 py-2 text-sm font-medium text-zinc-200 transition-all duration-150 active:scale-[0.97] disabled:opacity-40 disabled:pointer-events-none;
     background: rgba(255, 255, 255, 0.05);
     border: 1px solid rgba(255, 255, 255, 0.085);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
   }
 
   .glass-btn:hover {
+    transform: translateY(-1px);
     background: rgba(255, 255, 255, 0.1);
     border-color: rgba(255, 255, 255, 0.16);
     color: #ffffff;
+  }
+
+  .glass-btn:active {
+    transform: translateY(0) scale(0.97);
   }
 
   .glass-btn:focus-visible {
@@ -506,4 +501,276 @@ input[type="range"].velvet-slider::-moz-range-thumb {
 
 .animate-splash-bar {
   animation: splash-bar 0.78s cubic-bezier(0.22, 1, 0.36, 1) 0.18s both;
+}
+
+/* =========================================================
+   VelvetSync v1.0.0 Ultimate Edition — Click FX, Backgrounds & Pets
+   ========================================================= */
+
+@keyframes click-fx-expand {
+  0% {
+    opacity: 0.75;
+    transform: translate(-50%, -50%) scale(0.25);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1.65);
+  }
+}
+
+.click-fx-ring {
+  position: fixed;
+  width: 34px;
+  height: 34px;
+  border-radius: 9999px;
+  border: 2px solid var(--accent-1);
+  box-shadow: 0 0 14px var(--accent-glow), inset 0 0 8px var(--accent-soft);
+  pointer-events: none;
+  z-index: 9999;
+  animation: click-fx-expand 380ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Animated Background: Aurora */
+@keyframes aurora-drift-a {
+  0%,
+  100% {
+    transform: translate3d(-12%, -8%, 0) rotate(-6deg) scale(1);
+  }
+  50% {
+    transform: translate3d(14%, 6%, 0) rotate(5deg) scale(1.12);
+  }
+}
+
+@keyframes aurora-drift-b {
+  0%,
+  100% {
+    transform: translate3d(10%, 8%, 0) rotate(8deg) scale(1.05);
+  }
+  50% {
+    transform: translate3d(-14%, -6%, 0) rotate(-4deg) scale(0.95);
+  }
+}
+
+.aurora-ribbon {
+  position: absolute;
+  filter: blur(78px);
+  opacity: 0.24;
+  will-change: transform;
+}
+
+.aurora-ribbon-1 {
+  width: 78vw;
+  height: 46vh;
+  top: -12vh;
+  left: -10vw;
+  animation: aurora-drift-a 16s ease-in-out infinite;
+}
+
+.aurora-ribbon-2 {
+  width: 72vw;
+  height: 44vh;
+  top: 18vh;
+  right: -12vw;
+  animation: aurora-drift-b 20s ease-in-out infinite;
+}
+
+.aurora-ribbon-3 {
+  width: 66vw;
+  height: 38vh;
+  bottom: -14vh;
+  left: 16vw;
+  opacity: 0.16;
+  animation: aurora-drift-a 24s ease-in-out infinite reverse;
+}
+
+/* Animated Background: Synth Grid */
+@keyframes synth-grid-scroll {
+  0% {
+    background-position: 0 0;
+  }
+  100% {
+    background-position: 0 56px;
+  }
+}
+
+.synth-grid-wrapper {
+  position: absolute;
+  inset: 0;
+  perspective: 420px;
+  overflow: hidden;
+}
+
+.synth-grid-plane {
+  position: absolute;
+  left: -30%;
+  right: -30%;
+  top: 42%;
+  bottom: -45%;
+  transform: rotateX(66deg);
+  transform-origin: center top;
+  background-image:
+    linear-gradient(to right, var(--accent-border) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--accent-border) 1px, transparent 1px);
+  background-size: 56px 56px;
+  opacity: 0.22;
+  animation: synth-grid-scroll 3.6s linear infinite;
+}
+
+/* Animated Background: Cinema Bokeh */
+@keyframes bokeh-float {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: translate3d(26px, -30px, 0) scale(1.14);
+    opacity: 0.85;
+  }
+}
+
+.bokeh-orb {
+  position: absolute;
+  border-radius: 9999px;
+  filter: blur(42px);
+  will-change: transform, opacity;
+}
+
+.bokeh-orb-1 {
+  width: 340px;
+  height: 340px;
+  top: 8%;
+  left: 10%;
+  animation: bokeh-float 15s ease-in-out infinite;
+}
+
+.bokeh-orb-2 {
+  width: 420px;
+  height: 420px;
+  bottom: 4%;
+  right: 8%;
+  animation: bokeh-float 19s ease-in-out infinite reverse;
+}
+
+.bokeh-orb-3 {
+  width: 260px;
+  height: 260px;
+  top: 46%;
+  left: 55%;
+  animation: bokeh-float 13s ease-in-out 2s infinite;
+}
+
+.bokeh-orb-4 {
+  width: 300px;
+  height: 300px;
+  bottom: 18%;
+  left: 22%;
+  animation: bokeh-float 17s ease-in-out 4s infinite reverse;
+}
+
+/* Desktop Pet Animations */
+@keyframes pet-idle-bob {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+@keyframes pet-hop-anim {
+  0% {
+    transform: translateY(0) scale(1, 1);
+  }
+  25% {
+    transform: translateY(2px) scale(1.08, 0.9);
+  }
+  55% {
+    transform: translateY(-16px) scale(0.95, 1.08);
+  }
+  80% {
+    transform: translateY(2px) scale(1.05, 0.94);
+  }
+  100% {
+    transform: translateY(0) scale(1, 1);
+  }
+}
+
+@keyframes pet-squish-anim {
+  0% {
+    transform: scale(1, 1);
+  }
+  30% {
+    transform: scale(1.24, 0.74);
+  }
+  60% {
+    transform: scale(0.86, 1.18) translateY(-10px);
+  }
+  82% {
+    transform: scale(1.08, 0.92);
+  }
+  100% {
+    transform: scale(1, 1);
+  }
+}
+
+@keyframes pet-tail-anim {
+  0%,
+  100% {
+    transform: rotate(-7deg);
+  }
+  50% {
+    transform: rotate(10deg);
+  }
+}
+
+@keyframes pet-blink-anim {
+  0%,
+  92%,
+  100% {
+    transform: scaleY(1);
+  }
+  96% {
+    transform: scaleY(0.12);
+  }
+}
+
+@keyframes pet-heart-float {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 6px) scale(0.6);
+  }
+  25% {
+    opacity: 1;
+    transform: translate(-50%, -10px) scale(1.1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -44px) scale(0.85);
+  }
+}
+
+.pet-anim-idle {
+  animation: pet-idle-bob 2.8s ease-in-out infinite;
+}
+
+.pet-anim-hop {
+  animation: pet-hop-anim 0.58s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pet-anim-squish {
+  animation: pet-squish-anim 0.6s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pet-tail-wag {
+  animation: pet-tail-anim 1.9s ease-in-out infinite;
+}
+
+.pet-blink {
+  animation: pet-blink-anim 4.2s ease-in-out infinite;
+}
+
+.pet-heart-rise {
+  animation: pet-heart-float 0.92s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }

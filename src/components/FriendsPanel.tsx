@@ -59,6 +59,73 @@ interface FriendsPanelProps {
 }
 
 const DM_QUICK_EMOJIS = ["👋", "🔥", "😂", "🍿", "🎧", "❤️", "👀", "⚡"];
+const SOCIAL_CACHE_KEY = "velvetsync_social_cache_v1";
+
+interface UserSocialCache {
+  friends: FriendItem[];
+  messagesByFriend: Record<string, DmMessage[]>;
+  updatedAt: number;
+}
+
+function readSocialCache(username: string): UserSocialCache {
+  const key = username.trim().toLowerCase();
+  const empty: UserSocialCache = {
+    friends: [],
+    messagesByFriend: {},
+    updatedAt: 0,
+  };
+  if (!key) return empty;
+  try {
+    const raw = localStorage.getItem(SOCIAL_CACHE_KEY);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Record<string, UserSocialCache>;
+    const entry = parsed?.[key];
+    if (!entry || typeof entry !== "object") return empty;
+    return {
+      friends: Array.isArray(entry.friends) ? entry.friends : [],
+      messagesByFriend:
+        entry.messagesByFriend && typeof entry.messagesByFriend === "object"
+          ? entry.messagesByFriend
+          : {},
+      updatedAt: Number(entry.updatedAt) || 0,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function writeSocialCache(username: string, cache: UserSocialCache): void {
+  const key = username.trim().toLowerCase();
+  if (!key) return;
+  try {
+    const raw = localStorage.getItem(SOCIAL_CACHE_KEY);
+    const all =
+      raw && typeof JSON.parse(raw) === "object"
+        ? (JSON.parse(raw) as Record<string, UserSocialCache>)
+        : {};
+    all[key] = {
+      friends: cache.friends,
+      messagesByFriend: cache.messagesByFriend,
+      updatedAt: Date.now(),
+    };
+    localStorage.setItem(SOCIAL_CACHE_KEY, JSON.stringify(all));
+  } catch {
+    // Ignore quota / storage errors
+  }
+}
+
+function mergeDmLists(local: DmMessage[], remote: DmMessage[]): DmMessage[] {
+  const byId = new Map<string, DmMessage>();
+  for (const m of local) {
+    if (m && m.id) byId.set(m.id, m);
+  }
+  for (const m of remote) {
+    if (m && m.id) byId.set(m.id, m);
+  }
+  return Array.from(byId.values()).sort(
+    (a, b) => (a.timestamp_ms || 0) - (b.timestamp_ms || 0)
+  );
+}
 
 function formatClock(ts: number): string {
   try {
@@ -84,7 +151,18 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
 }) => {
   const pushToast = useRoomStore((s) => s.pushToast);
 
-  const [friends, setFriends] = useState<FriendItem[]>([]);
+  const currentUsername = session.user.username;
+  const initialCacheRef = useRef<UserSocialCache | null>(null);
+  if (!initialCacheRef.current) {
+    initialCacheRef.current = readSocialCache(currentUsername);
+  }
+
+  const [friends, setFriends] = useState<FriendItem[]>(
+    () => initialCacheRef.current?.friends ?? []
+  );
+  const [messagesByFriend, setMessagesByFriend] = useState<
+    Record<string, DmMessage[]>
+  >(() => initialCacheRef.current?.messagesByFriend ?? {});
   const [incoming, setIncoming] = useState<FriendRequestItem[]>([]);
   const [loadingFriends, setLoadingFriends] = useState(false);
 
@@ -101,6 +179,20 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
 
   const dmEndRef = useRef<HTMLDivElement>(null);
   const prevMsgCountRef = useRef(0);
+  const messagesByFriendRef = useRef(messagesByFriend);
+  messagesByFriendRef.current = messagesByFriend;
+  const friendsRef = useRef(friends);
+  friendsRef.current = friends;
+  const syncedOriginRef = useRef<string | null>(null);
+
+  // Persist friends & messagesByFriend to localStorage whenever they update
+  useEffect(() => {
+    writeSocialCache(currentUsername, {
+      friends,
+      messagesByFriend,
+      updatedAt: Date.now(),
+    });
+  }, [currentUsername, friends, messagesByFriend]);
 
   const origin = wsToHttpOrigin(serverWsUrl);
   const authHeaders = {
@@ -126,7 +218,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
         setIncoming(nextIncoming);
         onIncomingCountChange?.(nextIncoming.length);
       } catch {
-        // Server might be offline
+        // Server might be offline — keep cached friends visible
       } finally {
         if (!silent) setLoadingFriends(false);
       }
@@ -134,11 +226,63 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     [origin, session.token, onIncomingCountChange]
   );
 
+  // Auto-sync cached friends & DM history to server on mount / reconnect (survives Render restarts!)
   useEffect(() => {
-    void fetchFriends(false);
+    let active = true;
+    const syncKey = `${currentUsername.toLowerCase()}@${origin}`;
+
+    const runSyncAndFetch = async () => {
+      if (syncedOriginRef.current !== syncKey && session.token) {
+        const cachedFriends = friendsRef.current;
+        const cachedMsgsMap = messagesByFriendRef.current;
+        const cachedFriendUsernames = cachedFriends.map((f) => f.username);
+        const allCachedMessages: DmMessage[] = [];
+        const seenIds = new Set<string>();
+        for (const list of Object.values(cachedMsgsMap)) {
+          for (const msg of list) {
+            if (msg && msg.id && !seenIds.has(msg.id)) {
+              seenIds.add(msg.id);
+              allCachedMessages.push(msg);
+            }
+          }
+        }
+
+        if (cachedFriendUsernames.length > 0 || allCachedMessages.length > 0) {
+          try {
+            const res = await fetch(`${origin}/api/social/sync`, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${session.token}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                friends: cachedFriendUsernames,
+                messages: allCachedMessages,
+              }),
+            });
+            if (res.ok) {
+              syncedOriginRef.current = syncKey;
+            }
+          } catch {
+            // Will retry on next mount / reconnect
+          }
+        } else {
+          syncedOriginRef.current = syncKey;
+        }
+      }
+
+      if (active) {
+        void fetchFriends(friendsRef.current.length > 0);
+      }
+    };
+
+    void runSyncAndFetch();
     const timer = setInterval(() => void fetchFriends(true), 8000);
-    return () => clearInterval(timer);
-  }, [fetchFriends]);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [currentUsername, origin, session.token, fetchFriends]);
 
   const selectedFriend =
     friends.find((f) => f.username === selectedUsername) ?? null;
@@ -156,10 +300,19 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
         if (!res.ok) return;
         const data = (await res.json()) as DmMessage[];
         if (Array.isArray(data)) {
-          setMessages(data);
+          const key = username.toLowerCase();
+          setMessagesByFriend((prev) => {
+            const existing = prev[key] ?? [];
+            const merged =
+              data.length > 0 ? mergeDmLists(existing, data) : existing;
+            return { ...prev, [key]: merged };
+          });
+          setMessages((prev) =>
+            data.length > 0 ? mergeDmLists(prev, data) : prev
+          );
         }
       } catch {
-        // Ignore transient network errors
+        // Ignore transient network errors — cached messages remain visible
       } finally {
         if (!silent) setLoadingDm(false);
       }
@@ -167,14 +320,17 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     [origin, session.token]
   );
 
-  // Poll DM messages every 3 seconds when a friend is selected
+  // Hydrate cached DMs instantly on friend select, then poll every 3 seconds
   useEffect(() => {
     if (!selectedUsername) {
       setMessages([]);
       prevMsgCountRef.current = 0;
       return;
     }
-    void fetchDm(selectedUsername, false);
+    const cached = messagesByFriendRef.current[selectedUsername.toLowerCase()] ?? [];
+    setMessages(cached);
+    prevMsgCountRef.current = cached.length;
+    void fetchDm(selectedUsername, cached.length > 0);
     const timer = setInterval(() => {
       void fetchDm(selectedUsername, true);
     }, 3000);
@@ -306,16 +462,27 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     if (!res.ok) return null;
     const created = (await res.json().catch(() => null)) as DmMessage | null;
     if (created && created.id) {
+      const key = username.toLowerCase();
       setMessages((prev) =>
         prev.some((m) => m.id === created.id) ? prev : [...prev, created]
       );
+      setMessagesByFriend((prev) => {
+        const list = prev[key] ?? [];
+        if (list.some((m) => m.id === created.id)) return prev;
+        return { ...prev, [key]: [...list, created] };
+      });
     }
     return created;
   };
 
   const handleDeleteDm = async (msgId: string) => {
     if (!selectedFriend) return;
+    const key = selectedFriend.username.toLowerCase();
     setMessages((prev) => prev.filter((m) => m.id !== msgId));
+    setMessagesByFriend((prev) => ({
+      ...prev,
+      [key]: (prev[key] ?? []).filter((m) => m.id !== msgId),
+    }));
     try {
       const res = await fetch(
         `${origin}/api/dm/${encodeURIComponent(

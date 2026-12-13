@@ -1114,3 +1114,207 @@ async fn soundboard_broadcast_and_audio_stream_validation() {
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn social_sync_restores_friends_and_dms_after_cold_restart() {
+    let mut server = start_embedded_server(0)
+        .await
+        .expect("start embedded server");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let http = reqwest::Client::new();
+
+    let suffix = &uuid::Uuid::new_v4().to_string()[..8];
+    let alice_name = format!("sync_alice_{suffix}");
+    let ghost_bob_name = format!("sync_bob_{suffix}");
+    let stranger_a = format!("stranger_a_{suffix}");
+    let stranger_b = format!("stranger_b_{suffix}");
+
+    // 1. Unauthenticated /api/social/sync -> 401
+    let unauth_resp = http
+        .post(format!("{base}/api/social/sync"))
+        .header("content-type", "application/json")
+        .body(serde_json::json!({ "friends": [], "messages": [] }).to_string())
+        .send()
+        .await
+        .expect("unauth social sync");
+    assert_eq!(unauth_resp.status().as_u16(), 401);
+
+    // 2. Register Alice (ghost_bob has NOT registered yet, simulating cold restart)
+    let reg_alice = http
+        .post(format!("{base}/api/auth/register"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "username": alice_name,
+                "password": "password123",
+                "display_name": "Alice Sync",
+                "avatar_color": "#6366f1"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("register alice");
+    assert_eq!(reg_alice.status().as_u16(), 200);
+    let alice: sync_server::AuthResponse =
+        serde_json::from_str(&reg_alice.text().await.unwrap()).expect("parse alice");
+
+    // 3. Alice calls POST /api/social/sync with ghost_bob, out-of-order DMs, a duplicate ID, and a foreign DM
+    let sync_body = serde_json::json!({
+        "friends": [ghost_bob_name.to_uppercase(), alice_name],
+        "messages": [
+            {
+                "id": "dm-2",
+                "from_username": ghost_bob_name,
+                "to_username": alice_name,
+                "text": "Второе сообщение",
+                "room_invite_code": null,
+                "room_invite_mode": null,
+                "timestamp_ms": 2000
+            },
+            {
+                "id": "dm-1",
+                "from_username": alice_name,
+                "to_username": ghost_bob_name,
+                "text": "Первое сообщение",
+                "room_invite_code": "ROOM-77",
+                "room_invite_mode": "video",
+                "timestamp_ms": 1000
+            },
+            {
+                "id": "dm-1",
+                "from_username": alice_name,
+                "to_username": ghost_bob_name,
+                "text": "Дубликат",
+                "room_invite_code": null,
+                "room_invite_mode": null,
+                "timestamp_ms": 1000
+            },
+            {
+                "id": "dm-foreign",
+                "from_username": stranger_a,
+                "to_username": stranger_b,
+                "text": "Чужое сообщение не должно попасть",
+                "room_invite_code": null,
+                "room_invite_mode": null,
+                "timestamp_ms": 1500
+            }
+        ]
+    });
+
+    let sync_resp = http
+        .post(format!("{base}/api/social/sync"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .header("content-type", "application/json")
+        .body(sync_body.to_string())
+        .send()
+        .await
+        .expect("social sync");
+    assert_eq!(sync_resp.status().as_u16(), 200);
+    let sync_json: serde_json::Value =
+        serde_json::from_str(&sync_resp.text().await.unwrap()).unwrap();
+    assert_eq!(sync_json["synced"], true);
+
+    // 4. GET /api/friends for Alice returns ghost_bob with fallback profile even though not registered yet
+    let alice_friends_resp = http
+        .get(format!("{base}/api/friends"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .send()
+        .await
+        .expect("alice friends");
+    assert_eq!(alice_friends_resp.status().as_u16(), 200);
+    let alice_overview: sync_server::FriendsOverviewResponse =
+        serde_json::from_str(&alice_friends_resp.text().await.unwrap()).unwrap();
+    assert_eq!(alice_overview.friends.len(), 1);
+    assert_eq!(alice_overview.friends[0].username, ghost_bob_name);
+    assert_eq!(alice_overview.friends[0].display_name, ghost_bob_name);
+    assert_eq!(alice_overview.friends[0].avatar_color, "#FF4D4D");
+    assert!(!alice_overview.friends[0].online);
+
+    // 5. GET /api/dm/{ghost_bob} returns restored DMs sorted by timestamp_ms and deduplicated
+    let dm_resp = http
+        .get(format!("{base}/api/dm/{ghost_bob_name}"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .send()
+        .await
+        .expect("alice get dm");
+    assert_eq!(dm_resp.status().as_u16(), 200);
+    let dm_list: Vec<sync_server::DirectMessageItem> =
+        serde_json::from_str(&dm_resp.text().await.unwrap()).unwrap();
+    assert_eq!(dm_list.len(), 2);
+    assert_eq!(dm_list[0].id, "dm-1");
+    assert_eq!(dm_list[0].text, "Первое сообщение");
+    assert_eq!(dm_list[1].id, "dm-2");
+    assert_eq!(dm_list[1].text, "Второе сообщение");
+
+    // 6. Now ghost_bob registers; bidirectional friendship and DMs are immediately visible
+    let reg_bob = http
+        .post(format!("{base}/api/auth/register"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "username": ghost_bob_name,
+                "password": "password123",
+                "display_name": "Bob Restored",
+                "avatar_color": "#10b981"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("register bob");
+    assert_eq!(reg_bob.status().as_u16(), 200);
+    let bob: sync_server::AuthResponse =
+        serde_json::from_str(&reg_bob.text().await.unwrap()).expect("parse bob");
+
+    let bob_friends_resp = http
+        .get(format!("{base}/api/friends"))
+        .header("authorization", format!("Bearer {}", bob.token))
+        .send()
+        .await
+        .expect("bob friends");
+    assert_eq!(bob_friends_resp.status().as_u16(), 200);
+    let bob_overview: sync_server::FriendsOverviewResponse =
+        serde_json::from_str(&bob_friends_resp.text().await.unwrap()).unwrap();
+    assert_eq!(bob_overview.friends.len(), 1);
+    assert_eq!(bob_overview.friends[0].username, alice_name);
+    assert_eq!(bob_overview.friends[0].display_name, "Alice Sync");
+
+    // And Alice now sees Bob's real display_name & avatar_color
+    let alice_friends_resp2 = http
+        .get(format!("{base}/api/friends"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .send()
+        .await
+        .expect("alice friends after bob register");
+    let alice_overview2: sync_server::FriendsOverviewResponse =
+        serde_json::from_str(&alice_friends_resp2.text().await.unwrap()).unwrap();
+    assert_eq!(alice_overview2.friends[0].display_name, "Bob Restored");
+    assert_eq!(alice_overview2.friends[0].avatar_color, "#10b981");
+
+    // And stranger_a (if registered) has NO injected DMs with stranger_b
+    let reg_stranger = http
+        .post(format!("{base}/api/auth/register"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "username": stranger_a,
+                "password": "password123"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("register stranger_a");
+    let stranger: sync_server::AuthResponse =
+        serde_json::from_str(&reg_stranger.text().await.unwrap()).expect("parse stranger");
+    let stranger_dm = http
+        .get(format!("{base}/api/dm/{stranger_b}"))
+        .header("authorization", format!("Bearer {}", stranger.token))
+        .send()
+        .await
+        .expect("stranger dm");
+    assert_eq!(stranger_dm.status().as_u16(), 404);
+
+    server.shutdown();
+}

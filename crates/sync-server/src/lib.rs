@@ -158,6 +158,14 @@ struct SendDmRequest {
     room_invite_mode: Option<RoomMode>,
 }
 
+#[derive(Debug, Deserialize)]
+struct SocialSyncRequest {
+    #[serde(default)]
+    friends: Vec<String>,
+    #[serde(default)]
+    messages: Vec<DirectMessageItem>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaylistResolveResponse {
     pub items: Vec<MediaItem>,
@@ -453,6 +461,7 @@ pub async fn start_embedded_server(port: u16) -> Result<EmbeddedServerHandle, St
         .route("/api/friends/accept", post(friend_accept_handler))
         .route("/api/friends/decline", post(friend_decline_handler))
         .route("/api/friends/remove", post(friend_remove_handler))
+        .route("/api/social/sync", post(social_sync_handler))
         .route(
             "/api/dm/:username",
             get(get_dm_handler).post(send_dm_handler),
@@ -2398,20 +2407,30 @@ async fn friends_overview_handler(State(state): State<AppState>, headers: Header
         .get(&current_key)
         .into_iter()
         .flatten()
-        .filter_map(|friend_key| auth.users.get(friend_key))
-        .map(|stored| {
-            let key = stored.user.username.to_ascii_lowercase();
-            let display_low = stored.user.display_name.to_ascii_lowercase();
-            let online = active_session_keys.contains(key.as_str())
-                || active_room_nicks.contains(&key)
-                || active_room_nicks.contains(&display_low);
-            FriendSummary {
-                username: stored.user.username.clone(),
-                display_name: stored.user.display_name.clone(),
-                avatar_color: stored.user.avatar_color.clone(),
-                avatar_url: stored.user.avatar_url.clone(),
-                status_text: stored.user.status_text.clone(),
-                online,
+        .map(|friend_key| {
+            if let Some(stored) = auth.users.get(friend_key) {
+                let key = stored.user.username.to_ascii_lowercase();
+                let display_low = stored.user.display_name.to_ascii_lowercase();
+                let online = active_session_keys.contains(key.as_str())
+                    || active_room_nicks.contains(&key)
+                    || active_room_nicks.contains(&display_low);
+                FriendSummary {
+                    username: stored.user.username.clone(),
+                    display_name: stored.user.display_name.clone(),
+                    avatar_color: stored.user.avatar_color.clone(),
+                    avatar_url: stored.user.avatar_url.clone(),
+                    status_text: stored.user.status_text.clone(),
+                    online,
+                }
+            } else {
+                FriendSummary {
+                    username: friend_key.clone(),
+                    display_name: friend_key.clone(),
+                    avatar_color: "#FF4D4D".to_string(),
+                    avatar_url: None,
+                    status_text: None,
+                    online: false,
+                }
             }
         })
         .collect();
@@ -2629,11 +2648,18 @@ async fn get_dm_handler(
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
-    if !auth.users.contains_key(&target_key) {
+    let pair = dm_pair_key(&current_key, &target_key);
+    let is_friend = auth
+        .friends
+        .get(&current_key)
+        .is_some_and(|list| list.iter().any(|u| u == &target_key));
+    if !auth.users.contains_key(&target_key)
+        && !is_friend
+        && !auth.direct_messages.contains_key(&pair)
+    {
         return json_error(StatusCode::NOT_FOUND, "Пользователь не найден");
     }
 
-    let pair = dm_pair_key(&current_key, &target_key);
     let messages: Vec<DirectMessageItem> = auth
         .direct_messages
         .get(&pair)
@@ -2741,6 +2767,60 @@ async fn delete_dm_handler(
     auth.persist_social();
 
     (StatusCode::OK, Json(serde_json::json!({ "deleted": true }))).into_response()
+}
+
+async fn social_sync_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<SocialSyncRequest>,
+) -> Response {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let mut auth = state.auth.write().await;
+    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+    };
+
+    for friend_username in payload.friends.into_iter().take(100) {
+        let friend_key = friend_username.trim().to_ascii_lowercase();
+        if friend_key.is_empty() || friend_key == current_key {
+            continue;
+        }
+        add_mutual_friendship(&mut auth.friends, &current_key, &friend_key);
+    }
+
+    let mut touched_pairs: HashSet<String> = HashSet::new();
+    for msg in payload.messages.into_iter().take(500) {
+        let from_key = msg.from_username.trim().to_ascii_lowercase();
+        let to_key = msg.to_username.trim().to_ascii_lowercase();
+        if msg.id.trim().is_empty() || from_key.is_empty() || to_key.is_empty() {
+            continue;
+        }
+        if from_key != current_key && to_key != current_key {
+            continue;
+        }
+        let pair = dm_pair_key(&from_key, &to_key);
+        let queue = auth.direct_messages.entry(pair.clone()).or_default();
+        if !queue.iter().any(|existing| existing.id == msg.id) {
+            queue.push_back(msg);
+            touched_pairs.insert(pair);
+        }
+    }
+
+    for pair in touched_pairs {
+        if let Some(queue) = auth.direct_messages.get_mut(&pair) {
+            queue.make_contiguous().sort_by_key(|m| m.timestamp_ms);
+            while queue.len() > MAX_DM_PER_PAIR {
+                queue.pop_front();
+            }
+        }
+    }
+
+    auth.persist_social();
+
+    (StatusCode::OK, Json(serde_json::json!({ "synced": true }))).into_response()
 }
 
 #[derive(Debug, Deserialize)]
