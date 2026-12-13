@@ -164,6 +164,57 @@ export async function closeCinemaBrowser(): Promise<void> {
   await invoke<void>("close_cinema_browser");
 }
 
+export async function embedCinemaWebview(
+  url: string,
+  x: number,
+  y: number,
+  width: number,
+  height: number
+): Promise<void> {
+  if (!isTauriEnv()) {
+    return;
+  }
+  await invoke<void>("embed_cinema_webview", { url, x, y, width, height });
+}
+
+export async function resizeCinemaWebview(
+  x: number,
+  y: number,
+  width: number,
+  height: number
+): Promise<void> {
+  if (!isTauriEnv()) {
+    return;
+  }
+  await invoke<void>("resize_cinema_webview", { x, y, width, height });
+}
+
+export async function closeCinemaWebview(): Promise<void> {
+  if (!isTauriEnv()) {
+    return;
+  }
+  await invoke<void>("close_cinema_webview");
+}
+
+export async function resolveTrackStream(target: string): Promise<MediaItem> {
+  if (!isTauriEnv()) {
+    const fallbackUrl = target.replace(/^lazy:/, "");
+    return {
+      id: `lazy-${Date.now()}`,
+      url: fallbackUrl,
+      original_url: fallbackUrl,
+      title: fallbackUrl,
+      artist: null,
+      thumbnail: null,
+      duration_sec: null,
+      source_type: fallbackUrl.includes(".m3u8") ? "hls" : "direct",
+      qualities: [],
+      needs_proxy: false,
+    };
+  }
+  return invoke<MediaItem>("resolve_track_stream", { target });
+}
+
 export function useTauriApi() {
   return {
     isTauri: isTauriEnv(),
@@ -175,5 +226,9 @@ export function useTauriApi() {
     openCinemaBrowser,
     controlCinemaBrowser,
     closeCinemaBrowser,
+    embedCinemaWebview,
+    resizeCinemaWebview,
+    closeCinemaWebview,
+    resolveTrackStream,
   };
 }

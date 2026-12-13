@@ -265,6 +265,85 @@ pub fn is_spotify_or_yandex_music(url: &str) -> bool {
         || host.contains("music.yandex.com")
 }
 
+pub fn is_music_playlist_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+
+    if host.contains("youtube.com") || host.contains("youtu.be") {
+        let has_list_param = parsed.query_pairs().any(|(k, v)| k == "list" && !v.is_empty());
+        if has_list_param || path.contains("/playlist") {
+            return true;
+        }
+    }
+
+    if host.contains("soundcloud.com") && path.contains("/sets/") {
+        return true;
+    }
+
+    if (host == "vk.com" || host.ends_with(".vk.com"))
+        && (path.contains("/music/playlist")
+            || path.contains("/music/album")
+            || parsed
+                .query_pairs()
+                .any(|(k, v)| k == "z" && v.contains("audio_playlist")))
+    {
+        return true;
+    }
+
+    false
+}
+
+pub fn parse_spotify_collection(url: &str) -> Option<(&'static str, String)> {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !host.contains("open.spotify.com") {
+        return None;
+    }
+    let segments: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .collect();
+    for pair in segments.windows(2) {
+        let kind = match pair[0].to_ascii_lowercase().as_str() {
+            "playlist" => "playlist",
+            "album" => "album",
+            _ => continue,
+        };
+        let id = pair[1].trim();
+        if !id.is_empty() {
+            return Some((kind, id.to_string()));
+        }
+    }
+    None
+}
+
+pub fn is_yandex_music_collection(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+    (host.contains("music.yandex.ru") || host.contains("music.yandex.com"))
+        && (path.contains("/playlists/") || (path.contains("/album/") && !path.contains("/track/")))
+}
+
+pub async fn resolve_track_stream(target: String) -> Result<MediaItem, String> {
+    let trimmed = target.trim();
+    let clean_target = trimmed.strip_prefix("lazy:").unwrap_or(trimmed).trim();
+    if clean_target.is_empty() {
+        return Err("Empty track target".to_string());
+    }
+
+    let items = resolve_via_yt_dlp(clean_target, true).await?;
+    items
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Не удалось получить аудиопоток трека".to_string())
+}
+
 pub async fn resolve_media(url: String, mode: String) -> Result<ResolvedMediaResult, String> {
     let trimmed = url.trim().to_string();
     if trimmed.is_empty() {
@@ -298,10 +377,22 @@ pub async fn resolve_media(url: String, mode: String) -> Result<ResolvedMediaRes
         });
     }
 
-    // 2. Spotify / Yandex Music links in music mode -> metadata + ytsearch1
-    if is_music && is_spotify_or_yandex_music(&trimmed) {
-        if let Ok(result) = resolve_music_platform_link(&trimmed).await {
-            return Ok(result);
+    // 2. Music playlists & Spotify / Yandex Music links in music mode
+    if is_music {
+        if is_spotify_or_yandex_music(&trimmed) {
+            if let Ok(result) = resolve_music_platform_link(&trimmed).await {
+                return Ok(result);
+            }
+        }
+        if is_music_playlist_url(&trimmed) {
+            if let Ok(items) = resolve_flat_playlist_via_yt_dlp(&trimmed).await {
+                if !items.is_empty() {
+                    return Ok(ResolvedMediaResult {
+                        items,
+                        resolved_via: "yt-dlp-playlist".to_string(),
+                    });
+                }
+            }
         }
     }
 
@@ -394,6 +485,38 @@ async fn fetch_youtube_oembed_title(url: &str) -> Option<String> {
 
 async fn resolve_music_platform_link(url: &str) -> Result<ResolvedMediaResult, String> {
     let client = build_http_client()?;
+
+    // Spotify playlist / album -> fast embed scrape returning lazy:ytsearch1 items
+    if let Some((kind, id)) = parse_spotify_collection(url) {
+        let embed_url = format!("https://open.spotify.com/embed/{kind}/{id}");
+        if let Ok(resp) = client.get(&embed_url).send().await {
+            if let Ok(html) = resp.text().await {
+                let items = extract_spotify_embed_tracks(&html, url);
+                if !items.is_empty() {
+                    return Ok(ResolvedMediaResult {
+                        items,
+                        resolved_via: "spotify-playlist".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Yandex Music playlist / album -> HTML track extraction returning lazy:ytsearch1 items
+    if is_yandex_music_collection(url) {
+        if let Ok(resp) = client.get(url).send().await {
+            if let Ok(html) = resp.text().await {
+                let items = extract_yandex_tracks(&html, url);
+                if !items.is_empty() {
+                    return Ok(ResolvedMediaResult {
+                        items,
+                        resolved_via: "yandex-playlist".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
     let (mut query_title, mut artist, mut thumbnail) = (None, None, None);
 
     if url.to_ascii_lowercase().contains("open.spotify.com") {
@@ -458,6 +581,289 @@ async fn resolve_music_platform_link(url: &str) -> Result<ResolvedMediaResult, S
         items,
         resolved_via: "music-search".to_string(),
     })
+}
+
+async fn resolve_flat_playlist_via_yt_dlp(url: &str) -> Result<Vec<MediaItem>, String> {
+    let yt_dlp_bin =
+        find_yt_dlp_bin().ok_or_else(|| "yt-dlp binary not found".to_string())?;
+
+    let mut cmd = new_hidden_command(yt_dlp_bin);
+    cmd.arg("--flat-playlist")
+        .arg("--dump-single-json")
+        .arg("--no-warnings")
+        .arg("--no-check-certificate")
+        .arg("--playlist-end")
+        .arg("50")
+        .arg(url);
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output())
+        .await
+        .map_err(|_| "yt-dlp playlist timed out after 12s".to_string())?
+        .map_err(|e| format!("Failed to execute yt-dlp: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("yt-dlp playlist failed: {}", stderr.trim()));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let root: YtDlpEntry = serde_json::from_str(&stdout)
+        .map_err(|e| format!("Failed to parse yt-dlp playlist JSON: {e}"))?;
+
+    let mut items = Vec::new();
+    let Some(entries) = root.entries else {
+        return Ok(items);
+    };
+
+    for raw_entry in entries.into_iter().take(50) {
+        let Ok(entry) = serde_json::from_value::<YtDlpEntry>(raw_entry) else {
+            continue;
+        };
+        let title = entry
+            .title
+            .filter(|t| !t.trim().is_empty() && t != "[Deleted video]" && t != "[Private video]")
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let artist = entry.artist.or(entry.uploader).or(entry.channel);
+        let raw_id = entry.id.clone();
+        let track_target = entry
+            .webpage_url
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            .or_else(|| {
+                entry
+                    .url
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            })
+            .or_else(|| {
+                raw_id.as_deref().and_then(|id| {
+                    if id.len() == 11 {
+                        Some(format!("https://www.youtube.com/watch?v={id}"))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or_else(|| match artist.as_deref() {
+                Some(a) if !a.trim().is_empty() => format!("ytsearch1:{title} {a}"),
+                _ => format!("ytsearch1:{title}"),
+            });
+
+        let thumbnail = entry.thumbnail.or_else(|| {
+            raw_id.as_deref().and_then(|id| {
+                if id.len() == 11 {
+                    Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
+                } else {
+                    None
+                }
+            })
+        });
+
+        items.push(MediaItem {
+            id: raw_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
+            url: format!("lazy:{track_target}"),
+            original_url: track_target,
+            title,
+            artist,
+            thumbnail,
+            duration_sec: entry.duration,
+            source_type: MediaSourceType::Direct,
+            qualities: Vec::new(),
+            needs_proxy: false,
+        });
+    }
+
+    Ok(items)
+}
+
+pub fn extract_spotify_embed_tracks(html: &str, original_url: &str) -> Vec<MediaItem> {
+    let mut items = Vec::new();
+    let cover = extract_meta_content(html, "og:image");
+
+    // Try structured __NEXT_DATA__ JSON first
+    if let Ok(re) =
+        Regex::new(r#"(?is)<script[^>]+id=["']__NEXT_DATA__["'][^>]*>(.*?)</script>"#)
+    {
+        if let Some(caps) = re.captures(html) {
+            if let Some(raw_json) = caps.get(1) {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw_json.as_str()) {
+                    if let Some(track_list) = find_json_array_by_key(&value, "trackList") {
+                        for track in track_list.iter().take(50) {
+                            let Some(title) = track
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            let artist = track
+                                .get("subtitle")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let duration_sec = track
+                                .get("duration")
+                                .and_then(|v| v.as_f64())
+                                .map(|ms| if ms > 1000.0 { ms / 1000.0 } else { ms });
+                            let search_query = match artist.as_deref() {
+                                Some(a) => format!("ytsearch1:{title} {a}"),
+                                None => format!("ytsearch1:{title}"),
+                            };
+                            items.push(MediaItem {
+                                id: Uuid::new_v4().to_string(),
+                                url: format!("lazy:{search_query}"),
+                                original_url: original_url.to_string(),
+                                title: title.to_string(),
+                                artist,
+                                thumbnail: cover.clone(),
+                                duration_sec,
+                                source_type: MediaSourceType::Direct,
+                                qualities: Vec::new(),
+                                needs_proxy: false,
+                            });
+                        }
+                        if !items.is_empty() {
+                            return items;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Regex fallback for embedded "title":"...","subtitle":"..." pairs
+    if let Ok(re) = Regex::new(
+        r#""title"\s*:\s*"([^"\\]{1,160})"\s*,\s*"subtitle"\s*:\s*"([^"\\]{1,160})""#,
+    ) {
+        for caps in re.captures_iter(html).take(50) {
+            let title = caps[1].trim();
+            let artist = caps[2].trim();
+            if title.is_empty() {
+                continue;
+            }
+            let search_query = if artist.is_empty() {
+                format!("ytsearch1:{title}")
+            } else {
+                format!("ytsearch1:{title} {artist}")
+            };
+            items.push(MediaItem {
+                id: Uuid::new_v4().to_string(),
+                url: format!("lazy:{search_query}"),
+                original_url: original_url.to_string(),
+                title: title.to_string(),
+                artist: if artist.is_empty() {
+                    None
+                } else {
+                    Some(artist.to_string())
+                },
+                thumbnail: cover.clone(),
+                duration_sec: None,
+                source_type: MediaSourceType::Direct,
+                qualities: Vec::new(),
+                needs_proxy: false,
+            });
+        }
+    }
+
+    items
+}
+
+fn find_json_array_by_key<'a>(
+    value: &'a serde_json::Value,
+    target_key: &str,
+) -> Option<&'a Vec<serde_json::Value>> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Array(arr)) = map.get(target_key) {
+                if !arr.is_empty() {
+                    return Some(arr);
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_json_array_by_key(child, target_key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => {
+            for child in arr {
+                if let Some(found) = find_json_array_by_key(child, target_key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub fn extract_yandex_tracks(html: &str, original_url: &str) -> Vec<MediaItem> {
+    let mut items = Vec::new();
+    let cover = extract_meta_content(html, "og:image");
+
+    // Extract from JSON-LD MusicRecording / ItemList if present
+    if let Ok(re) = Regex::new(
+        r#"(?is)<script[^>]+type=["']application/ld\+json["'][^>]*>(.*?)</script>"#,
+    ) {
+        for caps in re.captures_iter(html) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&caps[1]) {
+                if let Some(tracks) = find_json_array_by_key(&val, "track")
+                    .or_else(|| find_json_array_by_key(&val, "itemListElement"))
+                {
+                    for entry in tracks.iter().take(50) {
+                        let node = entry.get("item").unwrap_or(entry);
+                        let Some(title) = node
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        let artist = node
+                            .get("byArtist")
+                            .and_then(|a| {
+                                a.get("name")
+                                    .and_then(|n| n.as_str())
+                                    .or_else(|| {
+                                        a.as_array()
+                                            .and_then(|arr| arr.first())
+                                            .and_then(|first| first.get("name"))
+                                            .and_then(|n| n.as_str())
+                                    })
+                            })
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let search_query = match artist.as_deref() {
+                            Some(a) => format!("ytsearch1:{title} {a}"),
+                            None => format!("ytsearch1:{title}"),
+                        };
+                        items.push(MediaItem {
+                            id: Uuid::new_v4().to_string(),
+                            url: format!("lazy:{search_query}"),
+                            original_url: original_url.to_string(),
+                            title: title.to_string(),
+                            artist,
+                            thumbnail: cover.clone(),
+                            duration_sec: None,
+                            source_type: MediaSourceType::Direct,
+                            qualities: Vec::new(),
+                            needs_proxy: false,
+                        });
+                    }
+                    if !items.is_empty() {
+                        return items;
+                    }
+                }
+            }
+        }
+    }
+
+    items
 }
 
 async fn resolve_via_yt_dlp(target: &str, is_music: bool) -> Result<Vec<MediaItem>, String> {
@@ -971,5 +1377,71 @@ mod tests {
         assert!(is_vk_video_url("https://vk.com/video-12345_67890"));
         assert!(is_vk_video_url("https://vkvideo.ru/video-12345_67890"));
         assert!(!is_vk_video_url("https://vk.com/feed"));
+    }
+
+    #[test]
+    fn detects_music_playlists_and_spotify_collections() {
+        assert!(is_music_playlist_url(
+            "https://www.youtube.com/playlist?list=PL1234567890"
+        ));
+        assert!(is_music_playlist_url(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ"
+        ));
+        assert!(is_music_playlist_url(
+            "https://soundcloud.com/artist/sets/night-drive"
+        ));
+        assert!(!is_music_playlist_url(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        ));
+
+        assert_eq!(
+            parse_spotify_collection("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=123"),
+            Some(("playlist", "37i9dQZF1DXcBWIGoYBM5M".to_string()))
+        );
+        assert_eq!(
+            parse_spotify_collection("https://open.spotify.com/intl-ru/album/4aawyAB9vmqN3uQ7FjRGTy"),
+            Some(("album", "4aawyAB9vmqN3uQ7FjRGTy".to_string()))
+        );
+        assert_eq!(
+            parse_spotify_collection("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"),
+            None
+        );
+    }
+
+    #[test]
+    fn extracts_tracks_from_spotify_embed_next_data() {
+        let html = r#"
+            <html>
+                <head><meta property="og:image" content="https://i.scdn.co/image/cover.jpg"></head>
+                <body>
+                    <script id="__NEXT_DATA__" type="application/json">
+                    {
+                        "props": {
+                            "pageProps": {
+                                "state": {
+                                    "data": {
+                                        "entity": {
+                                            "trackList": [
+                                                {"title": "Blinding Lights", "subtitle": "The Weeknd", "duration": 200040},
+                                                {"title": "Starboy", "subtitle": "The Weeknd, Daft Punk", "duration": 230453}
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    </script>
+                </body>
+            </html>
+        "#;
+
+        let tracks = extract_spotify_embed_tracks(html, "https://open.spotify.com/playlist/123");
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].title, "Blinding Lights");
+        assert_eq!(tracks[0].artist.as_deref(), Some("The Weeknd"));
+        assert_eq!(tracks[0].url, "lazy:ytsearch1:Blinding Lights The Weeknd");
+        assert!((tracks[0].duration_sec.unwrap() - 200.04).abs() < 0.01);
+        assert_eq!(tracks[1].title, "Starboy");
     }
 }

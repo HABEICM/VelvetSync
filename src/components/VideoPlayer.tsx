@@ -13,6 +13,7 @@ import {
   MonitorUp,
   Pause,
   Play,
+  RotateCw,
   Settings2,
   Volume2,
   VolumeX,
@@ -25,9 +26,11 @@ import {
 import { useSettingsStore } from "../store/settingsStore";
 import { useRoomSocket } from "../hooks/useRoomSocket";
 import {
-  closeCinemaBrowser,
+  closeCinemaWebview,
   controlCinemaBrowser,
-  openCinemaBrowser,
+  embedCinemaWebview,
+  isTauriEnv,
+  resizeCinemaWebview,
   resolveMedia,
 } from "../hooks/useTauriApi";
 import type { UseWebRTCReturn } from "../hooks/useWebRTC";
@@ -36,6 +39,7 @@ import type { MediaQuality } from "../types/protocol";
 interface VideoPlayerProps {
   webrtc: UseWebRTCReturn;
   onOpenScreenShare: () => void;
+  hasOpenModal?: boolean;
 }
 
 type SinkableMediaElement = HTMLMediaElement & {
@@ -76,6 +80,7 @@ function buildProxyUrl(serverWsUrl: string, targetUrl: string): string {
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   webrtc,
   onOpenScreenShare,
+  hasOpenModal = false,
 }) => {
   const media = useRoomStore((s) => s.media);
   const reactions = useRoomStore((s) => s.reactions);
@@ -96,7 +101,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const [urlInput, setUrlInput] = useState("");
   const [resolving, setResolving] = useState(false);
-  const [cinemaBrowserOpen, setCinemaBrowserOpen] = useState(false);
+
+  // Inline Embedded Cinema WebView state (for Zona, LordFilm, Kinogo, Rezka, AnimeGO, or manual)
+  const [manualInlineUrl, setManualInlineUrl] = useState<string | null>(null);
+  const [dismissedInlineItemId, setDismissedInlineItemId] = useState<
+    string | null
+  >(null);
+  const [inlineReloadNonce, setInlineReloadNonce] = useState(0);
+  const embedSlotRef = useRef<HTMLDivElement>(null);
 
   // Screen share view state
   const availableScreens = useMemo(() => {
@@ -134,7 +146,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       setActiveScreenId(null);
       return;
     }
-    if (activeScreenId && !availableScreens.some((s) => s.id === activeScreenId)) {
+    if (
+      activeScreenId &&
+      !availableScreens.some((s) => s.id === activeScreenId)
+    ) {
       setActiveScreenId(availableScreens[0].id);
     } else if (!activeScreenId && !media.current) {
       const remoteFirst = availableScreens.find((s) => !s.isLocal);
@@ -152,7 +167,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     el.muted = activeScreen.isLocal || deafened;
     el.volume = activeScreen.isLocal || deafened ? 0 : screenShareVolume / 100;
     if (selectedSpeakerId) {
-      void (el as SinkableMediaElement).setSinkId?.(selectedSpeakerId).catch(() => {});
+      void (el as SinkableMediaElement)
+        .setSinkId?.(selectedSpeakerId)
+        .catch(() => {});
     }
     el.play().catch(() => {});
   }, [activeScreen, screenShareVolume, deafened, selectedSpeakerId]);
@@ -160,7 +177,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   // Video player refs & state
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
-  const ytIframeRef = useRef<HTMLIFrameElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const suppressSyncUntilRef = useRef<number>(0);
 
@@ -179,21 +195,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const item = media.current;
 
-  const autoOpenedCinemaIdRef = useRef<string | null>(null);
-
   useEffect(() => {
     setSelectedQualityIdx(0);
     setOpenMenu(null);
-    if (
-      item &&
-      item.source_type === "embed" &&
-      !item.url.includes("youtube.com/embed/") &&
-      !item.url.includes("youtube-nocookie.com/embed/") &&
-      autoOpenedCinemaIdRef.current !== item.id
-    ) {
-      autoOpenedCinemaIdRef.current = item.id;
-      void handleOpenCinemaBrowser(item.original_url, item.title);
-    }
+    setManualInlineUrl(null);
+    setDismissedInlineItemId(null);
   }, [item?.id]);
 
   const activeQuality: MediaQuality | null =
@@ -207,18 +213,104 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const isYoutubeEmbed =
     rawPlayUrl.includes("youtube-nocookie.com/embed/") ||
     rawPlayUrl.includes("youtube.com/embed/");
-  const isEmbedMode = activeSourceType === "embed" || isYoutubeEmbed;
+  const isNonYoutubeEmbed =
+    Boolean(item) && activeSourceType === "embed" && !isYoutubeEmbed;
+
+  const inlineCinemaUrl =
+    manualInlineUrl ||
+    (isNonYoutubeEmbed && item && dismissedInlineItemId !== item.id
+      ? item.original_url
+      : null);
+
+  const showInlineCinema = Boolean(inlineCinemaUrl) && !activeScreen;
 
   const effectiveUrl = useMemo(() => {
     if (!rawPlayUrl || !item) return "";
-    if (isEmbedMode) return rawPlayUrl;
+    if (isYoutubeEmbed || activeSourceType === "embed") return rawPlayUrl;
     return item.needs_proxy ? buildProxyUrl(serverUrl, rawPlayUrl) : rawPlayUrl;
-  }, [rawPlayUrl, item, isEmbedMode, serverUrl]);
+  }, [rawPlayUrl, item, isYoutubeEmbed, activeSourceType, serverUrl]);
+
+  // Mount / resize / cleanup native inline Cinema WebView inside embedSlotRef
+  useEffect(() => {
+    if (!showInlineCinema || !inlineCinemaUrl || hasOpenModal) {
+      void closeCinemaWebview().catch(() => {});
+      return;
+    }
+
+    if (!isTauriEnv()) {
+      return;
+    }
+
+    const slot = embedSlotRef.current;
+    if (!slot) return;
+
+    let cancelled = false;
+    let embedded = false;
+
+    const syncRect = (initial: boolean) => {
+      if (cancelled || !embedSlotRef.current) return;
+      const rect = embedSlotRef.current.getBoundingClientRect();
+      if (rect.width < 20 || rect.height < 20) return;
+
+      if (initial || !embedded) {
+        embedded = true;
+        void embedCinemaWebview(
+          inlineCinemaUrl,
+          rect.left,
+          rect.top,
+          rect.width,
+          rect.height
+        ).catch((err) => {
+          if (!cancelled) {
+            const msg = err instanceof Error ? err.message : String(err);
+            pushToast(`Ошибка кино-браузера: ${msg}`, "error");
+          }
+        });
+      } else {
+        void resizeCinemaWebview(
+          rect.left,
+          rect.top,
+          rect.width,
+          rect.height
+        ).catch(() => {});
+      }
+    };
+
+    const rafId = requestAnimationFrame(() => syncRect(true));
+
+    const observer = new ResizeObserver(() => {
+      syncRect(false);
+    });
+    observer.observe(slot);
+
+    const onWinResize = () => syncRect(false);
+    window.addEventListener("resize", onWinResize);
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+      observer.disconnect();
+      window.removeEventListener("resize", onWinResize);
+      void closeCinemaWebview().catch(() => {});
+    };
+  }, [
+    showInlineCinema,
+    inlineCinemaUrl,
+    hasOpenModal,
+    inlineReloadNonce,
+    pushToast,
+  ]);
 
   // Attach HLS or direct source to <video>
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !effectiveUrl || isEmbedMode || activeScreen) {
+    if (
+      !video ||
+      !effectiveUrl ||
+      isYoutubeEmbed ||
+      showInlineCinema ||
+      activeScreen
+    ) {
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -287,7 +379,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         hlsRef.current = null;
       }
     };
-  }, [effectiveUrl, activeSourceType, isEmbedMode, activeScreen, item?.id]);
+  }, [
+    effectiveUrl,
+    activeSourceType,
+    isYoutubeEmbed,
+    showInlineCinema,
+    activeScreen,
+    item?.id,
+  ]);
 
   // Apply local volume, deafen, and speaker sinkId
   useEffect(() => {
@@ -302,11 +401,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }, [masterMediaVolume, localMuted, deafened, selectedSpeakerId]);
 
-  // React to remote sync events (video + cinema browser)
+  // React to remote sync events (video + inline cinema webview)
   useEffect(() => {
     const expected = computeExpectedPosition(media, clockOffsetMs);
 
-    if (cinemaBrowserOpen) {
+    if (showInlineCinema && !hasOpenModal) {
       void controlCinemaBrowser(
         media.is_playing ? "play" : "pause",
         expected
@@ -314,7 +413,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
 
     const video = videoRef.current;
-    if (!video || !item || isEmbedMode || activeScreen) return;
+    if (!video || !item || isYoutubeEmbed || showInlineCinema || activeScreen) {
+      return;
+    }
 
     suppressSyncUntilRef.current = Date.now() + 350;
     const targetRate = media.playback_rate || 1;
@@ -345,14 +446,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     media,
     clockOffsetMs,
     item,
-    isEmbedMode,
+    isYoutubeEmbed,
+    showInlineCinema,
+    hasOpenModal,
     activeScreen,
-    cinemaBrowserOpen,
   ]);
 
   // Periodic gentle drift correction while playing
   useEffect(() => {
-    if (!media.is_playing || !item || isEmbedMode || activeScreen) {
+    if (
+      !media.is_playing ||
+      !item ||
+      isYoutubeEmbed ||
+      showInlineCinema ||
+      activeScreen
+    ) {
       return;
     }
     const timer = setInterval(() => {
@@ -367,7 +475,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
     }, 3000);
     return () => clearInterval(timer);
-  }, [media.is_playing, item, isEmbedMode, activeScreen, isSeeking]);
+  }, [
+    media.is_playing,
+    item,
+    isYoutubeEmbed,
+    showInlineCinema,
+    activeScreen,
+    isSeeking,
+  ]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -404,6 +519,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
       sendMediaLoad(result.items[0], true);
       setActiveScreenId(null);
+      setManualInlineUrl(null);
       setUrlInput("");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -413,21 +529,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   };
 
-  const handleOpenCinemaBrowser = async (targetUrl: string, title?: string) => {
+  const handleOpenInlineCinema = (targetUrl: string) => {
     if (!targetUrl) return;
-    try {
-      await openCinemaBrowser(targetUrl, title);
-      setCinemaBrowserOpen(true);
-      pushToast("Встроенный кино-браузер открыт", "success");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      pushToast(`Не удалось открыть кино-браузер: ${msg}`, "error");
-    }
+    setActiveScreenId(null);
+    setDismissedInlineItemId(null);
+    setManualInlineUrl(targetUrl);
   };
 
-  const handleCloseCinemaBrowser = async () => {
-    setCinemaBrowserOpen(false);
-    await closeCinemaBrowser().catch(() => {});
+  const handleCloseInlineCinema = () => {
+    setManualInlineUrl(null);
+    if (item) {
+      setDismissedInlineItemId(item.id);
+    }
+    void closeCinemaWebview().catch(() => {});
   };
 
   const handleTogglePlay = () => {
@@ -446,7 +560,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const handleAwayPause = (presetText: string) => {
     const video = videoRef.current;
-    const pos = video && Number.isFinite(video.currentTime) ? video.currentTime : currentTime;
+    const pos =
+      video && Number.isFinite(video.currentTime)
+        ? video.currentTime
+        : currentTime;
     const rate = video?.playbackRate || media.playback_rate || 1;
     video?.pause();
     setOpenMenu(null);
@@ -535,11 +652,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         {browserTargetUrl && (
           <button
             type="button"
-            onClick={() =>
-              void handleOpenCinemaBrowser(browserTargetUrl, item?.title)
-            }
+            onClick={() => handleOpenInlineCinema(browserTargetUrl)}
             className="glass-btn px-3 py-2 text-xs rounded-xl shrink-0 border-[#FF4D4D]/30 hover:border-[#FF4D4D]/60 text-zinc-200"
-            title="Открыть во встроенном кино-браузере (для Zona / LordFilm / Kinogo)"
+            title="Открыть сайт прямо внутри окна плеера (Zona, LordFilm, Kinogo, Rezka)"
           >
             <Globe className="w-3.5 h-3.5 text-[#FF6B4A]" />
             <span className="hidden lg:inline">Кино-браузер</span>
@@ -560,37 +675,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           )}
         </button>
       </form>
-
-      {/* Cinema Browser Active Banner */}
-      {cinemaBrowserOpen && (
-        <div className="glass-card border-[#F5A623]/40 bg-[#F5A623]/10 rounded-2xl px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap animate-fade-slide-up">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <Globe className="w-4 h-4 text-[#F5A623] shrink-0" />
-            <span className="text-xs text-amber-100 leading-snug">
-              Кино-браузер открыт — пауза и перемотка синхронизируются, либо
-              нажмите «Показать окно друзьям» для трансляции со звуком!
-            </span>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={onOpenScreenShare}
-              className="velvet-btn px-3 py-1.5 text-xs rounded-xl"
-            >
-              <MonitorUp className="w-3.5 h-3.5" />
-              <span>Показать окно друзьям</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleCloseCinemaBrowser()}
-              className="p-1.5 rounded-xl text-amber-200/80 hover:text-white hover:bg-white/10 transition-colors"
-              title="Закрыть кино-браузер"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Screen Share Switcher Pills */}
       {availableScreens.length > 0 && (
@@ -642,13 +726,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
           {renderReactionsOverlay()}
 
-          {/* Top Live Badge */}
           <div className="absolute top-4 left-4 flex items-center gap-2 px-3 py-1.5 rounded-full glass-panel text-xs font-medium text-white">
             <span className="w-2 h-2 rounded-full bg-[#FF4D4D] animate-pulse" />
             <span>Демонстрация экрана · {activeScreen.label}</span>
           </div>
 
-          {/* Bottom Screen Controls + Quick Reactions */}
           <div className="absolute bottom-4 left-4 right-4 glass-panel rounded-2xl px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap opacity-95 group-hover:opacity-100 transition-opacity">
             <div className="flex items-center gap-2.5">
               {!activeScreen.isLocal ? (
@@ -704,6 +786,102 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             </div>
           </div>
         </div>
+      ) : showInlineCinema && inlineCinemaUrl ? (
+        /* INLINE EMBEDDED CINEMA WEBVIEW (Zona, LordFilm, Kinogo, Rezka, AnimeGO) */
+        <div className="relative flex-1 min-h-0 rounded-3xl overflow-hidden bg-[#0C0D10] border border-white/[0.08] shadow-lg flex flex-col">
+          {/* Compact Top Toolbar */}
+          <div className="glass-panel px-3.5 py-2 flex items-center justify-between gap-2 border-b border-white/[0.08] flex-wrap shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <Globe className="w-4 h-4 text-[#FF6B4A] shrink-0" />
+              <span className="text-xs font-medium text-zinc-200 truncate max-w-[180px] sm:max-w-[260px]">
+                {item?.title || inlineCinemaUrl}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => {
+                  sendMediaControl("play", 0, 1);
+                  void controlCinemaBrowser("play").catch(() => {});
+                }}
+                className="glass-btn px-2.5 py-1.5 text-xs rounded-xl text-emerald-300 border-[#22C55E]/30 hover:bg-[#22C55E]/15"
+                title="Запустить видео у всех"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span className="hidden sm:inline">Старт всем</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  sendMediaControl("pause", 0, 1);
+                  void controlCinemaBrowser("pause").catch(() => {});
+                }}
+                className="glass-btn px-2.5 py-1.5 text-xs rounded-xl text-amber-200 border-[#F5A623]/30 hover:bg-[#F5A623]/15"
+                title="Поставить на паузу у всех"
+              >
+                <Pause className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Пауза всем</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onOpenScreenShare}
+                className="velvet-btn px-2.5 py-1.5 text-xs rounded-xl"
+                title="Показать окно друзьям со звуком"
+              >
+                <MonitorUp className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">Экран друзьям</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setInlineReloadNonce((n) => n + 1)}
+                className="glass-btn p-1.5 rounded-xl"
+                title="Перезагрузить страницу"
+                aria-label="Перезагрузить"
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleCloseInlineCinema}
+                className="glass-btn p-1.5 rounded-xl text-zinc-400 hover:text-red-300 hover:bg-[#FF4D4D]/15"
+                title="Закрыть встроенный браузер"
+                aria-label="Закрыть"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Native Child WebView Slot */}
+          <div
+            ref={embedSlotRef}
+            className="relative flex-1 min-h-0 w-full bg-[#090A0D] flex items-center justify-center"
+          >
+            {isTauriEnv() ? (
+              <div className="flex flex-col items-center gap-2 text-zinc-500 text-xs select-none pointer-events-none">
+                <Loader2 className="w-5 h-5 animate-spin text-[#FF6B4A]" />
+                <span>
+                  {hasOpenModal
+                    ? "Встроенный кино-браузер временно скрыт..."
+                    : "Загрузка встроенного кино-браузера..."}
+                </span>
+              </div>
+            ) : (
+              <iframe
+                src={inlineCinemaUrl}
+                title={item?.title || "Кино-браузер"}
+                allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+                allowFullScreen
+                className="w-full h-full border-0 bg-black"
+              />
+            )}
+          </div>
+        </div>
       ) : !item ? (
         /* Empty Cinema State */
         <div className="relative flex-1 min-h-0 rounded-3xl glass-card border border-white/[0.08] flex flex-col items-center justify-center p-8 text-center overflow-hidden">
@@ -729,8 +907,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             </button>
           </div>
         </div>
-      ) : isEmbedMode ? (
-        /* Embed / YouTube IFrame View */
+      ) : isYoutubeEmbed ? (
+        /* YouTube IFrame View */
         <div className="relative flex-1 min-h-0 rounded-3xl overflow-hidden bg-black border border-white/[0.08] shadow-lg flex flex-col">
           {renderReactionsOverlay()}
 
@@ -744,13 +922,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             <div className="flex items-center gap-2 flex-wrap">
               <button
                 type="button"
-                onClick={() =>
-                  void handleOpenCinemaBrowser(item.original_url, item.title)
-                }
-                className="velvet-btn px-3 py-1.5 text-xs rounded-xl shrink-0"
+                onClick={() => handleOpenInlineCinema(item.original_url)}
+                className="glass-btn px-3 py-1.5 text-xs rounded-xl shrink-0"
               >
-                <Globe className="w-3.5 h-3.5" />
-                <span>Открыть во встроенном кино-браузере</span>
+                <Globe className="w-3.5 h-3.5 text-[#FF6B4A]" />
+                <span>В кино-браузере</span>
               </button>
               <button
                 type="button"
@@ -763,114 +939,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             </div>
           </div>
 
-          {isYoutubeEmbed ? (
-            <iframe
-              ref={ytIframeRef}
-              src={effectiveUrl}
-              title={item.title}
-              referrerPolicy="strict-origin-when-cross-origin"
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
-              allowFullScreen
-              className="w-full flex-1 border-0 bg-black"
-            />
-          ) : (
-            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-[#0C0D10]">
-              <div className="w-16 h-16 rounded-2xl bg-[#FF4D4D]/15 border border-[#FF4D4D]/30 flex items-center justify-center mb-4">
-                <Globe className="w-8 h-8 text-[#FF6B4A]" />
-              </div>
-              <h3 className="text-lg font-semibold text-white max-w-lg">
-                {item.title}
-              </h3>
-              <p className="text-xs sm:text-sm text-zinc-400 max-w-md mt-2 leading-relaxed">
-                Этот сайт блокирует обычный iframe, поэтому VelvetSync открывает его в
-                отдельном окне <strong className="text-zinc-200">Кино-браузера</strong> — там
-                работают все сезоны, серии и плееры. Управляйте паузой для всех отсюда или
-                покажите окно друзьям со звуком.
-              </p>
-              <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
-                <button
-                  type="button"
-                  onClick={() =>
-                    void handleOpenCinemaBrowser(item.original_url, item.title)
-                  }
-                  className="velvet-btn px-5 py-2.5 text-sm rounded-xl"
-                >
-                  <Globe className="w-4 h-4" />
-                  <span>Открыть окно Кино-браузера</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onOpenScreenShare}
-                  className="glass-btn px-4 py-2.5 text-sm rounded-xl border-white/15 hover:border-[#F5A623]/50"
-                >
-                  <MonitorUp className="w-4 h-4 text-[#F5A623]" />
-                  <span>Показать окно друзьям со звуком</span>
-                </button>
-              </div>
-              <div className="mt-4 flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    void controlCinemaBrowser("play", 0);
-                    sendMediaControl("play", 0, 1);
-                  }}
-                  className="glass-btn px-3.5 py-2 text-xs rounded-xl"
-                >
-                  <Play className="w-3.5 h-3.5 text-[#22C55E]" />
-                  <span>Старт всем</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void controlCinemaBrowser("pause", 0);
-                    sendMediaControl("pause", 0, 1);
-                  }}
-                  className="glass-btn px-3.5 py-2 text-xs rounded-xl"
-                >
-                  <Pause className="w-3.5 h-3.5 text-[#FF6B4A]" />
-                  <span>Пауза всем</span>
-                </button>
-              </div>
-            </div>
-          )}
+          <iframe
+            src={effectiveUrl}
+            title={item.title}
+            allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+            allowFullScreen
+            className="w-full flex-1 border-0 bg-black"
+          />
 
-          {/* Compact sync & reaction strip at bottom of embed */}
-          <div className="glass-panel px-3 py-1.5 border-t border-white/[0.07] flex items-center justify-between gap-2 flex-wrap">
-            <div className="flex items-center gap-2">
-              {isYoutubeEmbed && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      ytIframeRef.current?.contentWindow?.postMessage(
-                        JSON.stringify({ event: "command", func: "playVideo", args: [] }),
-                        "*"
-                      );
-                      sendMediaControl("play", 0, 1);
-                    }}
-                    className="glass-btn px-2.5 py-1 text-[11px] rounded-lg"
-                  >
-                    <Play className="w-3 h-3 text-[#22C55E]" />
-                    <span>Старт всем</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      ytIframeRef.current?.contentWindow?.postMessage(
-                        JSON.stringify({ event: "command", func: "pauseVideo", args: [] }),
-                        "*"
-                      );
-                      sendMediaControl("pause", 0, 1);
-                    }}
-                    className="glass-btn px-2.5 py-1 text-[11px] rounded-lg"
-                  >
-                    <Pause className="w-3 h-3 text-[#FF6B4A]" />
-                    <span>Пауза всем</span>
-                  </button>
-                </>
-              )}
-              <span className="text-[11px] text-zinc-400 hidden sm:inline">Реакции зала:</span>
-            </div>
+          <div className="glass-panel px-3 py-1.5 border-t border-white/[0.07] flex items-center justify-between gap-2">
+            <span className="text-[11px] text-zinc-400">Реакции зала:</span>
             <div className="flex items-center gap-1">
               {QUICK_REACTIONS.map((emoji) => (
                 <button
@@ -916,7 +994,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               }
             }}
             onEnded={() => {
-              if (Date.now() > suppressSyncUntilRef.current && media.is_playing) {
+              if (
+                Date.now() > suppressSyncUntilRef.current &&
+                media.is_playing
+              ) {
                 sendMediaControl("pause", effectiveDuration, media.playback_rate);
               }
             }}

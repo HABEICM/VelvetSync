@@ -13,6 +13,7 @@ import { useSettingsStore } from "./store/settingsStore";
 import { useRoomSocket } from "./hooks/useRoomSocket";
 import { useWebRTC } from "./hooks/useWebRTC";
 import {
+  closeCinemaWebview,
   getServerStatus,
   isTauriEnv,
   startLocalServer,
@@ -140,6 +141,7 @@ export const App: React.FC = () => {
   }, [lastServerUrl, session?.token, session?.isGuest]);
 
   const handleLeaveRoom = () => {
+    void closeCinemaWebview().catch(() => {});
     if (webrtc.screenSharing) {
       webrtc.stopScreenShare();
     }
@@ -296,6 +298,7 @@ export const App: React.FC = () => {
             <VideoPlayer
               webrtc={webrtc}
               onOpenScreenShare={() => setScreenModalOpen(true)}
+              hasOpenModal={screenModalOpen}
             />
           ) : (
             <MusicRoom />

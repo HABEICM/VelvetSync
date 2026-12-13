@@ -3,12 +3,14 @@ mod media_resolver;
 use std::sync::Mutex;
 
 use media_resolver::{check_binary_available, ResolvedMediaResult};
+use protocol::MediaItem;
 use serde::{Deserialize, Serialize};
 use sync_server::{get_local_ipv4_addresses, start_embedded_server, EmbeddedServerHandle};
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
 const CINEMA_WINDOW_LABEL: &str = "cinema-browser";
+const CINEMA_EMBED_LABEL: &str = "cinema-embed";
 
 const CINEMA_INIT_SCRIPT: &str = r#"
 (function() {
@@ -165,6 +167,11 @@ async fn resolve_media(url: String, mode: String) -> Result<ResolvedMediaResult,
 }
 
 #[tauri::command]
+async fn resolve_track_stream(target: String) -> Result<MediaItem, String> {
+    media_resolver::resolve_track_stream(target).await
+}
+
+#[tauri::command]
 async fn check_dependencies() -> DependenciesStatus {
     let (yt_dlp_available, ffmpeg_available) = tokio::join!(
         check_binary_available("yt-dlp"),
@@ -174,6 +181,80 @@ async fn check_dependencies() -> DependenciesStatus {
         yt_dlp_available,
         ffmpeg_available,
     }
+}
+
+#[tauri::command]
+async fn embed_cinema_webview(
+    app: tauri::AppHandle,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let trimmed = url.trim();
+    let parsed_url =
+        Url::parse(trimmed).map_err(|_| "Некорректный URL для встроенного плеера".to_string())?;
+    if parsed_url.scheme() != "http" && parsed_url.scheme() != "https" {
+        return Err("Поддерживаются только http:// и https:// ссылки".to_string());
+    }
+
+    if let Some(existing) = app.get_webview(CINEMA_EMBED_LABEL) {
+        let _ = existing.close();
+    }
+    if let Some(existing_popup) = app.get_webview_window(CINEMA_WINDOW_LABEL) {
+        let _ = existing_popup.close();
+    }
+
+    let main_window = app
+        .get_window("main")
+        .ok_or_else(|| "Главное окно VelvetSync не найдено".to_string())?;
+
+    let builder = tauri::webview::WebviewBuilder::new(
+        CINEMA_EMBED_LABEL,
+        WebviewUrl::External(parsed_url),
+    )
+    .initialization_script(CINEMA_INIT_SCRIPT);
+
+    main_window
+        .add_child(
+            builder,
+            LogicalPosition::new(x, y),
+            LogicalSize::new(width.max(100.0), height.max(100.0)),
+        )
+        .map_err(|e| format!("Не удалось встроить кино-плеер: {e}"))?;
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn resize_cinema_webview(
+    app: tauri::AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    if let Some(webview) = app.get_webview(CINEMA_EMBED_LABEL) {
+        webview
+            .set_position(LogicalPosition::new(x, y))
+            .map_err(|e| format!("Не удалось переместить кино-плеер: {e}"))?;
+        webview
+            .set_size(LogicalSize::new(width.max(1.0), height.max(1.0)))
+            .map_err(|e| format!("Не удалось изменить размер кино-плеера: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn close_cinema_webview(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(webview) = app.get_webview(CINEMA_EMBED_LABEL) {
+        let _ = webview.close();
+    }
+    if let Some(window) = app.get_webview_window(CINEMA_WINDOW_LABEL) {
+        let _ = window.close();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -217,10 +298,6 @@ async fn control_cinema_browser(
     action: String,
     position: f64,
 ) -> Result<(), String> {
-    let Some(window) = app.get_webview_window(CINEMA_WINDOW_LABEL) else {
-        return Ok(());
-    };
-
     let safe_action = match action.trim().to_ascii_lowercase().as_str() {
         "play" => "play",
         "pause" => "pause",
@@ -252,19 +329,24 @@ async fn control_cinema_browser(
         }})();"#,
     );
 
-    window
-        .eval(&script)
-        .map_err(|e| format!("Не удалось отправить команду в кино-браузер: {e}"))
+    if let Some(webview) = app.get_webview(CINEMA_EMBED_LABEL) {
+        return webview
+            .eval(&script)
+            .map_err(|e| format!("Не удалось отправить команду во встроенный плеер: {e}"));
+    }
+
+    if let Some(window) = app.get_webview_window(CINEMA_WINDOW_LABEL) {
+        return window
+            .eval(&script)
+            .map_err(|e| format!("Не удалось отправить команду в кино-браузер: {e}"));
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
 async fn close_cinema_browser(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window(CINEMA_WINDOW_LABEL) {
-        window
-            .close()
-            .map_err(|e| format!("Не удалось закрыть кино-браузер: {e}"))?;
-    }
-    Ok(())
+    close_cinema_webview(app).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -276,7 +358,11 @@ pub fn run() {
             stop_local_server,
             get_server_status,
             resolve_media,
+            resolve_track_stream,
             check_dependencies,
+            embed_cinema_webview,
+            resize_cinema_webview,
+            close_cinema_webview,
             open_cinema_browser,
             control_cinema_browser,
             close_cinema_browser

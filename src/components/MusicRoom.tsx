@@ -8,7 +8,10 @@ import {
   Pause,
   Play,
   Plus,
+  Repeat,
+  Repeat1,
   Search,
+  Shuffle,
   SkipBack,
   SkipForward,
   Trash2,
@@ -21,10 +24,12 @@ import {
 } from "../store/roomStore";
 import { useSettingsStore } from "../store/settingsStore";
 import { useRoomSocket } from "../hooks/useRoomSocket";
-import { resolveMedia } from "../hooks/useTauriApi";
+import { resolveMedia, resolveTrackStream } from "../hooks/useTauriApi";
 
 const musicBgUrl = new URL("../assets/music-bg.png", import.meta.url).href;
 const QUICK_REACTIONS = ["🔥", "😂", "❤️", "🍿", "👑", "👏"];
+
+type RepeatMode = "off" | "all" | "one";
 
 type SinkableMediaElement = HTMLMediaElement & {
   setSinkId?: (id: string) => Promise<void>;
@@ -73,7 +78,13 @@ export const MusicRoom: React.FC = () => {
   } = useRoomSocket();
 
   const [query, setQuery] = useState("");
-  const [resolving, setResolving] = useState(false);
+  const [resolvingQuery, setResolvingQuery] = useState(false);
+  const [resolvingStream, setResolvingStream] = useState(false);
+  const [resolvedDirectUrl, setResolvedDirectUrl] = useState<string>("");
+
+  const [shuffle, setShuffle] = useState(false);
+  const [repeatMode, setRepeatMode] = useState<RepeatMode>("off");
+
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [isSeeking, setIsSeeking] = useState(false);
@@ -84,15 +95,64 @@ export const MusicRoom: React.FC = () => {
   const hlsRef = useRef<Hls | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const suppressSyncUntilRef = useRef<number>(0);
+  const resolvedCacheRef = useRef<Map<string, string>>(new Map());
 
   const item = media.current;
   const queue = media.queue;
   const queueIndex = media.queue_index;
 
+  // Resolve lazy: URLs on-the-fly with local Map cache
+  useEffect(() => {
+    if (!item?.url) {
+      setResolvedDirectUrl("");
+      setResolvingStream(false);
+      return;
+    }
+
+    if (!item.url.startsWith("lazy:")) {
+      setResolvedDirectUrl(item.url);
+      setResolvingStream(false);
+      return;
+    }
+
+    const cached = resolvedCacheRef.current.get(item.url);
+    if (cached) {
+      setResolvedDirectUrl(cached);
+      setResolvingStream(false);
+      return;
+    }
+
+    let cancelled = false;
+    setResolvingStream(true);
+    setResolvedDirectUrl("");
+
+    resolveTrackStream(item.url)
+      .then((resolvedItem) => {
+        if (cancelled) return;
+        const streamUrl = resolvedItem.url;
+        resolvedCacheRef.current.set(item.url, streamUrl);
+        setResolvedDirectUrl(streamUrl);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        pushToast(`Не удалось загрузить трек: ${msg}`, "error");
+      })
+      .finally(() => {
+        if (!cancelled) setResolvingStream(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [item?.id, item?.url, pushToast]);
+
   const effectiveUrl = useMemo(() => {
-    if (!item?.url) return "";
-    return item.needs_proxy ? buildProxyUrl(serverUrl, item.url) : item.url;
-  }, [item, serverUrl]);
+    if (!resolvedDirectUrl || !item) return "";
+    return item.needs_proxy
+      ? buildProxyUrl(serverUrl, resolvedDirectUrl)
+      : resolvedDirectUrl;
+  }, [resolvedDirectUrl, item, serverUrl]);
 
   // Load audio source (supports direct + HLS)
   useEffect(() => {
@@ -101,6 +161,10 @@ export const MusicRoom: React.FC = () => {
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
+      }
+      if (audio && !effectiveUrl) {
+        audio.pause();
+        audio.removeAttribute("src");
       }
       return;
     }
@@ -128,7 +192,10 @@ export const MusicRoom: React.FC = () => {
       }
     };
 
-    if (item.source_type === "hls" && Hls.isSupported()) {
+    const isHlsStream =
+      item.source_type === "hls" || effectiveUrl.toLowerCase().includes(".m3u8");
+
+    if (isHlsStream && Hls.isSupported()) {
       const hls = new Hls({ enableWorker: true });
       hlsRef.current = hls;
       hls.loadSource(effectiveUrl);
@@ -167,7 +234,7 @@ export const MusicRoom: React.FC = () => {
   // Sync playback state on server sync events
   useEffect(() => {
     const audio = audioRef.current;
-    if (!audio || !item) return;
+    if (!audio || !item || !effectiveUrl) return;
 
     suppressSyncUntilRef.current = Date.now() + 350;
     const expected = computeExpectedPosition(media, clockOffsetMs);
@@ -189,7 +256,7 @@ export const MusicRoom: React.FC = () => {
     } else if (!media.is_playing && !audio.paused) {
       audio.pause();
     }
-  }, [lastSyncEventId, media, clockOffsetMs, item]);
+  }, [lastSyncEventId, media, clockOffsetMs, item, effectiveUrl]);
 
   // Real-time HTML5 Canvas Audio Visualizer (Warm Coral -> Amber gradient)
   useEffect(() => {
@@ -254,34 +321,33 @@ export const MusicRoom: React.FC = () => {
     const trimmed = query.trim();
     if (!trimmed) return;
 
-    setResolving(true);
+    setResolvingQuery(true);
     try {
       const res = await resolveMedia(trimmed, "music");
       if (res.items.length === 0) {
         pushToast("Треки по этой ссылке не найдены", "warning");
         return;
       }
-      if (!media.current && res.items.length === 1) {
+
+      const wasEmpty = !media.current;
+      sendQueueAdd(res.items);
+
+      if (wasEmpty) {
         sendMediaLoad(res.items[0], true);
-      } else {
-        sendQueueAdd(res.items);
-        if (!media.current) {
-          sendMediaLoad(res.items[0], true);
-        } else {
-          pushToast(
-            res.items.length > 1
-              ? `Добавлено треков в очередь: ${res.items.length}`
-              : `Добавлено в очередь: ${res.items[0].title}`,
-            "success"
-          );
-        }
       }
+
+      pushToast(
+        res.items.length > 1
+          ? `Добавлено треков в очередь: ${res.items.length}`
+          : `Добавлено в очередь: ${res.items[0].title}`,
+        "success"
+      );
       setQuery("");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      pushToast(`Ошибка добавления трека: ${msg}`, "error");
+      pushToast(`Ошибка добавления: ${msg}`, "error");
     } finally {
-      setResolving(false);
+      setResolvingQuery(false);
     }
   };
 
@@ -308,16 +374,72 @@ export const MusicRoom: React.FC = () => {
     sendMediaControl("seek", targetSec, 1);
   };
 
+  const pickNextIndex = (): number | null => {
+    if (queue.length === 0) return null;
+    if (shuffle && queue.length > 1) {
+      let rand = Math.floor(Math.random() * queue.length);
+      if (rand === queueIndex) {
+        rand = (rand + 1) % queue.length;
+      }
+      return rand;
+    }
+    if (queueIndex + 1 < queue.length) {
+      return queueIndex + 1;
+    }
+    if (repeatMode === "all") {
+      return 0;
+    }
+    return null;
+  };
+
   const handlePrev = () => {
     if (queue.length === 0) return;
+    if (currentTime > 3 && audioRef.current) {
+      handleSeekCommit(0);
+      return;
+    }
     const prevIdx = queueIndex > 0 ? queueIndex - 1 : queue.length - 1;
     sendQueueSelect(prevIdx);
   };
 
   const handleNext = () => {
     if (queue.length === 0) return;
-    const nextIdx = queueIndex + 1 < queue.length ? queueIndex + 1 : 0;
-    sendQueueSelect(nextIdx);
+    const nextIdx =
+      pickNextIndex() ?? (queue.length > 1 ? 0 : queueIndex);
+    if (nextIdx !== null) {
+      sendQueueSelect(nextIdx);
+    }
+  };
+
+  const handleTrackEnded = () => {
+    if (repeatMode === "one" && audioRef.current) {
+      suppressSyncUntilRef.current = Date.now() + 350;
+      audioRef.current.currentTime = 0;
+      audioRef.current.play().catch(() => {});
+      sendMediaControl("seek", 0, 1);
+      sendMediaControl("play", 0, 1);
+      return;
+    }
+
+    const nextIdx = pickNextIndex();
+    if (nextIdx !== null) {
+      sendQueueSelect(nextIdx);
+    } else if (media.is_playing) {
+      sendMediaControl("pause", effectiveDuration, 1);
+    }
+  };
+
+  const cycleRepeat = () => {
+    setRepeatMode((prev) =>
+      prev === "off" ? "all" : prev === "all" ? "one" : "off"
+    );
+  };
+
+  const handleClearQueue = () => {
+    for (let i = queue.length - 1; i >= 0; i--) {
+      sendQueueRemove(i);
+    }
+    pushToast("Очередь очищена", "info");
   };
 
   const effectiveDuration = duration || item?.duration_sec || 0;
@@ -344,16 +466,10 @@ export const MusicRoom: React.FC = () => {
             setDuration(e.currentTarget.duration);
           }
         }}
-        onEnded={() => {
-          if (queue.length > 1 && queueIndex + 1 < queue.length) {
-            sendQueueSelect(queueIndex + 1);
-          } else if (media.is_playing) {
-            sendMediaControl("pause", effectiveDuration, 1);
-          }
-        }}
+        onEnded={handleTrackEnded}
       />
 
-      {/* Top Search / URL Bar */}
+      {/* Top Search / Playlist URL Bar */}
       <form
         onSubmit={handleAddTrack}
         className="glass-panel rounded-2xl p-2 flex items-center gap-2"
@@ -364,19 +480,19 @@ export const MusicRoom: React.FC = () => {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Ссылка на трек или плейлист (YouTube, VK, Spotify, Яндекс Музыка, SoundCloud)..."
+            placeholder="Трек или целый плейлист (YouTube, Spotify, VK, Яндекс Музыка, SoundCloud)..."
             className="glass-input pl-10 pr-3 py-2 text-xs sm:text-sm rounded-xl"
           />
         </div>
         <button
           type="submit"
-          disabled={resolving || !query.trim()}
+          disabled={resolvingQuery || !query.trim()}
           className="velvet-btn px-4 py-2 text-xs sm:text-sm rounded-xl shrink-0"
         >
-          {resolving ? (
+          {resolvingQuery ? (
             <>
               <Loader2 className="w-4 h-4 animate-spin" />
-              <span>Поиск...</span>
+              <span>Импорт...</span>
             </>
           ) : (
             <>
@@ -446,10 +562,20 @@ export const MusicRoom: React.FC = () => {
                   </div>
                 )}
               </div>
-              {!media.is_playing && media.last_actor && item && (
-                <span className="absolute -bottom-2.5 left-1/2 -translate-x-1/2 whitespace-nowrap px-3 py-0.5 rounded-full glass-panel border border-[#F5A623]/40 text-[11px] text-amber-200">
-                  На паузе: {media.last_actor}
+
+              {resolvingStream ? (
+                <span className="absolute -bottom-2.5 left-1/2 -translate-x-1/2 whitespace-nowrap px-3 py-0.5 rounded-full glass-panel border border-[#FF4D4D]/45 text-[11px] text-[#FF8585] inline-flex items-center gap-1.5">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <span>Загрузка аудиопотока...</span>
                 </span>
+              ) : (
+                !media.is_playing &&
+                media.last_actor &&
+                item && (
+                  <span className="absolute -bottom-2.5 left-1/2 -translate-x-1/2 whitespace-nowrap px-3 py-0.5 rounded-full glass-panel border border-[#F5A623]/40 text-[11px] text-amber-200">
+                    На паузе: {media.last_actor}
+                  </span>
+                )
               )}
             </div>
 
@@ -459,16 +585,16 @@ export const MusicRoom: React.FC = () => {
             <p className="text-xs sm:text-sm text-zinc-400 mt-1 max-w-sm truncate">
               {item
                 ? item.artist || "Синхронное воспроизведение VelvetSync"
-                : "Добавьте трек или плейлист сверху, чтобы слушать вместе"}
+                : "Вставьте ссылку на трек или плейлист до 50 треков сверху"}
             </p>
 
             {/* Real-time Audio Visualizer Canvas */}
-            <div className="w-full max-w-md mt-5">
+            <div className="w-full max-w-md mt-4">
               <canvas
                 ref={canvasRef}
                 width={420}
-                height={54}
-                className="w-full h-14 opacity-95"
+                height={52}
+                className="w-full h-13 opacity-95"
               />
             </div>
 
@@ -500,7 +626,7 @@ export const MusicRoom: React.FC = () => {
                 min={0}
                 max={effectiveDuration || 100}
                 step={0.1}
-                disabled={!item}
+                disabled={!item || resolvingStream}
                 value={Math.min(displayedTime, effectiveDuration || 100)}
                 onMouseDown={() => {
                   setIsSeeking(true);
@@ -523,8 +649,9 @@ export const MusicRoom: React.FC = () => {
             </div>
 
             {/* Transport & Volume */}
-            <div className="flex items-center justify-between gap-4">
-              <div className="flex items-center gap-2">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              {/* Volume */}
+              <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => setLocalMuted((m) => !m)}
@@ -547,47 +674,88 @@ export const MusicRoom: React.FC = () => {
                     setMasterMediaVolume(Number(e.target.value));
                   }}
                   style={{ "--slider-pct": volPct } as React.CSSProperties}
-                  className="velvet-slider w-24"
+                  className="velvet-slider w-20 sm:w-24"
                 />
               </div>
 
-              <div className="flex items-center gap-2">
+              {/* Shuffle · Prev · Play/Pause · Next · Repeat */}
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShuffle((s) => !s)}
+                  className={`p-2 rounded-xl border transition-colors ${
+                    shuffle
+                      ? "bg-[#FF4D4D]/20 border-[#FF4D4D]/45 text-[#FF8585]"
+                      : "bg-white/[0.04] border-transparent text-zinc-400 hover:text-white hover:bg-white/[0.08]"
+                  }`}
+                  title={shuffle ? "Перемешивание вкл." : "Перемешивание выкл."}
+                >
+                  <Shuffle className="w-4 h-4" />
+                </button>
+
                 <button
                   type="button"
                   onClick={handlePrev}
-                  disabled={queue.length < 2}
+                  disabled={queue.length === 0}
                   className="glass-btn p-2.5 rounded-2xl"
                   title="Предыдущий трек"
                 >
                   <SkipBack className="w-4 h-4" />
                 </button>
+
                 <button
                   type="button"
                   onClick={handleTogglePlay}
-                  disabled={!item}
+                  disabled={!item || resolvingStream}
                   className="velvet-btn w-12 h-12 rounded-2xl p-0"
                   title={media.is_playing ? "Пауза" : "Играть"}
                 >
-                  {media.is_playing ? (
+                  {resolvingStream ? (
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                  ) : media.is_playing ? (
                     <Pause className="w-5 h-5" />
                   ) : (
                     <Play className="w-5 h-5 fill-white ml-0.5" />
                   )}
                 </button>
+
                 <button
                   type="button"
                   onClick={handleNext}
-                  disabled={queue.length < 2}
+                  disabled={queue.length === 0}
                   className="glass-btn p-2.5 rounded-2xl"
                   title="Следующий трек"
                 >
                   <SkipForward className="w-4 h-4" />
                 </button>
+
+                <button
+                  type="button"
+                  onClick={cycleRepeat}
+                  className={`p-2 rounded-xl border transition-colors ${
+                    repeatMode !== "off"
+                      ? "bg-[#F5A623]/20 border-[#F5A623]/45 text-[#F5A623]"
+                      : "bg-white/[0.04] border-transparent text-zinc-400 hover:text-white hover:bg-white/[0.08]"
+                  }`}
+                  title={
+                    repeatMode === "off"
+                      ? "Повтор выкл."
+                      : repeatMode === "all"
+                      ? "Повтор всей очереди"
+                      : "Повтор одного трека"
+                  }
+                >
+                  {repeatMode === "one" ? (
+                    <Repeat1 className="w-4 h-4" />
+                  ) : (
+                    <Repeat className="w-4 h-4" />
+                  )}
+                </button>
               </div>
 
-              <div className="hidden sm:block w-28 text-right text-[11px] font-mono text-zinc-500">
+              <div className="hidden sm:block w-24 text-right text-[11px] font-mono text-zinc-500">
                 {queue.length > 0
-                  ? `Трек ${Math.max(1, queueIndex + 1)} / ${queue.length}`
+                  ? `${Math.max(1, queueIndex + 1)} / ${queue.length}`
                   : "0 треков"}
               </div>
             </div>
@@ -596,14 +764,25 @@ export const MusicRoom: React.FC = () => {
 
         {/* Shared Queue List */}
         <div className="lg:col-span-5 glass-panel rounded-3xl flex flex-col min-h-0 overflow-hidden">
-          <div className="px-4 py-3 border-b border-white/[0.07] flex items-center justify-between">
+          <div className="px-4 py-3 border-b border-white/[0.07] flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-300">
               <ListMusic className="w-4 h-4 text-[#FF6B4A]" />
               <span>Общая очередь</span>
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-mono bg-white/5 text-zinc-400">
+                {queue.length}
+              </span>
             </div>
-            <span className="px-2 py-0.5 rounded-full text-[11px] font-mono bg-white/5 text-zinc-400">
-              {queue.length}
-            </span>
+
+            {queue.length > 0 && (
+              <button
+                type="button"
+                onClick={handleClearQueue}
+                className="text-[11px] text-zinc-400 hover:text-[#FF6B6B] transition-colors"
+                title="Очистить всю очередь"
+              >
+                Очистить
+              </button>
+            )}
           </div>
 
           <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
@@ -612,7 +791,7 @@ export const MusicRoom: React.FC = () => {
                 <Music className="w-8 h-8 mb-2 opacity-30" />
                 <p className="text-xs">Очередь треков пока пуста</p>
                 <p className="text-[11px] text-zinc-500/80 mt-1">
-                  Любой участник может добавить трек или целый плейлист
+                  Любой участник может добавить трек или плейлист до 50 треков
                 </p>
               </div>
             ) : (
@@ -629,7 +808,7 @@ export const MusicRoom: React.FC = () => {
                         : "bg-[#1A1D24] border-transparent hover:bg-[#222630] hover:border-white/[0.08]"
                     }`}
                   >
-                    <div className="w-10 h-10 rounded-xl overflow-hidden bg-[#101217] border border-white/10 shrink-0 flex items-center justify-center">
+                    <div className="relative w-10 h-10 rounded-xl overflow-hidden bg-[#101217] border border-white/10 shrink-0 flex items-center justify-center">
                       {track.thumbnail ? (
                         <img
                           src={track.thumbnail}
@@ -638,6 +817,19 @@ export const MusicRoom: React.FC = () => {
                         />
                       ) : (
                         <Music className="w-4 h-4 text-[#FF6B4A]" />
+                      )}
+                      {isCurrent && media.is_playing && (
+                        <div className="absolute inset-0 bg-black/55 flex items-end justify-center gap-[2px] pb-2">
+                          <span className="w-[3px] h-3 bg-[#FF4D4D] rounded-full animate-pulse" />
+                          <span
+                            className="w-[3px] h-4 bg-[#FF6B4A] rounded-full animate-pulse"
+                            style={{ animationDelay: "0.2s" }}
+                          />
+                          <span
+                            className="w-[3px] h-2.5 bg-[#F5A623] rounded-full animate-pulse"
+                            style={{ animationDelay: "0.4s" }}
+                          />
+                        </div>
                       )}
                     </div>
 
@@ -649,11 +841,15 @@ export const MusicRoom: React.FC = () => {
                       >
                         {track.title}
                       </div>
-                      <div className="text-[11px] text-zinc-400 truncate mt-0.5">
-                        {track.artist || "Аудио"}
-                        {track.duration_sec
-                          ? ` · ${formatTime(track.duration_sec)}`
-                          : ""}
+                      <div className="text-[11px] text-zinc-400 truncate mt-0.5 flex items-center gap-1.5">
+                        <span className="truncate">
+                          {track.artist || "Аудио"}
+                        </span>
+                        {track.duration_sec ? (
+                          <span className="font-mono text-zinc-500 shrink-0">
+                            · {formatTime(track.duration_sec)}
+                          </span>
+                        ) : null}
                       </div>
                     </div>
 
