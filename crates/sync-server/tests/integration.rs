@@ -279,6 +279,78 @@ async fn room_sync_playback_and_rtc_signaling() {
         other => panic!("Expected RtcSignal on B, got {other:?}"),
     }
 
+    // Verify VoiceAudio relay: A sends audio -> B and C receive it, A does not
+    send_client(
+        &mut client_a,
+        &ClientMessage::VoiceAudio {
+            pcm_b64: "AAAA//8AAQ==".to_string(),
+            sample_rate: 16_000,
+        },
+    )
+    .await;
+
+    for client in [&mut client_b, &mut client_c] {
+        match recv_server(client).await {
+            ServerMessage::VoiceAudio {
+                from_peer_id,
+                pcm_b64,
+                sample_rate,
+            } => {
+                assert_eq!(from_peer_id, peer_a_id);
+                assert_eq!(pcm_b64, "AAAA//8AAQ==");
+                assert_eq!(sample_rate, 16_000);
+            }
+            other => panic!("Expected VoiceAudio relay, got {other:?}"),
+        }
+    }
+
+    // Confirm sender A did not receive its own VoiceAudio (next reply to Ping is Pong)
+    send_client(
+        &mut client_a,
+        &ClientMessage::Ping {
+            client_ts_ms: 999999,
+        },
+    )
+    .await;
+    match recv_server(&mut client_a).await {
+        ServerMessage::Pong { client_ts_ms, .. } => assert_eq!(client_ts_ms, 999999),
+        other => panic!("Expected Pong on A (no self VoiceAudio echo), got {other:?}"),
+    }
+
+    // Verify ChatMessage -> DeleteChatMessage broadcast
+    send_client(
+        &mut client_b,
+        &ClientMessage::ChatMessage {
+            text: "Temporary message".to_string(),
+        },
+    )
+    .await;
+    let chat_msg_id = match recv_server(&mut client_b).await {
+        ServerMessage::ChatMessage { message } => {
+            assert_eq!(message.text, "Temporary message");
+            message.id
+        }
+        other => panic!("Expected ChatMessage on B, got {other:?}"),
+    };
+    let _ = recv_server(&mut client_a).await;
+    let _ = recv_server(&mut client_c).await;
+
+    send_client(
+        &mut client_b,
+        &ClientMessage::DeleteChatMessage {
+            message_id: chat_msg_id.clone(),
+        },
+    )
+    .await;
+    for client in [&mut client_a, &mut client_b, &mut client_c] {
+        match recv_server(client).await {
+            ServerMessage::ChatMessageDeleted { message_id } => {
+                assert_eq!(message_id, chat_msg_id);
+            }
+            other => panic!("Expected ChatMessageDeleted, got {other:?}"),
+        }
+    }
+
     // Verify Ping -> Pong works
     send_client(
         &mut client_c,
@@ -916,6 +988,34 @@ async fn profile_friends_and_dm_endpoints() {
     assert_eq!(dm_history.len(), 1);
     assert_eq!(dm_history[0].id, created_dm.id);
     assert_eq!(dm_history[0].from_username, alice_name);
+
+    // 9. Bob cannot delete Alice's DM (403); Alice deletes it (200) -> 404 on repeat
+    let bob_del = http
+        .delete(format!("{base}/api/dm/{alice_name}/{}", created_dm.id))
+        .header("authorization", format!("Bearer {}", bob.token))
+        .send()
+        .await
+        .expect("bob delete dm");
+    assert_eq!(bob_del.status().as_u16(), 403);
+
+    let alice_del = http
+        .delete(format!("{base}/api/dm/{bob_name}/{}", created_dm.id))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .send()
+        .await
+        .expect("alice delete dm");
+    assert_eq!(alice_del.status().as_u16(), 200);
+    let del_json: serde_json::Value =
+        serde_json::from_str(&alice_del.text().await.unwrap()).unwrap();
+    assert_eq!(del_json["deleted"], true);
+
+    let repeat_del = http
+        .delete(format!("{base}/api/dm/{bob_name}/{}", created_dm.id))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .send()
+        .await
+        .expect("repeat delete dm");
+    assert_eq!(repeat_del.status().as_u16(), 404);
 
     server.shutdown();
 }

@@ -96,15 +96,24 @@ export const MusicRoom: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const suppressSyncUntilRef = useRef<number>(0);
   const resolvedCacheRef = useRef<Map<string, string>>(new Map());
+  const resolvedUrlsRef = useRef<Map<string, string>>(new Map());
+  const retriedTrackIdsRef = useRef<Set<string>>(new Set());
 
   const item = media.current;
   const queue = media.queue;
   const queueIndex = media.queue_index;
 
-  // Resolve lazy: URLs on-the-fly with local Map cache
+  // Resolve lazy: URLs on-the-fly with local Map cache (and reuse per-item locally re-resolved URLs)
   useEffect(() => {
     if (!item?.url) {
       setResolvedDirectUrl("");
+      setResolvingStream(false);
+      return;
+    }
+
+    const localOverride = resolvedUrlsRef.current.get(item.id);
+    if (localOverride) {
+      setResolvedDirectUrl(localOverride);
       setResolvingStream(false);
       return;
     }
@@ -131,6 +140,7 @@ export const MusicRoom: React.FC = () => {
         if (cancelled) return;
         const streamUrl = resolvedItem.url;
         resolvedCacheRef.current.set(item.url, streamUrl);
+        resolvedUrlsRef.current.set(item.id, streamUrl);
         setResolvedDirectUrl(streamUrl);
       })
       .catch((err) => {
@@ -149,6 +159,8 @@ export const MusicRoom: React.FC = () => {
 
   const effectiveUrl = useMemo(() => {
     if (!resolvedDirectUrl || !item) return "";
+    const hasLocalOverride = resolvedUrlsRef.current.get(item.id) === resolvedDirectUrl;
+    if (hasLocalOverride) return resolvedDirectUrl;
     return item.needs_proxy
       ? buildProxyUrl(serverUrl, resolvedDirectUrl)
       : resolvedDirectUrl;
@@ -453,11 +465,62 @@ export const MusicRoom: React.FC = () => {
       : "0%";
   const volPct = `${localMuted || deafened ? 0 : masterMediaVolume}%`;
 
+  const handleAudioError = () => {
+    if (!item || !effectiveUrl) return;
+    if (retriedTrackIdsRef.current.has(item.id)) return;
+    retriedTrackIdsRef.current.add(item.id);
+
+    const trackId = item.id;
+    const fallbackQuery =
+      item.original_url ||
+      `ytsearch1:${item.artist ? `${item.artist} ` : ""}${item.title}`;
+
+    setResolvingStream(true);
+    void resolveTrackStream(fallbackQuery)
+      .then((resolved) => {
+        if (!resolved?.url) return;
+        resolvedUrlsRef.current.set(trackId, resolved.url);
+        const currentState = useRoomStore.getState();
+        if (currentState.media.current?.id !== trackId) return;
+        setResolvedDirectUrl(resolved.url);
+        const audio = audioRef.current;
+        if (audio) {
+          const expected = computeExpectedPosition(
+            currentState.media,
+            currentState.clockOffsetMs
+          );
+          audio.src = resolved.url;
+          audio.load();
+          const onReady = () => {
+            suppressSyncUntilRef.current = Date.now() + 400;
+            if (Number.isFinite(expected) && expected > 0) {
+              try {
+                audio.currentTime = expected;
+              } catch {
+                // Ignore seek before metadata
+              }
+            }
+            if (useRoomStore.getState().media.is_playing) {
+              audio.play().catch(() => {});
+            }
+          };
+          audio.addEventListener("loadedmetadata", onReady, { once: true });
+        }
+      })
+      .catch(() => {
+        // Keep UI clean without noisy error toast on fallback failure
+      })
+      .finally(() => {
+        setResolvingStream(false);
+      });
+  };
+
   return (
     <div className="flex flex-col flex-1 min-h-0 gap-3">
       {/* Hidden synced audio element */}
       <audio
         ref={audioRef}
+        onError={handleAudioError}
         onTimeUpdate={(e) => {
           if (!isSeeking) setCurrentTime(e.currentTarget.currentTime);
         }}

@@ -150,6 +150,9 @@ pub enum ClientMessage {
     ChatMessage {
         text: String,
     },
+    DeleteChatMessage {
+        message_id: String,
+    },
     MediaLoad {
         item: MediaItem,
         autoplay: bool,
@@ -179,6 +182,10 @@ pub enum ClientMessage {
         deafened: bool,
         speaking: bool,
         screen_sharing: bool,
+    },
+    VoiceAudio {
+        pcm_b64: String,
+        sample_rate: u32,
     },
     RtcSignal {
         target_peer_id: String,
@@ -241,8 +248,16 @@ pub enum ServerMessage {
         speaking: bool,
         screen_sharing: bool,
     },
+    VoiceAudio {
+        from_peer_id: String,
+        pcm_b64: String,
+        sample_rate: u32,
+    },
     ChatMessage {
         message: ChatMessageItem,
+    },
+    ChatMessageDeleted {
+        message_id: String,
     },
     MediaLoaded {
         item: MediaItem,
@@ -340,6 +355,9 @@ mod tests {
             ClientMessage::ChatMessage {
                 text: "Hello everyone!".to_string(),
             },
+            ClientMessage::DeleteChatMessage {
+                message_id: "chat-1".to_string(),
+            },
             ClientMessage::MediaLoad {
                 item: sample_media_item(),
                 autoplay: true,
@@ -364,6 +382,10 @@ mod tests {
                 deafened: false,
                 speaking: false,
                 screen_sharing: true,
+            },
+            ClientMessage::VoiceAudio {
+                pcm_b64: "AAAA//8AAQ==".to_string(),
+                sample_rate: 16_000,
             },
             ClientMessage::RtcSignal {
                 target_peer_id: "peer-2".to_string(),
@@ -471,7 +493,21 @@ mod tests {
                     screen_sharing: false,
                 },
             ),
+            (
+                "voice_audio",
+                ServerMessage::VoiceAudio {
+                    from_peer_id: "peer-1".to_string(),
+                    pcm_b64: "AAAA//8AAQ==".to_string(),
+                    sample_rate: 16_000,
+                },
+            ),
             ("chat_message", ServerMessage::ChatMessage { message: chat }),
+            (
+                "chat_message_deleted",
+                ServerMessage::ChatMessageDeleted {
+                    message_id: "chat-1".to_string(),
+                },
+            ),
             (
                 "media_loaded",
                 ServerMessage::MediaLoaded {

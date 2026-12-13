@@ -105,6 +105,10 @@ export type ClientMessage =
       text: string;
     }
   | {
+      type: "delete_chat_message";
+      message_id: string;
+    }
+  | {
       type: "media_load";
       item: MediaItem;
       autoplay: boolean;
@@ -139,6 +143,11 @@ export type ClientMessage =
       deafened: boolean;
       speaking: boolean;
       screen_sharing: boolean;
+    }
+  | {
+      type: "voice_audio";
+      pcm_b64: string;
+      sample_rate: number;
     }
   | {
       type: "rtc_signal";
@@ -210,8 +219,18 @@ export type ServerMessage =
       screen_sharing: boolean;
     }
   | {
+      type: "voice_audio";
+      from_peer_id: string;
+      pcm_b64: string;
+      sample_rate: number;
+    }
+  | {
       type: "chat_message";
       message: ChatMessageItem;
+    }
+  | {
+      type: "chat_message_deleted";
+      message_id: string;
     }
   | {
       type: "media_loaded";

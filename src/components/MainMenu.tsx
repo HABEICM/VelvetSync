@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   ArrowRight,
   Camera,
@@ -21,6 +22,8 @@ import {
   Lock,
   LogOut,
   MessageCircle,
+  Mic,
+  MicOff,
   Music,
   Palette,
   Play,
@@ -32,11 +35,13 @@ import {
   Star,
   Trash2,
   Users,
+  Volume2,
   Wifi,
 } from "lucide-react";
 import { useRoomStore } from "../store/roomStore";
 import { useSettingsStore } from "../store/settingsStore";
 import { useRoomSocket } from "../hooks/useRoomSocket";
+import { playUiSound } from "../hooks/useUiSounds";
 import {
   checkDependencies,
   checkForUpdates,
@@ -307,6 +312,40 @@ function generateRoomCode(mode: RoomMode): string {
   return `${prefix}-${num}`;
 }
 
+type SinkableAudioContext = AudioContext & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
+
+type SinkableAudioElement = HTMLAudioElement & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
+
+function filterMenuAudioDevices(
+  devices: MediaDeviceInfo[],
+  kind: "audioinput" | "audiooutput"
+): MediaDeviceInfo[] {
+  const byKind = devices.filter((d) => d.kind === kind);
+  const realDevices = byKind.filter(
+    (d) =>
+      d.deviceId &&
+      d.deviceId !== "default" &&
+      d.deviceId !== "communications"
+  );
+  const source =
+    realDevices.length > 0
+      ? realDevices
+      : byKind.filter((d) => d.deviceId !== "communications");
+  const seen = new Set<string>();
+  const result: MediaDeviceInfo[] = [];
+  for (const d of source) {
+    const key = d.deviceId || `${d.kind}:${d.label}:${result.length}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(d);
+  }
+  return result;
+}
+
 function compressAvatarToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -362,6 +401,10 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const themePreset = useSettingsStore((s) => s.themePreset);
   const setThemePreset = useSettingsStore((s) => s.setThemePreset);
   const personalRatings = useSettingsStore((s) => s.personalRatings);
+  const selectedMicId = useSettingsStore((s) => s.selectedMicId);
+  const setSelectedMicId = useSettingsStore((s) => s.setSelectedMicId);
+  const selectedSpeakerId = useSettingsStore((s) => s.selectedSpeakerId);
+  const setSelectedSpeakerId = useSettingsStore((s) => s.setSelectedSpeakerId);
 
   const { connect } = useRoomSocket();
 
@@ -404,6 +447,219 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const [editStatus, setEditStatus] = useState(session.user.status_text || "");
   const [savingProfile, setSavingProfile] = useState(false);
   const avatarFileInputRef = useRef<HTMLInputElement>(null);
+
+  // Audio Devices & Mic/Speaker Self-Test state (in «Профиль и Сервер» tab)
+  const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
+  const [speakerDevices, setSpeakerDevices] = useState<MediaDeviceInfo[]>([]);
+  const [refreshingAudio, setRefreshingAudio] = useState(false);
+  const [micTestActive, setMicTestActive] = useState(false);
+  const [micTestLevel, setMicTestLevel] = useState(0);
+  const [micTestError, setMicTestError] = useState<string | null>(null);
+  const micTestStreamRef = useRef<MediaStream | null>(null);
+  const micTestCtxRef = useRef<AudioContext | null>(null);
+  const micTestAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const micTestRafRef = useRef<number | null>(null);
+
+  const stopMicTest = useCallback(() => {
+    if (micTestRafRef.current !== null) {
+      cancelAnimationFrame(micTestRafRef.current);
+      micTestRafRef.current = null;
+    }
+    if (micTestAudioElRef.current) {
+      try {
+        micTestAudioElRef.current.pause();
+        micTestAudioElRef.current.srcObject = null;
+      } catch {
+        // Ignore cleanup errors
+      }
+      micTestAudioElRef.current = null;
+    }
+    if (micTestStreamRef.current) {
+      for (const track of micTestStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      micTestStreamRef.current = null;
+    }
+    if (micTestCtxRef.current) {
+      void micTestCtxRef.current.close().catch(() => {});
+      micTestCtxRef.current = null;
+    }
+    setMicTestActive(false);
+    setMicTestLevel(0);
+  }, []);
+
+  const refreshAudioDevices = useCallback(
+    async (requestPermission = false) => {
+      if (!navigator.mediaDevices?.enumerateDevices) return;
+      setRefreshingAudio(true);
+      try {
+        if (requestPermission && navigator.mediaDevices.getUserMedia) {
+          try {
+            const tempStream = await navigator.mediaDevices.getUserMedia({
+              audio: true,
+            });
+            for (const track of tempStream.getTracks()) {
+              track.stop();
+            }
+          } catch {
+            // Permission may be denied; still enumerate available devices
+          }
+        }
+        const all = await navigator.mediaDevices.enumerateDevices();
+        setMicDevices(filterMenuAudioDevices(all, "audioinput"));
+        setSpeakerDevices(filterMenuAudioDevices(all, "audiooutput"));
+      } catch {
+        // Ignore enumeration errors
+      } finally {
+        setRefreshingAudio(false);
+      }
+    },
+    []
+  );
+
+  const startMicTest = useCallback(
+    async (overrideMicId?: string) => {
+      stopMicTest();
+      setMicTestError(null);
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setMicTestError("Браузер не поддерживает доступ к микрофону");
+        return;
+      }
+
+      const targetMicId =
+        overrideMicId !== undefined ? overrideMicId : selectedMicId;
+
+      try {
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: targetMicId
+              ? {
+                  deviceId: { exact: targetMicId },
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                  autoGainControl: false,
+                }
+              : {
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                  autoGainControl: false,
+                },
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        }
+
+        micTestStreamRef.current = stream;
+
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext })
+            .webkitAudioContext;
+        const ctx = new AudioCtx();
+        micTestCtxRef.current = ctx;
+        if (ctx.state === "suspended") {
+          await ctx.resume().catch(() => {});
+        }
+
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 512;
+        analyser.smoothingTimeConstant = 0.65;
+        source.connect(analyser);
+
+        const sinkableCtx = ctx as SinkableAudioContext;
+        if (selectedSpeakerId && typeof sinkableCtx.setSinkId === "function") {
+          await sinkableCtx.setSinkId(selectedSpeakerId).catch(() => {});
+          source.connect(ctx.destination);
+        } else if (
+          selectedSpeakerId &&
+          typeof (HTMLAudioElement.prototype as SinkableAudioElement)
+            .setSinkId === "function"
+        ) {
+          const dest = ctx.createMediaStreamDestination();
+          source.connect(dest);
+          const audioEl = new Audio();
+          audioEl.srcObject = dest.stream;
+          audioEl.autoplay = true;
+          micTestAudioElRef.current = audioEl;
+          await (audioEl as SinkableAudioElement)
+            .setSinkId?.(selectedSpeakerId)
+            .catch(() => {});
+          await audioEl.play().catch(() => {});
+        } else {
+          source.connect(ctx.destination);
+        }
+
+        setMicTestActive(true);
+        void refreshAudioDevices(false);
+
+        const data = new Uint8Array(analyser.fftSize);
+        const tick = () => {
+          if (!micTestCtxRef.current || !micTestStreamRef.current) return;
+          analyser.getByteTimeDomainData(data);
+          let sumSq = 0;
+          for (let i = 0; i < data.length; i += 1) {
+            const norm = (data[i] - 128) / 128;
+            sumSq += norm * norm;
+          }
+          const rms = Math.sqrt(sumSq / data.length);
+          const pct = Math.min(100, Math.round(rms * 320));
+          setMicTestLevel(pct);
+          micTestRafRef.current = requestAnimationFrame(tick);
+        };
+        micTestRafRef.current = requestAnimationFrame(tick);
+      } catch (err) {
+        stopMicTest();
+        const msg =
+          err instanceof Error
+            ? err.message
+            : "Не удалось получить доступ к микрофону";
+        setMicTestError(msg);
+        pushToast(`Ошибка микрофона: ${msg}`, "error");
+      }
+    },
+    [selectedMicId, selectedSpeakerId, stopMicTest, refreshAudioDevices, pushToast]
+  );
+
+  // Enumerate devices when entering «Профиль и Сервер» tab & stop mic test when leaving
+  useEffect(() => {
+    if (activeTab === "settings") {
+      void refreshAudioDevices(false);
+    } else if (micTestActive) {
+      stopMicTest();
+    }
+  }, [activeTab, refreshAudioDevices, micTestActive, stopMicTest]);
+
+  // Listen to device plug/unplug events
+  useEffect(() => {
+    if (!navigator.mediaDevices?.addEventListener) return;
+    const onChange = () => void refreshAudioDevices(false);
+    navigator.mediaDevices.addEventListener("devicechange", onChange);
+    return () => {
+      navigator.mediaDevices.removeEventListener("devicechange", onChange);
+    };
+  }, [refreshAudioDevices]);
+
+  // Apply speaker change live during mic self-test
+  useEffect(() => {
+    if (!micTestActive) return;
+    const ctx = micTestCtxRef.current as SinkableAudioContext | null;
+    if (ctx && typeof ctx.setSinkId === "function") {
+      void ctx.setSinkId(selectedSpeakerId || "").catch(() => {});
+    }
+    const audioEl = micTestAudioElRef.current as SinkableAudioElement | null;
+    if (audioEl && typeof audioEl.setSinkId === "function") {
+      void audioEl.setSinkId(selectedSpeakerId || "").catch(() => {});
+    }
+  }, [selectedSpeakerId, micTestActive]);
+
+  // Ensure mic test tracks are always cleaned up on unmount
+  useEffect(() => {
+    return () => {
+      stopMicTest();
+    };
+  }, [stopMicTest]);
 
   useEffect(() => {
     setEditName(session.user.display_name);
@@ -1001,7 +1257,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 <div>
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium accent-pill mb-2.5">
                     <Sparkles className="w-3 h-3" />
-                    <span>VelvetSync v0.7.0 · Cinema Pro Edition</span>
+                    <span>VelvetSync v0.8.0 · Cinema Pro Edition</span>
                   </div>
                   <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
                     Привет, {session.user.display_name}!
@@ -1914,6 +2170,166 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               </div>
             </div>
 
+            {/* Audio Settings: Mic & Speaker Self-Test Card */}
+            <div className="glass-card rounded-3xl p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl accent-pill flex items-center justify-center shrink-0">
+                    <Headphones className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-white">
+                      Звук: Микрофон и Динамики
+                    </h3>
+                    <p className="text-[11px] text-zinc-400">
+                      Настройте и проверьте микрофон с наушниками до входа в
+                      комнату
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={refreshingAudio}
+                  onClick={() => void refreshAudioDevices(true)}
+                  className="glass-btn px-3 py-1.5 text-xs rounded-xl self-start sm:self-center shrink-0"
+                  title="Обновить список устройств (запросит доступ к микрофону, если названия скрыты)"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${
+                      refreshingAudio ? "animate-spin" : ""
+                    }`}
+                  />
+                  <span>Обновить устройства</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {/* Microphone Input */}
+                <div className="space-y-1.5">
+                  <label className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
+                    <Mic className="w-3.5 h-3.5 accent-text" />
+                    <span>Микрофон (Ввод)</span>
+                  </label>
+                  <select
+                    value={selectedMicId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setSelectedMicId(nextId);
+                      if (micTestActive) {
+                        void startMicTest(nextId);
+                      }
+                    }}
+                    className="glass-input py-2 px-3 text-xs rounded-xl bg-[#0F1219]"
+                  >
+                    <option value="">По умолчанию (Системный)</option>
+                    {micDevices.map((dev, i) => (
+                      <option key={dev.deviceId || i} value={dev.deviceId}>
+                        {dev.label || `Микрофон ${i + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Speaker / Headphones Output */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
+                      <Volume2 className="w-3.5 h-3.5 text-[#F5A623]" />
+                      <span>Динамики / Наушники (Вывод)</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => playUiSound("test")}
+                      className="text-[11px] font-semibold accent-text hover:underline transition-colors shrink-0"
+                    >
+                      Проверить динамики
+                    </button>
+                  </div>
+                  <select
+                    value={selectedSpeakerId}
+                    onChange={(e) => setSelectedSpeakerId(e.target.value)}
+                    className="glass-input py-2 px-3 text-xs rounded-xl bg-[#0F1219]"
+                  >
+                    <option value="">По умолчанию (Системный)</option>
+                    {speakerDevices.map((dev, i) => (
+                      <option key={dev.deviceId || i} value={dev.deviceId}>
+                        {dev.label || `Динамики ${i + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Mic Self-Test (Loopback + Live Meter) */}
+              <div className="rounded-2xl p-4 bg-[#0F1219] border border-white/[0.07] space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      micTestActive ? stopMicTest() : void startMicTest()
+                    }
+                    className={`inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold border transition-all ${
+                      micTestActive
+                        ? "bg-[#FF4D4D]/20 border-[#FF4D4D]/45 text-red-200 hover:bg-[#FF4D4D]/30"
+                        : "velvet-btn px-4 py-2 rounded-xl"
+                    }`}
+                  >
+                    {micTestActive ? (
+                      <>
+                        <MicOff className="w-3.5 h-3.5" />
+                        <span>Остановить проверку микрофона</span>
+                      </>
+                    ) : (
+                      <>
+                        <Mic className="w-3.5 h-3.5" />
+                        <span>🎙️ Проверить микрофон (слышать себя)</span>
+                      </>
+                    )}
+                  </button>
+
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <Activity
+                      className={`w-3.5 h-3.5 ${
+                        micTestActive
+                          ? "text-[#22C55E] animate-pulse"
+                          : "text-zinc-500"
+                      }`}
+                    />
+                    <span className="text-zinc-400">Уровень:</span>
+                    <span className="font-mono font-semibold text-zinc-200 w-9 text-right">
+                      {micTestActive ? `${micTestLevel}%` : "0%"}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Real-time Mic Volume Level Bar */}
+                <div className="h-2.5 w-full rounded-full bg-white/[0.07] overflow-hidden border border-white/[0.06]">
+                  <div
+                    className="h-full rounded-full transition-all duration-75"
+                    style={{
+                      width: `${micTestActive ? micTestLevel : 0}%`,
+                      background:
+                        micTestLevel > 78
+                          ? "linear-gradient(90deg, #22C55E 0%, #F59E0B 65%, #EF4444 100%)"
+                          : "linear-gradient(90deg, #7C5CFF 0%, #38BDF8 100%)",
+                    }}
+                  />
+                </div>
+
+                {micTestActive && (
+                  <p className="text-[11px] text-emerald-300/90">
+                    Скажите что-нибудь — вы должны сразу слышать свой голос в
+                    выбранных наушниках/динамиках.
+                  </p>
+                )}
+
+                {micTestError && (
+                  <p className="text-[11px] text-red-300">{micTestError}</p>
+                )}
+              </div>
+            </div>
+
             {/* Theme Selector Card */}
             <div className="glass-card rounded-3xl p-5 space-y-4">
               <div className="flex items-center gap-2.5">
@@ -2186,7 +2602,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   <div className="text-sm font-semibold text-white flex items-center gap-2">
                     <span>Обновления приложения</span>
                     <span className="px-2 py-0.5 rounded-lg text-[11px] font-mono bg-[#0F1219] border border-white/[0.08] text-zinc-300">
-                      v{updateInfo?.current_version || "0.6.0"}
+                      v{updateInfo?.current_version || "0.8.0"}
                     </span>
                   </div>
                   <div className="text-xs text-zinc-400 mt-0.5">

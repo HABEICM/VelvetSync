@@ -24,6 +24,8 @@ export interface ConnectRoomParams {
 
 export type RtcSignalMessage = Extract<ServerMessage, { type: "rtc_signal" }>;
 export type RtcSignalListener = (msg: RtcSignalMessage) => void;
+export type VoiceAudioMessage = Extract<ServerMessage, { type: "voice_audio" }>;
+export type VoiceAudioListener = (msg: VoiceAudioMessage) => void;
 
 const PING_INTERVAL_MS = 5000;
 
@@ -59,6 +61,7 @@ class RoomSocketManager {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private intentionalClose = false;
   private rtcListeners = new Set<RtcSignalListener>();
+  private voiceAudioListeners = new Set<VoiceAudioListener>();
 
   private clearPingTimer(): void {
     if (this.pingTimer !== null) {
@@ -268,6 +271,11 @@ class RoomSocketManager {
         break;
       }
 
+      case "chat_message_deleted": {
+        store.removeChatMessage(msg.message_id);
+        break;
+      }
+
       case "media_loaded": {
         store.setMediaLoaded({
           item: msg.item,
@@ -349,6 +357,17 @@ class RoomSocketManager {
         break;
       }
 
+      case "voice_audio": {
+        for (const listener of this.voiceAudioListeners) {
+          try {
+            listener(msg);
+          } catch {
+            // Keep other listeners running
+          }
+        }
+        break;
+      }
+
       case "pong": {
         const now = Date.now();
         const rtt = Math.max(0, now - msg.client_ts_ms);
@@ -415,6 +434,12 @@ class RoomSocketManager {
     return this.send({ type: "chat_message", text: trimmed });
   }
 
+  public sendDeleteChatMessage(messageId: string): boolean {
+    const trimmed = messageId.trim();
+    if (!trimmed) return false;
+    return this.send({ type: "delete_chat_message", message_id: trimmed });
+  }
+
   public sendMediaLoad(item: MediaItem, autoplay = true): boolean {
     return this.send({ type: "media_load", item, autoplay });
   }
@@ -471,6 +496,15 @@ class RoomSocketManager {
       deafened,
       speaking,
       screen_sharing: screenSharing,
+    });
+  }
+
+  public sendVoiceAudio(pcm_b64: string, sampleRate: number): boolean {
+    if (!pcm_b64) return false;
+    return this.send({
+      type: "voice_audio",
+      pcm_b64,
+      sample_rate: sampleRate,
     });
   }
 
@@ -544,6 +578,13 @@ class RoomSocketManager {
       this.rtcListeners.delete(listener);
     };
   }
+
+  public subscribeVoiceAudio(listener: VoiceAudioListener): () => void {
+    this.voiceAudioListeners.add(listener);
+    return () => {
+      this.voiceAudioListeners.delete(listener);
+    };
+  }
 }
 
 export const roomSocket = new RoomSocketManager();
@@ -563,6 +604,10 @@ export function useRoomSocket() {
 
   const sendChat = useCallback((text: string) => {
     return roomSocket.sendChat(text);
+  }, []);
+
+  const sendDeleteChatMessage = useCallback((messageId: string) => {
+    return roomSocket.sendDeleteChatMessage(messageId);
   }, []);
 
   const sendMediaLoad = useCallback((item: MediaItem, autoplay = true) => {
@@ -614,6 +659,14 @@ export function useRoomSocket() {
     []
   );
 
+  const sendVoiceAudio = useCallback((pcm_b64: string, sampleRate: number) => {
+    return roomSocket.sendVoiceAudio(pcm_b64, sampleRate);
+  }, []);
+
+  const subscribeVoiceAudio = useCallback((listener: VoiceAudioListener) => {
+    return roomSocket.subscribeVoiceAudio(listener);
+  }, []);
+
   const sendRtcSignal = useCallback(
     (targetPeerId: string, signalType: RtcSignalType, payload: unknown) => {
       return roomSocket.sendRtcSignal(targetPeerId, signalType, payload);
@@ -649,6 +702,7 @@ export function useRoomSocket() {
     disconnect,
     sendCloseRoom,
     sendChat,
+    sendDeleteChatMessage,
     sendMediaLoad,
     sendQueueAdd,
     sendQueueSelect,
@@ -656,6 +710,8 @@ export function useRoomSocket() {
     sendMediaControl,
     sendReaction,
     sendVoiceState,
+    sendVoiceAudio,
+    subscribeVoiceAudio,
     sendRtcSignal,
     subscribeRtcSignal,
     sendMediaReady,

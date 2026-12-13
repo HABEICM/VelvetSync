@@ -20,6 +20,8 @@ import {
   Volume2,
   VolumeX,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import {
   computeExpectedPosition,
@@ -265,8 +267,123 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   }, [webrtc.remoteScreenStreams, webrtc.localScreenStream]);
 
   const [activeScreenId, setActiveScreenId] = useState<string | null>(null);
+  const [screenZoom, setScreenZoom] = useState(1);
+  const [screenPan, setScreenPan] = useState<{ x: number; y: number }>({
+    x: 0,
+    y: 0,
+  });
+  const [isPanning, setIsPanning] = useState(false);
+  const panStartRef = useRef<{
+    mouseX: number;
+    mouseY: number;
+    panX: number;
+    panY: number;
+  } | null>(null);
   const screenVideoRef = useRef<HTMLVideoElement>(null);
   const screenContainerRef = useRef<HTMLDivElement>(null);
+
+  const clampScreenPan = useCallback(
+    (x: number, y: number, zoom: number): { x: number; y: number } => {
+      if (zoom <= 1) return { x: 0, y: 0 };
+      const rect = screenContainerRef.current?.getBoundingClientRect();
+      const maxX = rect ? ((zoom - 1) * rect.width) / 2 : 400;
+      const maxY = rect ? ((zoom - 1) * rect.height) / 2 : 250;
+      return {
+        x: Math.min(maxX, Math.max(-maxX, x)),
+        y: Math.min(maxY, Math.max(-maxY, y)),
+      };
+    },
+    []
+  );
+
+  const updateScreenZoom = useCallback(
+    (nextZoom: number) => {
+      const clamped = Math.round(Math.min(4, Math.max(1, nextZoom)) * 100) / 100;
+      setScreenZoom(clamped);
+      if (clamped <= 1) {
+        setScreenPan({ x: 0, y: 0 });
+        setIsPanning(false);
+        panStartRef.current = null;
+      } else {
+        setScreenPan((prev) => clampScreenPan(prev.x, prev.y, clamped));
+      }
+    },
+    [clampScreenPan]
+  );
+
+  const resetScreenZoom = useCallback(() => {
+    setScreenZoom(1);
+    setScreenPan({ x: 0, y: 0 });
+    setIsPanning(false);
+    panStartRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    resetScreenZoom();
+  }, [activeScreenId, resetScreenZoom]);
+
+  useEffect(() => {
+    const el = screenContainerRef.current;
+    if (!el || !activeScreenId) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.25 : -0.25;
+      setScreenZoom((prev) => {
+        const next = Math.round(Math.min(4, Math.max(1, prev + delta)) * 100) / 100;
+        if (next <= 1) {
+          setScreenPan({ x: 0, y: 0 });
+          setIsPanning(false);
+          panStartRef.current = null;
+        } else {
+          setScreenPan((p) => clampScreenPan(p.x, p.y, next));
+        }
+        return next;
+      });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [activeScreenId, clampScreenPan]);
+
+  useEffect(() => {
+    if (!isPanning) return;
+    const onWindowUp = () => {
+      setIsPanning(false);
+      panStartRef.current = null;
+    };
+    window.addEventListener("mouseup", onWindowUp);
+    return () => window.removeEventListener("mouseup", onWindowUp);
+  }, [isPanning]);
+
+  const handleScreenMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (screenZoom <= 1 || e.button !== 0) return;
+    e.preventDefault();
+    setIsPanning(true);
+    panStartRef.current = {
+      mouseX: e.clientX,
+      mouseY: e.clientY,
+      panX: screenPan.x,
+      panY: screenPan.y,
+    };
+  };
+
+  const handleScreenMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!isPanning || !panStartRef.current || screenZoom <= 1) return;
+    const dx = e.clientX - panStartRef.current.mouseX;
+    const dy = e.clientY - panStartRef.current.mouseY;
+    setScreenPan(
+      clampScreenPan(
+        panStartRef.current.panX + dx,
+        panStartRef.current.panY + dy,
+        screenZoom
+      )
+    );
+  };
+
+  const handleScreenMouseUp = () => {
+    if (!isPanning) return;
+    setIsPanning(false);
+    panStartRef.current = null;
+  };
 
   useEffect(() => {
     if (availableScreens.length === 0) {
@@ -1266,18 +1383,39 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       {activeScreen ? (
         <div
           ref={screenContainerRef}
-          className="relative flex-1 min-h-0 rounded-3xl overflow-hidden bg-black border border-white/[0.08] shadow-lg group"
+          className="relative flex-1 min-h-0 rounded-3xl overflow-hidden bg-black border border-white/[0.08] shadow-lg group select-none"
         >
-          <video
-            ref={screenVideoRef}
-            autoPlay
-            playsInline
-            className="w-full h-full object-contain bg-black"
-          />
+          <div
+            onMouseDown={handleScreenMouseDown}
+            onMouseMove={handleScreenMouseMove}
+            onMouseUp={handleScreenMouseUp}
+            onMouseLeave={handleScreenMouseUp}
+            className={`w-full h-full overflow-hidden ${
+              screenZoom > 1
+                ? isPanning
+                  ? "cursor-grabbing"
+                  : "cursor-grab"
+                : "cursor-default"
+            }`}
+          >
+            <video
+              ref={screenVideoRef}
+              autoPlay
+              playsInline
+              draggable={false}
+              style={{
+                transform: `translate(${screenPan.x}px, ${screenPan.y}px) scale(${screenZoom})`,
+                transformOrigin: "center center",
+              }}
+              className={`w-full h-full object-contain bg-black pointer-events-none ${
+                isPanning ? "" : "transition-transform duration-100 ease-out"
+              }`}
+            />
+          </div>
 
           {renderReactionsOverlay()}
 
-          <div className="absolute top-4 left-4 flex items-center gap-2 px-3 py-1.5 rounded-full glass-panel text-xs font-medium text-white">
+          <div className="absolute top-4 left-4 flex items-center gap-2 px-3 py-1.5 rounded-full glass-panel text-xs font-medium text-white pointer-events-none">
             <span className="w-2 h-2 rounded-full bg-[#FF4D4D] animate-pulse" />
             <span>Демонстрация экрана · {activeScreen.label}</span>
           </div>
@@ -1310,22 +1448,61 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               )}
             </div>
 
-            <div className="flex items-center gap-1">
-              {QUICK_REACTIONS.slice(0, 6).map((emoji) => (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {/* Screen Share Zoom Controls (100% – 400%) */}
+              <div className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded-xl bg-black/40 border border-white/[0.08]">
                 <button
-                  key={emoji}
                   type="button"
-                  onClick={() => sendReaction(emoji)}
-                  className="w-7 h-7 rounded-lg hover:bg-white/10 active:scale-90 transition-transform text-sm"
-                  title="Отправить реакцию"
+                  onClick={() => updateScreenZoom(screenZoom - 0.25)}
+                  disabled={screenZoom <= 1}
+                  className="p-1.5 rounded-lg text-zinc-200 hover:text-white hover:bg-white/10 disabled:opacity-35 disabled:pointer-events-none transition-colors"
+                  title="Уменьшить масштаб (−25%)"
+                  aria-label="Уменьшить масштаб"
                 >
-                  {emoji}
+                  <ZoomOut className="w-3.5 h-3.5" />
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={resetScreenZoom}
+                  className={`px-2 py-1 rounded-lg text-[11px] font-mono font-semibold transition-colors min-w-[46px] ${
+                    screenZoom > 1
+                      ? "accent-text hover:bg-white/10"
+                      : "text-zinc-300 hover:bg-white/10"
+                  }`}
+                  title="Сбросить масштаб и позицию (100%)"
+                >
+                  {Math.round(screenZoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateScreenZoom(screenZoom + 0.25)}
+                  disabled={screenZoom >= 4}
+                  className="p-1.5 rounded-lg text-zinc-200 hover:text-white hover:bg-white/10 disabled:opacity-35 disabled:pointer-events-none transition-colors"
+                  title="Увеличить масштаб (+25%)"
+                  aria-label="Увеличить масштаб"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="hidden sm:flex items-center gap-0.5">
+                {QUICK_REACTIONS.slice(0, 6).map((emoji) => (
+                  <button
+                    key={emoji}
+                    type="button"
+                    onClick={() => sendReaction(emoji)}
+                    className="w-7 h-7 rounded-lg hover:bg-white/10 active:scale-90 transition-transform text-sm"
+                    title="Отправить реакцию"
+                  >
+                    {emoji}
+                  </button>
+                ))}
+              </div>
+
               <button
                 type="button"
                 onClick={() => toggleFullscreen(screenContainerRef.current)}
-                className="ml-1 p-2 rounded-xl text-zinc-200 hover:text-white hover:bg-white/10 transition-colors"
+                className="p-2 rounded-xl text-zinc-200 hover:text-white hover:bg-white/10 transition-colors"
                 title="На весь экран"
               >
                 {isFullscreen ? (

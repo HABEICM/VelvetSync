@@ -14,7 +14,7 @@ use axum::{
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -442,6 +442,10 @@ pub async fn start_embedded_server(port: u16) -> Result<EmbeddedServerHandle, St
             "/api/dm/:username",
             get(get_dm_handler).post(send_dm_handler),
         )
+        .route(
+            "/api/dm/:username/:message_id",
+            delete(delete_dm_handler),
+        )
         .route("/api/rooms", get(rooms_handler))
         .layer(CorsLayer::permissive())
         .with_state(state);
@@ -749,6 +753,34 @@ async fn handle_client_message(
                 room.broadcast(&ServerMessage::ChatMessage { message: item }, None);
             }
         }
+        ClientMessage::DeleteChatMessage { message_id } => {
+            let trimmed_id = message_id.trim();
+            if trimmed_id.is_empty() {
+                return;
+            }
+            let Some(room_id) = current_room_id.as_deref() else {
+                return;
+            };
+
+            let mut rooms = state.rooms.write().await;
+            if let Some(room) = rooms.get_mut(room_id) {
+                let Some(pos) = room.chat_history.iter().position(|m| m.id == trimmed_id) else {
+                    return;
+                };
+                let is_owner = room.chat_history[pos].sender_id == peer_id;
+                let is_host = room.host_peer_id.as_deref() == Some(peer_id);
+                if !is_owner && !is_host {
+                    return;
+                }
+                room.chat_history.remove(pos);
+                room.broadcast(
+                    &ServerMessage::ChatMessageDeleted {
+                        message_id: trimmed_id.to_string(),
+                    },
+                    None,
+                );
+            }
+        }
         ClientMessage::MediaLoad { item, autoplay } => {
             let Some(room_id) = current_room_id.as_deref() else {
                 let _ = tx.send(ServerMessage::Error {
@@ -1047,6 +1079,32 @@ async fn handle_client_message(
                         screen_sharing,
                     },
                     None,
+                );
+            }
+        }
+        ClientMessage::VoiceAudio {
+            pcm_b64,
+            sample_rate,
+        } => {
+            if pcm_b64.is_empty()
+                || pcm_b64.len() > 64 * 1024
+                || !(8_000..=48_000).contains(&sample_rate)
+            {
+                return;
+            }
+            let Some(room_id) = current_room_id.as_deref() else {
+                return;
+            };
+
+            let rooms = state.rooms.read().await;
+            if let Some(room) = rooms.get(room_id) {
+                room.broadcast(
+                    &ServerMessage::VoiceAudio {
+                        from_peer_id: peer_id.to_string(),
+                        pcm_b64,
+                        sample_rate,
+                    },
+                    Some(peer_id),
                 );
             }
         }
@@ -2602,6 +2660,45 @@ async fn send_dm_handler(
     auth.persist_social();
 
     (StatusCode::OK, Json(item)).into_response()
+}
+
+async fn delete_dm_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((username, message_id)): Path<(String, String)>,
+) -> Response {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let target_key = username.trim().to_ascii_lowercase();
+    let trimmed_id = message_id.trim();
+    if trimmed_id.is_empty() {
+        return json_error(StatusCode::NOT_FOUND, "Сообщение не найдено");
+    }
+
+    let mut auth = state.auth.write().await;
+    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+    };
+
+    let pair = dm_pair_key(&current_key, &target_key);
+    let Some(queue) = auth.direct_messages.get_mut(&pair) else {
+        return json_error(StatusCode::NOT_FOUND, "Сообщение не найдено");
+    };
+
+    let Some(pos) = queue.iter().position(|m| m.id == trimmed_id) else {
+        return json_error(StatusCode::NOT_FOUND, "Сообщение не найдено");
+    };
+
+    if !queue[pos].from_username.eq_ignore_ascii_case(&current_key) {
+        return json_error(StatusCode::FORBIDDEN, "Можно удалять только свои сообщения");
+    }
+
+    queue.remove(pos);
+    auth.persist_social();
+
+    (StatusCode::OK, Json(serde_json::json!({ "deleted": true }))).into_response()
 }
 
 async fn rooms_handler(State(state): State<AppState>) -> Json<Vec<ActiveRoomSummary>> {

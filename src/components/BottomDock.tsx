@@ -94,6 +94,11 @@ export const BottomDock: React.FC<BottomDockProps> = ({
   };
 
   const micLevel = Math.min(100, Math.max(0, Math.round(webrtc.localMicLevel)));
+  const voiceTransport = (
+    webrtc as UseWebRTCReturn & {
+      voiceTransport?: "p2p" | "relay" | "connecting" | "off";
+    }
+  ).voiceTransport;
 
   return (
     <div className="shrink-0 flex justify-center pt-1 pb-1">
@@ -119,6 +124,33 @@ export const BottomDock: React.FC<BottomDockProps> = ({
             <>
               <PhoneOff className="w-4 h-4" />
               <span className="hidden sm:inline">В голосе</span>
+              {voiceTransport === "p2p" && (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#22C55E]/20 border border-[#22C55E]/40 text-emerald-200 leading-none"
+                  title="Прямое P2P соединение"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#22C55E]" />
+                  <span>P2P</span>
+                </span>
+              )}
+              {voiceTransport === "relay" && (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#38BDF8]/20 border border-[#38BDF8]/40 text-sky-200 leading-none"
+                  title="Голос через сервер (Relay)"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#38BDF8]" />
+                  <span>Сервер</span>
+                </span>
+              )}
+              {voiceTransport === "connecting" && (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-400/20 border border-amber-400/40 text-amber-200 leading-none"
+                  title="Подключение к голосовому каналу..."
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                  <span>Подкл...</span>
+                </span>
+              )}
             </>
           ) : (
             <>

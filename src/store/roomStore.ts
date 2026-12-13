@@ -99,6 +99,7 @@ export interface RoomState {
   removePeer: (peerId: string) => void;
   updatePeerVoice: (peerId: string, voice: PeerVoiceUpdate) => void;
   addChatMessage: (msg: ChatMessageItem) => void;
+  removeChatMessage: (messageId: string) => void;
   setMediaLoaded: (payload: MediaLoadedUpdate) => void;
   setQueueUpdated: (queue: MediaItem[], queueIndex: number) => void;
   applyMediaSync: (payload: MediaSyncUpdate) => void;
@@ -266,6 +267,11 @@ export const useRoomStore = create<RoomState>((set, get) => ({
             : next,
       };
     }),
+
+  removeChatMessage: (messageId) =>
+    set((state) => ({
+      chat: state.chat.filter((m) => m.id !== messageId),
+    })),
 
   setMediaLoaded: (payload) =>
     set((state) => ({

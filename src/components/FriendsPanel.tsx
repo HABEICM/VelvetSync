@@ -313,6 +313,29 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     return created;
   };
 
+  const handleDeleteDm = async (msgId: string) => {
+    if (!selectedFriend) return;
+    setMessages((prev) => prev.filter((m) => m.id !== msgId));
+    try {
+      const res = await fetch(
+        `${origin}/api/dm/${encodeURIComponent(
+          selectedFriend.username
+        )}/${encodeURIComponent(msgId)}`,
+        {
+          method: "DELETE",
+          headers: {
+            Authorization: `Bearer ${session.token}`,
+          },
+        }
+      );
+      if (!res.ok) {
+        pushToast("Не удалось удалить сообщение", "warning");
+      }
+    } catch {
+      pushToast("Сервер недоступен", "error");
+    }
+  };
+
   const handleSendDm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedFriend) return;
@@ -694,7 +717,9 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                   </div>
                 ) : (
                   messages.map((msg) => {
-                    const isMine = msg.from_username === session.user.username;
+                    const isMine =
+                      msg.from_username.toLowerCase() ===
+                      session.user.username.toLowerCase();
                     const inviteCode = msg.room_invite_code?.trim() || "";
                     const isCallInvite = inviteCode
                       .toUpperCase()
@@ -709,7 +734,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                     return (
                       <div
                         key={msg.id}
-                        className={`flex flex-col ${
+                        className={`group flex flex-col ${
                           isMine ? "items-end" : "items-start"
                         }`}
                       >
@@ -791,8 +816,21 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                             </button>
                           )}
 
-                          <div className="text-[10px] text-zinc-400 font-mono text-right">
-                            {formatClock(msg.timestamp_ms)}
+                          <div className="flex items-center justify-end gap-1.5">
+                            {isMine && (
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteDm(msg.id)}
+                                className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded-md text-zinc-400 hover:text-red-300 hover:bg-white/10 transition-all"
+                                title="Удалить сообщение"
+                                aria-label="Удалить сообщение"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
+                            <span className="text-[10px] text-zinc-400 font-mono">
+                              {formatClock(msg.timestamp_ms)}
+                            </span>
                           </div>
                         </div>
                       </div>
