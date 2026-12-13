@@ -1,6 +1,21 @@
-import React, { useEffect, useState } from "react";
-import { MonitorUp, Volume2, VolumeX, X, Sparkles, Gauge, Tv, Film } from "lucide-react";
-import type { ScreenShareOptions } from "../types/protocol";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  AppWindow,
+  Check,
+  Loader2,
+  Monitor,
+  MonitorUp,
+  RefreshCw,
+  SlidersHorizontal,
+  Sparkles,
+  Volume2,
+  VolumeX,
+  X,
+  Zap,
+} from "lucide-react";
+import { isTauriEnv } from "../hooks/useTauriApi";
+import type { CaptureSource, ScreenShareOptions } from "../types/protocol";
 
 interface ScreenShareModalProps {
   open: boolean;
@@ -8,73 +23,154 @@ interface ScreenShareModalProps {
   onStart: (options: ScreenShareOptions) => Promise<void> | void;
 }
 
-const RESOLUTIONS = [
-  { id: "720p", label: "720p", desc: "HD · Экономия сети", width: 1280, height: 720 },
-  { id: "1080p", label: "1080p", desc: "Full HD · Оптимально", width: 1920, height: 1080 },
-  { id: "1440p", label: "1440p", desc: "2K QHD · Чёткий текст", width: 2560, height: 1440 },
-  { id: "4k", label: "Исходное (4K)", desc: "Максимум деталей", width: 3840, height: 2160 },
-] as const;
+type PresetId = "cinema" | "smooth" | "text";
 
-const FPS_OPTIONS = [15, 30, 60] as const;
-
-const BITRATE_OPTIONS = [
-  { label: "Стандарт", sub: "3 Мбит/с", kbps: 3000 },
-  { label: "Высокое", sub: "6 Мбит/с", kbps: 6000 },
-  { label: "Ультра", sub: "10 Мбит/с", kbps: 10000 },
-] as const;
+const PRESETS: Array<{
+  id: PresetId;
+  emoji: string;
+  title: string;
+  subtitle: string;
+  width: number;
+  height: number;
+  fps: number;
+  maxBitrateKbps: number;
+  quality: number;
+  includeAudio: boolean;
+}> = [
+  {
+    id: "cinema",
+    emoji: "🎬",
+    title: "Фильм / Кино",
+    subtitle: "1080p · 30fps · Звук",
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    maxBitrateKbps: 8000,
+    quality: 76,
+    includeAudio: true,
+  },
+  {
+    id: "smooth",
+    emoji: "⚡",
+    title: "Плавный",
+    subtitle: "720p · 30fps · Звук",
+    width: 1280,
+    height: 720,
+    fps: 30,
+    maxBitrateKbps: 5000,
+    quality: 68,
+    includeAudio: true,
+  },
+  {
+    id: "text",
+    emoji: "🖥️",
+    title: "Чёткий текст",
+    subtitle: "1080p · 15fps",
+    width: 1920,
+    height: 1080,
+    fps: 15,
+    maxBitrateKbps: 6000,
+    quality: 84,
+    includeAudio: false,
+  },
+];
 
 export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
   open,
   onClose,
   onStart,
 }) => {
-  const [resId, setResId] = useState<(typeof RESOLUTIONS)[number]["id"]>("1080p");
-  const [fps, setFps] = useState<(typeof FPS_OPTIONS)[number]>(30);
-  const [bitrateKbps, setBitrateKbps] = useState<number>(6000);
-  const [includeAudio, setIncludeAudio] = useState<boolean>(true);
+  const tauri = isTauriEnv();
+  const [sources, setSources] = useState<CaptureSource[]>([]);
+  const [loadingSources, setLoadingSources] = useState(false);
+  const [sourcesError, setSourcesError] = useState<string | null>(null);
+  const [sourceTab, setSourceTab] = useState<"monitor" | "window">("monitor");
+  const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
+
+  const [presetId, setPresetId] = useState<PresetId>("cinema");
+  const [width, setWidth] = useState(1920);
+  const [height, setHeight] = useState(1080);
+  const [fps, setFps] = useState(30);
+  const [maxBitrateKbps, setMaxBitrateKbps] = useState(8000);
+  const [quality, setQuality] = useState(76);
+  const [includeAudio, setIncludeAudio] = useState(true);
   const [starting, setStarting] = useState(false);
+
+  const fetchSources = useCallback(async () => {
+    if (!tauri) return;
+    setLoadingSources(true);
+    setSourcesError(null);
+    try {
+      const list = await invoke<CaptureSource[]>("list_capture_sources");
+      const safeList = Array.isArray(list) ? list : [];
+      setSources(safeList);
+      setSelectedSourceId((prev) => {
+        if (prev && safeList.some((s) => s.id === prev)) return prev;
+        const firstMonitor = safeList.find((s) => s.source_type === "monitor");
+        return firstMonitor?.id ?? safeList[0]?.id ?? null;
+      });
+    } catch (err) {
+      setSourcesError(
+        err instanceof Error
+          ? err.message
+          : "Не удалось получить список экранов и окон"
+      );
+    } finally {
+      setLoadingSources(false);
+    }
+  }, [tauri]);
 
   useEffect(() => {
     if (!open) return;
+    if (tauri) {
+      void fetchSources();
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !starting) onClose();
     };
     window.addEventListener("keydown", onKey);
-    const handleBrowserMoviePreset = async () => {
-    setResId("1080p");
-    setFps(60);
-    setBitrateKbps(10000);
-    setIncludeAudio(true);
-    setStarting(true);
-    try {
-      await onStart({
-        width: 1920,
-        height: 1080,
-        fps: 60,
-        maxBitrateKbps: 10000,
-        includeAudio: true,
-      });
-      onClose();
-    } finally {
-      setStarting(false);
-    }
-  };
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, starting, onClose, tauri, fetchSources]);
 
-  return () => window.removeEventListener("keydown", onKey);
-  }, [open, starting, onClose]);
+  const monitors = useMemo(
+    () => sources.filter((s) => s.source_type === "monitor"),
+    [sources]
+  );
+  const windows = useMemo(
+    () => sources.filter((s) => s.source_type === "window"),
+    [sources]
+  );
+  const visibleSources = sourceTab === "monitor" ? monitors : windows;
+  const selectedSource =
+    sources.find((s) => s.id === selectedSourceId) ?? null;
 
   if (!open) return null;
 
-  const handleStart = async () => {
-    const res = RESOLUTIONS.find((r) => r.id === resId) ?? RESOLUTIONS[1];
+  const applyPreset = (id: PresetId) => {
+    const p = PRESETS.find((item) => item.id === id);
+    if (!p) return;
+    setPresetId(id);
+    setWidth(p.width);
+    setHeight(p.height);
+    setFps(p.fps);
+    setMaxBitrateKbps(p.maxBitrateKbps);
+    setQuality(p.quality);
+    setIncludeAudio(p.includeAudio);
+  };
+
+  const handleStartNative = async () => {
     setStarting(true);
     try {
       await onStart({
-        width: res.width,
-        height: res.height,
+        width,
+        height,
         fps,
-        maxBitrateKbps: bitrateKbps,
+        maxBitrateKbps,
         includeAudio,
+        quality,
+        sourceId: selectedSource?.id,
+        sourceType: selectedSource?.source_type,
+        useBrowserPicker: !tauri,
       });
       onClose();
     } finally {
@@ -82,46 +178,51 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
     }
   };
 
-  const handleBrowserMoviePreset = async () => {
-    setResId("1080p");
-    setFps(60);
-    setBitrateKbps(10000);
-    setIncludeAudio(true);
+  const handleStartBrowserPicker = async () => {
     setStarting(true);
     try {
       await onStart({
-        width: 1920,
-        height: 1080,
-        fps: 60,
-        maxBitrateKbps: 10000,
-        includeAudio: true,
+        width,
+        height,
+        fps,
+        maxBitrateKbps,
+        includeAudio,
+        quality,
+        useBrowserPicker: true,
       });
       onClose();
     } finally {
       setStarting(false);
     }
   };
+
+  const qualityPct = `${Math.round(((quality - 55) / (85 - 55)) * 100)}%`;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-md"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !starting) onClose();
       }}
     >
-      <div className="glass-panel glow-border rounded-3xl w-full max-w-lg p-6 animate-modal-in">
+      <div className="glass-panel glow-border w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden animate-modal-in">
         {/* Header */}
-        <div className="flex items-center justify-between pb-4 border-b border-white/[0.08]">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-white/[0.08] shrink-0">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl velvet-gradient flex items-center justify-center shadow-md">
-              <MonitorUp className="w-5 h-5 text-white" />
+            <div className="w-10 h-10 rounded-2xl velvet-gradient flex items-center justify-center shadow-lg">
+              <MonitorUp className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-base font-semibold text-white">
-                Демонстрация экрана
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <span>Демонстрация экрана VelvetSync</span>
+                {tauri && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold accent-pill">
+                    Native Capture
+                  </span>
+                )}
               </h2>
               <p className="text-xs text-zinc-400">
-                Выберите качество трансляции для участников комнаты
+                Выберите экран или окно прямо здесь — без системных окон браузера
               </p>
             </div>
           </div>
@@ -136,176 +237,152 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
           </button>
         </div>
 
-        <div className="mt-5 space-y-5">
-          {/* 1-Click Browser Movie Stream Preset Banner */}
-          <button
-            type="button"
-            disabled={starting}
-            onClick={() => void handleBrowserMoviePreset()}
-            className="w-full text-left rounded-2xl p-3.5 border transition-all duration-150 glow-border bg-white/[0.05] hover:bg-white/[0.09] active:scale-[0.98] disabled:opacity-50"
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-start gap-3 min-w-0">
-                <div className="w-9 h-9 rounded-xl velvet-gradient flex items-center justify-center shrink-0 shadow-md mt-0.5">
-                  <Film className="w-4 h-4" />
+        {/* Body */}
+        <div className="p-6 overflow-y-auto space-y-5 flex-1 min-h-0">
+          {/* Capture Sources Picker (Tauri Native) */}
+          {tauri && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="inline-flex items-center p-1 rounded-2xl bg-black/35 border border-white/[0.08] gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setSourceTab("monitor")}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all ${
+                      sourceTab === "monitor"
+                        ? "accent-pill-active"
+                        : "text-zinc-400 hover:text-white"
+                    }`}
+                  >
+                    <Monitor className="w-3.5 h-3.5" />
+                    <span>Экраны ({monitors.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSourceTab("window")}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all ${
+                      sourceTab === "window"
+                        ? "accent-pill-active"
+                        : "text-zinc-400 hover:text-white"
+                    }`}
+                  >
+                    <AppWindow className="w-3.5 h-3.5" />
+                    <span>Окна ({windows.length})</span>
+                  </button>
                 </div>
-                <div className="min-w-0">
-                  <div className="text-xs font-bold text-white leading-snug">
-                    🎬 Смотрим фильм из браузера (1080p · 60 FPS · 10 Мбит/с · Звук ВКЛ)
-                  </div>
-                  <p className="text-[11px] text-zinc-300/90 mt-1 leading-relaxed">
-                    Откройте фильм в Chrome/Edge (Zona, LordFilm и др.), выберите вкладку или весь экран и отметьте галочку звука
-                  </p>
-                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void fetchSources()}
+                  disabled={loadingSources}
+                  className="glass-btn px-3 py-1.5 text-xs rounded-xl"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${loadingSources ? "animate-spin" : ""}`}
+                  />
+                  <span>Обновить превью</span>
+                </button>
               </div>
-              <span className="px-2.5 py-1 rounded-xl text-[10px] font-bold velvet-gradient shrink-0">
-                1 клик
-              </span>
-            </div>
-          </button>
 
-          {/* Resolution */}
-          <div>
-            <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-300 mb-2.5">
-              <Tv className="w-3.5 h-3.5 text-[#FF6B4A]" />
-              <span>Разрешение</span>
-            </div>
-            <div className="grid grid-cols-2 gap-2.5">
-              {RESOLUTIONS.map((r) => {
-                const active = r.id === resId;
-                const handleBrowserMoviePreset = async () => {
-    setResId("1080p");
-    setFps(60);
-    setBitrateKbps(10000);
-    setIncludeAudio(true);
-    setStarting(true);
-    try {
-      await onStart({
-        width: 1920,
-        height: 1080,
-        fps: 60,
-        maxBitrateKbps: 10000,
-        includeAudio: true,
-      });
-      onClose();
-    } finally {
-      setStarting(false);
-    }
-  };
-
-  return (
+              {loadingSources && sources.length === 0 ? (
+                <div className="py-10 flex flex-col items-center justify-center gap-2.5 text-xs text-zinc-400 glass-card">
+                  <Loader2 className="w-6 h-6 animate-spin accent-text" />
+                  <span>Захват живых миниатюр экранов и окон...</span>
+                </div>
+              ) : sourcesError ? (
+                <div className="p-4 rounded-2xl bg-red-500/10 border border-red-500/30 text-xs text-red-200 flex items-center justify-between gap-3">
+                  <span>{sourcesError}</span>
                   <button
-                    key={r.id}
                     type="button"
-                    onClick={() => setResId(r.id)}
-                    className={`text-left rounded-2xl p-3 transition-all duration-150 border ${
-                      active
-                        ? "bg-[#FF4D4D]/15 border-[#FF4D4D]/65"
-                        : "bg-[#1A1D24] border-white/[0.07] hover:bg-[#222630]"
-                    }`}
+                    onClick={() => void fetchSources()}
+                    className="glass-btn px-3 py-1.5 text-xs shrink-0"
                   >
-                    <div className="text-sm font-semibold text-white">
-                      {r.label}
-                    </div>
-                    <div className="text-[11px] text-zinc-400 mt-0.5">
-                      {r.desc}
-                    </div>
+                    Повторить
                   </button>
-                );
-              })}
+                </div>
+              ) : visibleSources.length === 0 ? (
+                <div className="py-8 text-center text-xs text-zinc-400 glass-card">
+                  {sourceTab === "monitor"
+                    ? "Экраны не найдены. Нажмите «Обновить превью»."
+                    : "Открытые окна не найдены. Попробуйте вкладку «Экраны»."}
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 max-h-60 overflow-y-auto pr-1">
+                  {visibleSources.map((src) => {
+                    const active = src.id === selectedSourceId;
+                    return (
+                      <button
+                        key={src.id}
+                        type="button"
+                        onClick={() => setSelectedSourceId(src.id)}
+                        className={`group liquid-sheen text-left rounded-2xl overflow-hidden border transition-all duration-150 ${
+                          active
+                            ? "glow-border bg-white/[0.08] scale-[1.01]"
+                            : "border-white/[0.09] bg-black/35 hover:border-white/25 hover:bg-white/[0.05]"
+                        }`}
+                      >
+                        <div className="relative aspect-video bg-[#080A0F] overflow-hidden">
+                          {src.thumbnail_b64 ? (
+                            <img
+                              src={`data:image/jpeg;base64,${src.thumbnail_b64}`}
+                              alt={src.name}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center text-zinc-600">
+                              <Monitor className="w-6 h-6" />
+                            </div>
+                          )}
+                          <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded-md bg-black/75 text-[10px] font-mono text-zinc-200 border border-white/10">
+                            {src.width}×{src.height}
+                          </span>
+                          {active && (
+                            <span className="absolute top-1.5 right-1.5 w-5 h-5 rounded-full velvet-gradient flex items-center justify-center shadow">
+                              <Check className="w-3 h-3" />
+                            </span>
+                          )}
+                        </div>
+                        <div className="px-2.5 py-2">
+                          <div className="text-xs font-semibold text-white truncate">
+                            {src.name}
+                          </div>
+                          <div className="text-[10px] text-zinc-400 mt-0.5">
+                            {src.source_type === "monitor" ? "Экран" : "Окно"}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
-          </div>
+          )}
 
-          {/* FPS */}
+          {/* Quick Presets */}
           <div>
-            <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-300 mb-2.5">
-              <Gauge className="w-3.5 h-3.5 text-[#F5A623]" />
-              <span>Частота кадров</span>
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-300 mb-2.5">
+              <Sparkles className="w-3.5 h-3.5 accent-text" />
+              <span>Быстрые пресеты качества</span>
             </div>
-            <div className="grid grid-cols-3 gap-2">
-              {FPS_OPTIONS.map((value) => {
-                const active = value === fps;
-                const handleBrowserMoviePreset = async () => {
-    setResId("1080p");
-    setFps(60);
-    setBitrateKbps(10000);
-    setIncludeAudio(true);
-    setStarting(true);
-    try {
-      await onStart({
-        width: 1920,
-        height: 1080,
-        fps: 60,
-        maxBitrateKbps: 10000,
-        includeAudio: true,
-      });
-      onClose();
-    } finally {
-      setStarting(false);
-    }
-  };
-
-  return (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {PRESETS.map((p) => {
+                const active = presetId === p.id;
+                return (
                   <button
-                    key={value}
+                    key={p.id}
                     type="button"
-                    onClick={() => setFps(value)}
-                    className={`rounded-2xl py-2.5 text-sm font-semibold transition-all duration-150 border ${
+                    onClick={() => applyPreset(p.id)}
+                    className={`liquid-sheen text-left rounded-2xl p-3 border transition-all ${
                       active
-                        ? "bg-[#F5A623]/15 border-[#F5A623]/65 text-white"
-                        : "bg-[#1A1D24] border-white/[0.07] text-zinc-300 hover:bg-[#222630]"
+                        ? "accent-pill-active"
+                        : "bg-white/[0.04] border-white/[0.08] hover:bg-white/[0.08]"
                     }`}
                   >
-                    {value} FPS
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Bitrate / Quality */}
-          <div>
-            <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-300 mb-2.5">
-              <Sparkles className="w-3.5 h-3.5 text-[#FF6B4A]" />
-              <span>Качество и битрейт</span>
-            </div>
-            <div className="grid grid-cols-3 gap-2">
-              {BITRATE_OPTIONS.map((b) => {
-                const active = b.kbps === bitrateKbps;
-                const handleBrowserMoviePreset = async () => {
-    setResId("1080p");
-    setFps(60);
-    setBitrateKbps(10000);
-    setIncludeAudio(true);
-    setStarting(true);
-    try {
-      await onStart({
-        width: 1920,
-        height: 1080,
-        fps: 60,
-        maxBitrateKbps: 10000,
-        includeAudio: true,
-      });
-      onClose();
-    } finally {
-      setStarting(false);
-    }
-  };
-
-  return (
-                  <button
-                    key={b.kbps}
-                    type="button"
-                    onClick={() => setBitrateKbps(b.kbps)}
-                    className={`rounded-2xl py-2.5 px-2 text-center transition-all duration-150 border ${
-                      active
-                        ? "bg-[#FF4D4D]/15 border-[#FF4D4D]/65 text-white"
-                        : "bg-[#1A1D24] border-white/[0.07] text-zinc-300 hover:bg-[#222630]"
-                    }`}
-                  >
-                    <div className="text-xs font-semibold">{b.label}</div>
-                    <div className="text-[11px] text-zinc-400 mt-0.5">
-                      {b.sub}
+                    <div className="flex items-center gap-2 text-xs font-bold text-white">
+                      <span>{p.emoji}</span>
+                      <span>{p.title}</span>
+                    </div>
+                    <div className="text-[11px] text-zinc-300/80 mt-1">
+                      {p.subtitle}
                     </div>
                   </button>
                 );
@@ -313,73 +390,122 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
             </div>
           </div>
 
-          {/* Audio Toggle */}
-          <button
-            type="button"
-            onClick={() => setIncludeAudio((v) => !v)}
-            className={`w-full flex items-center justify-between gap-3 rounded-2xl p-3.5 border transition-all duration-150 ${
-              includeAudio
-                ? "bg-[#FF4D4D]/12 border-[#FF4D4D]/45"
-                : "bg-[#1A1D24] border-white/[0.07] hover:bg-[#222630]"
-            }`}
-          >
-            <div className="flex items-center gap-3 text-left">
-              <div
-                className={`w-9 h-9 rounded-xl flex items-center justify-center ${
-                  includeAudio
-                    ? "bg-[#FF4D4D]/25 text-[#FF8066]"
-                    : "bg-white/5 text-zinc-400"
-                }`}
-              >
-                {includeAudio ? (
-                  <Volume2 className="w-4 h-4" />
-                ) : (
-                  <VolumeX className="w-4 h-4" />
-                )}
+          {/* JPEG Quality Slider + WASAPI Audio Toggle */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="rounded-2xl p-3.5 bg-white/[0.04] border border-white/[0.08] space-y-2.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
+                  <SlidersHorizontal className="w-3.5 h-3.5 accent-text" />
+                  <span>Качество кадра (JPEG)</span>
+                </span>
+                <span className="font-mono font-semibold accent-text">
+                  {quality}%
+                </span>
               </div>
-              <div>
-                <div className="text-sm font-medium text-white">
-                  Передавать звук с экрана / приложения
-                </div>
-                <div className="text-[11px] text-zinc-400">
-                  Участники услышат системный звук или звук выбранного окна
-                </div>
+              <input
+                type="range"
+                min={55}
+                max={85}
+                value={quality}
+                onChange={(e) => setQuality(Number(e.target.value))}
+                style={{ "--slider-pct": qualityPct } as React.CSSProperties}
+                className="velvet-slider w-full"
+              />
+              <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                <span>55% · Быстрее</span>
+                <span>{width}×{height} · {fps} FPS</span>
+                <span>85% · Чётче</span>
               </div>
             </div>
 
-            <div
-              className={`w-11 h-6 rounded-full p-0.5 transition-colors duration-200 shrink-0 ${
-                includeAudio ? "bg-[#FF4D4D]" : "bg-white/15"
+            <button
+              type="button"
+              onClick={() => setIncludeAudio((v) => !v)}
+              className={`flex items-center justify-between gap-3 rounded-2xl p-3.5 border transition-all text-left ${
+                includeAudio
+                  ? "accent-pill-active"
+                  : "bg-white/[0.04] border-white/[0.08] hover:bg-white/[0.08]"
               }`}
             >
+              <div className="flex items-center gap-3 min-w-0">
+                <div
+                  className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                    includeAudio
+                      ? "velvet-gradient"
+                      : "bg-white/5 text-zinc-400"
+                  }`}
+                >
+                  {includeAudio ? (
+                    <Volume2 className="w-4 h-4" />
+                  ) : (
+                    <VolumeX className="w-4 h-4" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white">
+                    🔊 Передавать системный звук (WASAPI)
+                  </div>
+                  <div className="text-[11px] text-zinc-400 mt-0.5">
+                    Звук фильмов, игр и музыки в реальном времени
+                  </div>
+                </div>
+              </div>
+
               <div
-                className={`w-5 h-5 rounded-full bg-white shadow transition-transform duration-200 ${
-                  includeAudio ? "translate-x-5" : "translate-x-0"
+                className={`w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 ${
+                  includeAudio ? "velvet-gradient" : "bg-white/15"
                 }`}
-              />
-            </div>
-          </button>
+              >
+                <div
+                  className={`w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                    includeAudio ? "translate-x-5" : "translate-x-0"
+                  }`}
+                />
+              </div>
+            </button>
+          </div>
         </div>
 
         {/* Footer */}
-        <div className="mt-6 flex items-center justify-end gap-2.5">
+        <div className="px-6 py-4 border-t border-white/[0.08] flex items-center justify-between gap-3 flex-wrap shrink-0 bg-black/20">
           <button
             type="button"
-            onClick={onClose}
             disabled={starting}
-            className="glass-btn px-4 py-2.5"
+            onClick={() => void handleStartBrowserPicker()}
+            className="text-[11px] text-zinc-400 hover:text-zinc-200 underline underline-offset-4 transition-colors disabled:opacity-40"
           >
-            Отмена
+            Или выбрать через окно браузера
           </button>
-          <button
-            type="button"
-            onClick={handleStart}
-            disabled={starting}
-            className="velvet-btn px-5 py-2.5"
-          >
-            <MonitorUp className="w-4 h-4" />
-            <span>{starting ? "Запуск..." : "Начать демонстрацию"}</span>
-          </button>
+
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={starting}
+              className="glass-btn px-4 py-2.5"
+            >
+              Отмена
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleStartNative()}
+              disabled={starting || (tauri && !selectedSource && sources.length > 0)}
+              className="velvet-btn liquid-sheen px-5 py-2.5"
+            >
+              {starting ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Zap className="w-4 h-4" />
+              )}
+              <span>
+                {starting
+                  ? "Запуск трансляции..."
+                  : selectedSource
+                    ? `Стримить: ${selectedSource.name.slice(0, 22)}`
+                    : "Начать демонстрацию"}
+              </span>
+            </button>
+          </div>
         </div>
       </div>
     </div>

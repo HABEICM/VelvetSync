@@ -103,6 +103,25 @@ const ClickFxLayer: React.FC = () => {
 
 const logoUrl = new URL("./assets/velvetsync-logo.png", import.meta.url).href;
 
+function hexToRgb(hex: string): { r: number; g: number; b: number } | null {
+  const clean = hex.trim().replace(/^#/, "");
+  if (clean.length === 3) {
+    const r = parseInt(clean[0] + clean[0], 16);
+    const g = parseInt(clean[1] + clean[1], 16);
+    const b = parseInt(clean[2] + clean[2], 16);
+    if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
+    return { r, g, b };
+  }
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
+    return { r, g, b };
+  }
+  return null;
+}
+
 export const App: React.FC = () => {
   const connected = useRoomStore((s) => s.connected);
   const selfPeerId = useRoomStore((s) => s.selfPeerId);
@@ -118,6 +137,13 @@ export const App: React.FC = () => {
 
   const lastServerUrl = useSettingsStore((s) => s.lastServerUrl);
   const themePreset = useSettingsStore((s) => s.themePreset);
+  const glassOpacity = useSettingsStore((s) => s.glassOpacity);
+  const glassBlur = useSettingsStore((s) => s.glassBlur);
+  const glassGlow = useSettingsStore((s) => s.glassGlow);
+  const uiRadius = useSettingsStore((s) => s.uiRadius);
+  const uiScale = useSettingsStore((s) => s.uiScale);
+  const customAccentColor = useSettingsStore((s) => s.customAccentColor);
+  const animationsSpeed = useSettingsStore((s) => s.animationsSpeed);
 
   const { disconnect, sendCloseRoom } = useRoomSocket();
   const webrtc = useWebRTC();
@@ -145,10 +171,69 @@ export const App: React.FC = () => {
   // Auto-join voice when entering a CALL-XXXX room
   const pendingAutoVoiceRef = useRef(false);
 
-  // Apply dynamic CSS variable theme to <html>
+  // Apply dynamic CSS variable theme & Liquid Glass tokens to <html>
   useEffect(() => {
-    document.documentElement.dataset.theme = themePreset || "cinema-coral";
-  }, [themePreset]);
+    const root = document.documentElement;
+    root.dataset.theme = themePreset || "cinema-coral";
+    root.style.setProperty("--glass-alpha", String(glassOpacity));
+    root.style.setProperty("--glass-blur", `${glassBlur}px`);
+    root.style.setProperty("--glass-glow", String(glassGlow / 100));
+    root.style.setProperty("--ui-radius", `${uiRadius}px`);
+    root.style.setProperty("--ui-scale", `${uiScale}%`);
+    root.style.setProperty("--ui-scale-num", String(uiScale));
+
+    root.classList.toggle("anim-reduced", animationsSpeed === "reduced");
+    root.classList.toggle("anim-snappy", animationsSpeed === "snappy");
+
+    const rgb = customAccentColor ? hexToRgb(customAccentColor) : null;
+    if (rgb) {
+      const { r, g, b } = rgb;
+      const r2 = Math.min(255, Math.round(r * 0.86 + 32));
+      const g2 = Math.min(255, Math.round(g * 0.86 + 22));
+      const b2 = Math.min(255, Math.round(b * 0.86 + 38));
+      const rt = Math.min(255, Math.round(r + (255 - r) * 0.32));
+      const gt = Math.min(255, Math.round(g + (255 - g) * 0.32));
+      const bt = Math.min(255, Math.round(b + (255 - b) * 0.32));
+      const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+
+      root.style.setProperty("--accent", customAccentColor);
+      root.style.setProperty("--accent-rgb", `${r}, ${g}, ${b}`);
+      root.style.setProperty("--accent-1", customAccentColor);
+      root.style.setProperty("--accent-2", `rgb(${r2}, ${g2}, ${b2})`);
+      root.style.setProperty("--accent-glow", `rgba(${r}, ${g}, ${b}, 0.38)`);
+      root.style.setProperty("--accent-soft", `rgba(${r}, ${g}, ${b}, 0.16)`);
+      root.style.setProperty("--accent-border", `rgba(${r}, ${g}, ${b}, 0.46)`);
+      root.style.setProperty("--accent-text", `rgb(${rt}, ${gt}, ${bt})`);
+      root.style.setProperty(
+        "--accent-on-primary",
+        luminance > 0.68 ? "#050608" : "#ffffff"
+      );
+    } else {
+      const overrideKeys = [
+        "--accent",
+        "--accent-rgb",
+        "--accent-1",
+        "--accent-2",
+        "--accent-glow",
+        "--accent-soft",
+        "--accent-border",
+        "--accent-text",
+        "--accent-on-primary",
+      ];
+      for (const k of overrideKeys) {
+        root.style.removeProperty(k);
+      }
+    }
+  }, [
+    themePreset,
+    glassOpacity,
+    glassBlur,
+    glassGlow,
+    uiRadius,
+    uiScale,
+    customAccentColor,
+    animationsSpeed,
+  ]);
 
   // Reset lounge scene when entering a room, and trigger auto-voice if requested
   useEffect(() => {
@@ -861,7 +946,11 @@ export const App: React.FC = () => {
             >
               <X className="w-4 h-4" />
             </button>
-            <MiniGame compact />
+            <MiniGame
+              compact
+              session={session}
+              serverWsUrl={serverUrl || lastServerUrl}
+            />
           </div>
         </div>
       )}

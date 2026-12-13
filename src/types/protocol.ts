@@ -184,6 +184,17 @@ export type ClientMessage =
   | {
       type: "play_soundboard";
       sound_id: string;
+    }
+  | {
+      type: "screen_frame";
+      data_b64: string;
+      width: number;
+      height: number;
+    }
+  | {
+      type: "screen_audio";
+      pcm_b64: string;
+      sample_rate: number;
     };
 
 export type ServerMessage =
@@ -302,6 +313,26 @@ export type ServerMessage =
       sound_id: string;
     }
   | {
+      type: "screen_frame";
+      from_peer_id: string;
+      data_b64: string;
+      width: number;
+      height: number;
+    }
+  | {
+      type: "screen_audio";
+      from_peer_id: string;
+      pcm_b64: string;
+      sample_rate: number;
+    }
+  | {
+      type: "global_announcement";
+      text?: string;
+      message?: string;
+      title?: string;
+      kind?: "info" | "success" | "warning" | "error";
+    }
+  | {
       type: "error";
       message: string;
     };
@@ -329,6 +360,49 @@ export interface ScreenShareOptions {
   fps: number;
   maxBitrateKbps: number;
   includeAudio: boolean;
+  sourceId?: string;
+  sourceType?: "monitor" | "window";
+  quality?: number;
+  useBrowserPicker?: boolean;
+}
+
+export interface CaptureSource {
+  id: string;
+  source_type: "monitor" | "window";
+  name: string;
+  width: number;
+  height: number;
+  thumbnail_b64: string;
+}
+
+export interface NativeScreenFrame {
+  peerId: string;
+  nickname: string;
+  dataUrl: string;
+  width: number;
+  height: number;
+  updatedAt: number;
+}
+
+export interface LeaderboardEntry {
+  game: string;
+  username: string;
+  display_name: string;
+  avatar_color: string;
+  score: number;
+  updated_at: number;
+}
+
+export interface AdBanner {
+  active: boolean;
+  title: string;
+  description: string;
+  image_url: string;
+  link_url: string;
+  cta_text: string;
+  badge: string;
+  accent_color: string;
+  updated_at: number;
 }
 
 export interface ToastItem {

@@ -1,10 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useRoomStore } from "../store/roomStore";
 import { useSettingsStore } from "../store/settingsStore";
-import type { RemoteScreenStream, ScreenShareOptions } from "../types/protocol";
+import type {
+  NativeScreenFrame,
+  RemoteScreenStream,
+  ScreenShareOptions,
+} from "../types/protocol";
 import {
   roomSocket,
   type RtcSignalMessage,
+  type ScreenAudioMessage,
+  type ScreenFrameMessage,
   type VoiceAudioMessage,
 } from "./useRoomSocket";
 
@@ -29,13 +37,32 @@ const SPEAKING_RMS_THRESHOLD = 0.02;
 const SPEAKING_HOLD_MS = 280;
 const SPEAKING_POLL_MS = 60;
 
-const RELAY_SAMPLE_RATE = 24000;
-const RELAY_BUFFER_SIZE = 4096;
+const RELAY_SAMPLE_RATE = 32000;
+const RELAY_BUFFER_SIZE = 2048;
 const RELAY_VAD_RMS_THRESHOLD = 0.008;
 const RELAY_VAD_HANGOVER_MS = 350;
 const RELAY_FALLBACK_DELAY_MS = 5500;
 const RELAY_CHECK_INTERVAL_MS = 500;
 const MIC_MAX_BITRATE_BPS = 96000;
+const SCREEN_WS_MAX_BUFFERED_BYTES = 512 * 1024;
+const BROWSER_SCREEN_RELAY_FPS = 15;
+const BROWSER_SCREEN_RELAY_MAX_WIDTH = 1280;
+const BROWSER_SCREEN_RELAY_MAX_HEIGHT = 720;
+
+interface NativeScreenFramePayload {
+  data_b64: string;
+  width: number;
+  height: number;
+}
+
+interface NativeScreenAudioPayload {
+  pcm_b64: string;
+  sample_rate: number;
+}
+
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
 
 export type VoiceTransport = "idle" | "connecting" | "p2p" | "relay";
 
@@ -50,6 +77,16 @@ interface RemoteVoicePipeline {
 }
 
 interface RelayPeerAudio {
+  inputNode: AudioNode;
+  highpassNode: BiquadFilterNode | null;
+  presenceNode: BiquadFilterNode | null;
+  compressorNode: DynamicsCompressorNode | null;
+  gainNode: GainNode;
+  studioMode: boolean;
+  nextPlayTime: number;
+}
+
+interface ScreenAudioPeer {
   gainNode: GainNode;
   nextPlayTime: number;
 }
@@ -83,6 +120,8 @@ export interface UseWebRTCReturn {
   screenSharing: boolean;
   localScreenStream: MediaStream | null;
   remoteScreenStreams: Record<string, RemoteScreenStream>;
+  localNativeScreenFrame: NativeScreenFrame | null;
+  remoteNativeScreens: Record<string, NativeScreenFrame>;
   startScreenShare: (options: ScreenShareOptions) => Promise<void>;
   stopScreenShare: () => void;
   audioDevices: MediaDeviceInfo[];
@@ -123,21 +162,110 @@ function downsampleToInt16LE(
   const outLength = Math.floor(input.length / ratio);
   const out = new Int16Array(outLength);
 
-  // Boxcar averaging low-pass filter over [start..end) eliminates metallic aliasing
+  // Linear interpolation preserves crisp high frequencies without muffled boxcar roll-off
   for (let i = 0; i < outLength; i++) {
-    const start = Math.floor(i * ratio);
-    const end = Math.min(input.length, Math.floor((i + 1) * ratio));
-    let accum = 0;
-    const count = end - start;
-    for (let j = start; j < end; j++) {
-      accum += input[j];
-    }
-    const sample = count > 0 ? accum / count : 0;
+    const pos = i * ratio;
+    const idx0 = Math.floor(pos);
+    const idx1 = Math.min(input.length - 1, idx0 + 1);
+    const frac = pos - idx0;
+    const sample = input[idx0] * (1 - frac) + input[idx1] * frac;
     const clamped = Math.max(-1, Math.min(1, sample));
     out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
   }
 
   return out;
+}
+
+function applyEdgeFade(
+  samples: Float32Array,
+  sampleRate: number,
+  fadeMs = 3
+): void {
+  const fadeSamples = Math.min(
+    Math.floor((sampleRate * fadeMs) / 1000),
+    Math.floor(samples.length / 2)
+  );
+  if (fadeSamples <= 0) return;
+  for (let i = 0; i < fadeSamples; i++) {
+    const factor = i / fadeSamples;
+    samples[i] *= factor;
+    samples[samples.length - 1 - i] *= factor;
+  }
+}
+
+function disconnectRelayPeerNodes(peerAudio: RelayPeerAudio): void {
+  try {
+    peerAudio.highpassNode?.disconnect();
+  } catch {
+    // Ignore
+  }
+  try {
+    peerAudio.presenceNode?.disconnect();
+  } catch {
+    // Ignore
+  }
+  try {
+    peerAudio.compressorNode?.disconnect();
+  } catch {
+    // Ignore
+  }
+  try {
+    peerAudio.gainNode.disconnect();
+  } catch {
+    // Ignore
+  }
+}
+
+function createRelayPeerAudio(
+  ctx: AudioContext,
+  targetGain: number,
+  studioMode: boolean
+): RelayPeerAudio {
+  const gainNode = ctx.createGain();
+  gainNode.gain.value = targetGain;
+  gainNode.connect(ctx.destination);
+
+  if (studioMode) {
+    const highpassNode = ctx.createBiquadFilter();
+    highpassNode.type = "highpass";
+    highpassNode.frequency.value = 85;
+
+    const presenceNode = ctx.createBiquadFilter();
+    presenceNode.type = "peaking";
+    presenceNode.frequency.value = 3400;
+    presenceNode.Q.value = 1.1;
+    presenceNode.gain.value = 2.0;
+
+    const compressorNode = ctx.createDynamicsCompressor();
+    compressorNode.threshold.value = -18;
+    compressorNode.ratio.value = 3;
+    compressorNode.attack.value = 0.005;
+    compressorNode.release.value = 0.12;
+
+    highpassNode.connect(presenceNode);
+    presenceNode.connect(compressorNode);
+    compressorNode.connect(gainNode);
+
+    return {
+      inputNode: highpassNode,
+      highpassNode,
+      presenceNode,
+      compressorNode,
+      gainNode,
+      studioMode: true,
+      nextPlayTime: 0,
+    };
+  }
+
+  return {
+    inputNode: gainNode,
+    highpassNode: null,
+    presenceNode: null,
+    compressorNode: null,
+    gainNode,
+    studioMode: false,
+    nextPlayTime: 0,
+  };
 }
 
 function int16ToBase64LE(samples: Int16Array): string {
@@ -290,6 +418,15 @@ export function useWebRTC(): UseWebRTCReturn {
   const selectedSpeakerId = useSettingsStore((s) => s.selectedSpeakerId);
   const pushToTalkEnabled = useSettingsStore((s) => s.pushToTalkEnabled);
   const pushToTalkKey = useSettingsStore((s) => s.pushToTalkKey);
+  const voiceStudioMode = useSettingsStore((s) => s.voiceStudioMode);
+  const voiceEchoCancellation = useSettingsStore(
+    (s) => s.voiceEchoCancellation
+  );
+  const voiceNoiseSuppression = useSettingsStore(
+    (s) => s.voiceNoiseSuppression
+  );
+  const voiceAutoGain = useSettingsStore((s) => s.voiceAutoGain);
+  const screenAudioVolume = useSettingsStore((s) => s.screenAudioVolume);
 
   const [voiceActive, setVoiceActive] = useState(false);
   const [voiceTransport, setVoiceTransport] = useState<VoiceTransport>("idle");
@@ -300,6 +437,11 @@ export function useWebRTC(): UseWebRTCReturn {
   const [remoteScreenStreams, setRemoteScreenStreams] = useState<
     Record<string, RemoteScreenStream>
   >({});
+  const [localNativeScreenFrame, setLocalNativeScreenFrame] =
+    useState<NativeScreenFrame | null>(null);
+  const [remoteNativeScreens, setRemoteNativeScreens] = useState<
+    Record<string, NativeScreenFrame>
+  >({});
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
   const [speakerDevices, setSpeakerDevices] = useState<MediaDeviceInfo[]>([]);
 
@@ -309,6 +451,23 @@ export function useWebRTC(): UseWebRTCReturn {
   const localMicStreamRef = useRef<MediaStream | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
   const screenOptionsRef = useRef<ScreenShareOptions | null>(null);
+  const appliedMicConfigRef = useRef<{
+    micId: string;
+    echoCancellation: boolean;
+    noiseSuppression: boolean;
+    autoGainControl: boolean;
+  } | null>(null);
+
+  // Native Tauri screen capture & browser canvas relay refs
+  const nativeScreenActiveRef = useRef(false);
+  const nativeUnlistenFrameRef = useRef<UnlistenFn | null>(null);
+  const nativeUnlistenAudioRef = useRef<UnlistenFn | null>(null);
+  const browserRelayTimerRef = useRef<ReturnType<typeof setInterval> | null>(
+    null
+  );
+  const browserRelayVideoRef = useRef<HTMLVideoElement | null>(null);
+  const browserRelayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const screenAudioPeersRef = useRef<Map<string, ScreenAudioPeer>>(new Map());
 
   // Local speaking detection & WebSocket PCM relay refs
   const localAnalyserRef = useRef<AnalyserNode | null>(null);
@@ -463,33 +622,61 @@ export function useWebRTC(): UseWebRTCReturn {
     for (const [peerId, relayPeer] of relayPeersRef.current.entries()) {
       relayPeer.gainNode.gain.value = computeGainForPeer(peerId);
     }
+    const settings = useSettingsStore.getState();
+    const screenGain = settings.deafened
+      ? 0
+      : Math.min(1, Math.max(0, settings.screenAudioVolume / 100));
+    for (const screenAudioPeer of screenAudioPeersRef.current.values()) {
+      screenAudioPeer.gainNode.gain.value = screenGain;
+    }
   }, [computeGainForPeer, ensureAudioContext]);
 
   // Reactively update all remote peer gain nodes when volume/mute/deafen/peers change
   useEffect(() => {
     updateAllRemoteGains();
-  }, [peerVolumes, peerMuted, deafened, peers, updateAllRemoteGains]);
+  }, [
+    peerVolumes,
+    peerMuted,
+    deafened,
+    screenAudioVolume,
+    peers,
+    updateAllRemoteGains,
+  ]);
 
   const teardownRelayPeer = useCallback((peerId: string) => {
     const relayPeer = relayPeersRef.current.get(peerId);
     if (!relayPeer) return;
-    try {
-      relayPeer.gainNode.disconnect();
-    } catch {
-      // Ignore disconnect errors
-    }
+    disconnectRelayPeerNodes(relayPeer);
     relayPeersRef.current.delete(peerId);
   }, []);
 
   const teardownAllRelayPeers = useCallback(() => {
     for (const relayPeer of relayPeersRef.current.values()) {
+      disconnectRelayPeerNodes(relayPeer);
+    }
+    relayPeersRef.current.clear();
+  }, []);
+
+  const teardownScreenAudioPeer = useCallback((peerId: string) => {
+    const screenPeer = screenAudioPeersRef.current.get(peerId);
+    if (!screenPeer) return;
+    try {
+      screenPeer.gainNode.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    screenAudioPeersRef.current.delete(peerId);
+  }, []);
+
+  const teardownAllScreenAudioPeers = useCallback(() => {
+    for (const screenPeer of screenAudioPeersRef.current.values()) {
       try {
-        relayPeer.gainNode.disconnect();
+        screenPeer.gainNode.disconnect();
       } catch {
         // Ignore disconnect errors
       }
     }
-    relayPeersRef.current.clear();
+    screenAudioPeersRef.current.clear();
   }, []);
 
   const evaluateVoiceTransport = useCallback(() => {
@@ -641,6 +828,15 @@ export function useWebRTC(): UseWebRTCReturn {
     });
   }, []);
 
+  const removeRemoteNativeScreen = useCallback((peerId: string) => {
+    setRemoteNativeScreens((prev) => {
+      if (!prev[peerId]) return prev;
+      const next = { ...prev };
+      delete next[peerId];
+      return next;
+    });
+  }, []);
+
   const closePeerConnection = useCallback(
     (peerId: string) => {
       const entry = peersMapRef.current.get(peerId);
@@ -648,6 +844,7 @@ export function useWebRTC(): UseWebRTCReturn {
 
       teardownRemoteVoice(entry);
       teardownRelayPeer(peerId);
+      teardownScreenAudioPeer(peerId);
       entry.remoteScreenStream = null;
       entry.remoteScreenStreamId = null;
       try {
@@ -662,13 +859,16 @@ export function useWebRTC(): UseWebRTCReturn {
       }
       peersMapRef.current.delete(peerId);
       removeRemoteScreenStream(peerId);
+      removeRemoteNativeScreen(peerId);
       evaluateVoiceTransport();
     },
     [
       evaluateVoiceTransport,
+      removeRemoteNativeScreen,
       removeRemoteScreenStream,
       teardownRelayPeer,
       teardownRemoteVoice,
+      teardownScreenAudioPeer,
     ]
   );
 
@@ -939,6 +1139,8 @@ export function useWebRTC(): UseWebRTCReturn {
         closePeerConnection(peerId);
       }
       setRemoteScreenStreams({});
+      setRemoteNativeScreens({});
+      teardownAllScreenAudioPeers();
       return;
     }
 
@@ -947,6 +1149,8 @@ export function useWebRTC(): UseWebRTCReturn {
         closePeerConnection(peerId);
       }
       setRemoteScreenStreams({});
+      setRemoteNativeScreens({});
+      teardownAllScreenAudioPeers();
     }
     prevRoomIdRef.current = roomId;
 
@@ -989,7 +1193,71 @@ export function useWebRTC(): UseWebRTCReturn {
       }
       return changed ? next : prev;
     });
-  }, [connected, roomId, selfPeerId, peers, closePeerConnection, getOrCreatePeer]);
+
+    // Prune remoteNativeScreens for peers who left or stopped screen sharing, and keep nicknames fresh
+    const peersById = new Map(peers.map((p) => [p.peer_id, p]));
+    const now = Date.now();
+    setRemoteNativeScreens((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const peerId of Object.keys(next)) {
+        const peer = peersById.get(peerId);
+        if (
+          !peer ||
+          (!peer.screen_sharing && now - next[peerId].updatedAt > 1200)
+        ) {
+          delete next[peerId];
+          changed = true;
+          continue;
+        }
+        if (next[peerId].nickname !== peer.nickname) {
+          next[peerId] = { ...next[peerId], nickname: peer.nickname };
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [
+    connected,
+    roomId,
+    selfPeerId,
+    peers,
+    closePeerConnection,
+    getOrCreatePeer,
+    teardownAllScreenAudioPeers,
+  ]);
+
+  // Periodically clear stale native screen frames (>5s without updates or after peer turned off sharing)
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const now = Date.now();
+      const peersById = new Map(
+        useRoomStore.getState().peers.map((p) => [p.peer_id, p])
+      );
+      setRemoteNativeScreens((prev) => {
+        const keys = Object.keys(prev);
+        if (keys.length === 0) return prev;
+        let changed = false;
+        const next = { ...prev };
+        for (const peerId of keys) {
+          const frame = next[peerId];
+          const peer = peersById.get(peerId);
+          if (
+            !peer ||
+            now - frame.updatedAt > 5000 ||
+            (!peer.screen_sharing && now - frame.updatedAt > 1200)
+          ) {
+            delete next[peerId];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 1500);
+    return () => {
+      clearInterval(timer);
+    };
+  }, []);
 
   // Subscribe to incoming WebRTC signaling messages
   useEffect(() => {
@@ -1101,19 +1369,22 @@ export function useWebRTC(): UseWebRTCReturn {
         ctx.resume().catch(() => {});
       }
 
+      const studioMode = useSettingsStore.getState().voiceStudioMode;
       let peerAudio = existingPeerAudio;
-      if (!peerAudio || peerAudio.gainNode.context !== ctx) {
+      if (
+        !peerAudio ||
+        peerAudio.gainNode.context !== ctx ||
+        peerAudio.studioMode !== studioMode
+      ) {
+        const prevNextPlayTime =
+          peerAudio && peerAudio.gainNode.context === ctx
+            ? peerAudio.nextPlayTime
+            : 0;
         if (peerAudio) {
-          try {
-            peerAudio.gainNode.disconnect();
-          } catch {
-            // Ignore
-          }
+          disconnectRelayPeerNodes(peerAudio);
         }
-        const gainNode = ctx.createGain();
-        gainNode.gain.value = targetGain;
-        gainNode.connect(ctx.destination);
-        peerAudio = { gainNode, nextPlayTime: 0 };
+        peerAudio = createRelayPeerAudio(ctx, targetGain, studioMode);
+        peerAudio.nextPlayTime = prevNextPlayTime;
         relayPeersRef.current.set(msg.from_peer_id, peerAudio);
       } else {
         peerAudio.gainNode.gain.value = targetGain;
@@ -1127,17 +1398,20 @@ export function useWebRTC(): UseWebRTCReturn {
           : RELAY_SAMPLE_RATE;
 
       try {
+        // Short 3ms edge fade eliminates inter-chunk clicks/pops
+        applyEdgeFade(samples, sampleRate, 3);
         const buffer = ctx.createBuffer(1, samples.length, sampleRate);
         buffer.getChannelData(0).set(samples);
 
         const now = ctx.currentTime;
-        if (peerAudio.nextPlayTime < now || peerAudio.nextPlayTime > now + 0.4) {
-          peerAudio.nextPlayTime = now + 0.04;
+        // Smooth 85ms jitter buffer prevents choppy underruns on variable networks
+        if (peerAudio.nextPlayTime < now || peerAudio.nextPlayTime > now + 0.45) {
+          peerAudio.nextPlayTime = now + 0.085;
         }
 
         const source = ctx.createBufferSource();
         source.buffer = buffer;
-        source.connect(peerAudio.gainNode);
+        source.connect(peerAudio.inputNode);
         source.start(peerAudio.nextPlayTime);
         peerAudio.nextPlayTime += buffer.duration;
       } catch {
@@ -1146,7 +1420,116 @@ export function useWebRTC(): UseWebRTCReturn {
     };
 
     return roomSocket.subscribeVoiceAudio(handleVoiceAudio);
-  }, [computeGainForPeer, ensureAudioContext]);
+  }, [computeGainForPeer, ensureAudioContext, voiceStudioMode]);
+
+  // Subscribe to incoming native / relayed screen frames
+  useEffect(() => {
+    const handleScreenFrame = (msg: ScreenFrameMessage) => {
+      const myId = useRoomStore.getState().selfPeerId;
+      if (!msg.from_peer_id || msg.from_peer_id === myId || !msg.data_b64) {
+        return;
+      }
+      const dataUrl = msg.data_b64.startsWith("data:")
+        ? msg.data_b64
+        : `data:image/jpeg;base64,${msg.data_b64}`;
+      const width = Number.isFinite(msg.width) && msg.width > 0 ? msg.width : 1280;
+      const height =
+        Number.isFinite(msg.height) && msg.height > 0 ? msg.height : 720;
+
+      setRemoteNativeScreens((prev) => ({
+        ...prev,
+        [msg.from_peer_id]: {
+          peerId: msg.from_peer_id,
+          nickname: getPeerNickname(msg.from_peer_id),
+          dataUrl,
+          width,
+          height,
+          updatedAt: Date.now(),
+        },
+      }));
+    };
+
+    return roomSocket.subscribeScreenFrame(handleScreenFrame);
+  }, []);
+
+  // Subscribe to incoming native screen share PCM audio
+  useEffect(() => {
+    const handleScreenAudio = (msg: ScreenAudioMessage) => {
+      const myId = useRoomStore.getState().selfPeerId;
+      if (!msg.from_peer_id || msg.from_peer_id === myId || !msg.pcm_b64) {
+        return;
+      }
+
+      const settings = useSettingsStore.getState();
+      const targetGain = settings.deafened
+        ? 0
+        : Math.min(1, Math.max(0, settings.screenAudioVolume / 100));
+      const existing = screenAudioPeersRef.current.get(msg.from_peer_id);
+      if (targetGain <= 0) {
+        if (existing) {
+          existing.gainNode.gain.value = 0;
+        }
+        return;
+      }
+
+      const samples = base64LEToFloat32(msg.pcm_b64);
+      if (!samples || samples.length === 0) return;
+
+      const ctx = ensureAudioContext();
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
+
+      let screenPeer = existing;
+      if (!screenPeer || screenPeer.gainNode.context !== ctx) {
+        if (screenPeer) {
+          try {
+            screenPeer.gainNode.disconnect();
+          } catch {
+            // Ignore
+          }
+        }
+        const gainNode = ctx.createGain();
+        gainNode.gain.value = targetGain;
+        gainNode.connect(ctx.destination);
+        screenPeer = { gainNode, nextPlayTime: 0 };
+        screenAudioPeersRef.current.set(msg.from_peer_id, screenPeer);
+      } else {
+        screenPeer.gainNode.gain.value = targetGain;
+      }
+
+      const sampleRate =
+        Number.isFinite(msg.sample_rate) &&
+        msg.sample_rate >= 8000 &&
+        msg.sample_rate <= 96000
+          ? Math.round(msg.sample_rate)
+          : 48000;
+
+      try {
+        applyEdgeFade(samples, sampleRate, 3);
+        const buffer = ctx.createBuffer(1, samples.length, sampleRate);
+        buffer.getChannelData(0).set(samples);
+
+        const now = ctx.currentTime;
+        if (
+          screenPeer.nextPlayTime < now ||
+          screenPeer.nextPlayTime > now + 0.45
+        ) {
+          screenPeer.nextPlayTime = now + 0.085;
+        }
+
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(screenPeer.gainNode);
+        source.start(screenPeer.nextPlayTime);
+        screenPeer.nextPlayTime += buffer.duration;
+      } catch {
+        // Ignore transient AudioBuffer decode/schedule errors
+      }
+    };
+
+    return roomSocket.subscribeScreenAudio(handleScreenAudio);
+  }, [ensureAudioContext]);
 
   const stopSpeakingDetector = useCallback(() => {
     if (speakingIntervalRef.current !== null) {
@@ -1287,12 +1670,13 @@ export function useWebRTC(): UseWebRTCReturn {
   );
 
   const captureMicStream = useCallback(async (deviceId: string): Promise<MediaStream> => {
+    const settings = useSettingsStore.getState();
     const baseAudio: MediaTrackConstraints = {
       sampleRate: 48000,
       channelCount: 1,
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
+      echoCancellation: settings.voiceEchoCancellation,
+      noiseSuppression: settings.voiceNoiseSuppression,
+      autoGainControl: settings.voiceAutoGain,
     };
 
     if (deviceId) {
@@ -1374,6 +1758,12 @@ export function useWebRTC(): UseWebRTCReturn {
       const startMuted = settings.pushToTalkEnabled || settings.micMuted;
       audioTrack.enabled = !startMuted && !settings.deafened;
       localMicStreamRef.current = stream;
+      appliedMicConfigRef.current = {
+        micId: settings.selectedMicId,
+        echoCancellation: settings.voiceEchoCancellation,
+        noiseSuppression: settings.voiceNoiseSuppression,
+        autoGainControl: settings.voiceAutoGain,
+      };
       voiceActiveRef.current = true;
       voiceStartedAtRef.current = Date.now();
       setVoiceActive(true);
@@ -1431,6 +1821,7 @@ export function useWebRTC(): UseWebRTCReturn {
       stream.getTracks().forEach((t) => t.stop());
       localMicStreamRef.current = null;
     }
+    appliedMicConfigRef.current = null;
 
     for (const entry of peersMapRef.current.values()) {
       if (entry.micSender) {
@@ -1448,9 +1839,20 @@ export function useWebRTC(): UseWebRTCReturn {
     broadcastVoiceState({ speaking: false });
   }, [broadcastVoiceState, evaluateVoiceTransport, stopSpeakingDetector]);
 
-  // Switch microphone device live if selectedMicId changes while voice is active
+  // Switch microphone device or audio processing live if mic settings change while voice is active
   useEffect(() => {
     if (!voiceActive || !localMicStreamRef.current) return;
+
+    const prevCfg = appliedMicConfigRef.current;
+    if (
+      prevCfg &&
+      prevCfg.micId === selectedMicId &&
+      prevCfg.echoCancellation === voiceEchoCancellation &&
+      prevCfg.noiseSuppression === voiceNoiseSuppression &&
+      prevCfg.autoGainControl === voiceAutoGain
+    ) {
+      return;
+    }
 
     let cancelled = false;
     const switchMic = async () => {
@@ -1471,6 +1873,12 @@ export function useWebRTC(): UseWebRTCReturn {
 
         const oldStream = localMicStreamRef.current;
         localMicStreamRef.current = newStream;
+        appliedMicConfigRef.current = {
+          micId: selectedMicId,
+          echoCancellation: voiceEchoCancellation,
+          noiseSuppression: voiceNoiseSuppression,
+          autoGainControl: voiceAutoGain,
+        };
 
         for (const entry of peersMapRef.current.values()) {
           if (entry.micSender) {
@@ -1493,7 +1901,15 @@ export function useWebRTC(): UseWebRTCReturn {
     return () => {
       cancelled = true;
     };
-  }, [selectedMicId, voiceActive, captureMicStream, startSpeakingDetector]);
+  }, [
+    selectedMicId,
+    voiceEchoCancellation,
+    voiceNoiseSuppression,
+    voiceAutoGain,
+    voiceActive,
+    captureMicStream,
+    startSpeakingDetector,
+  ]);
 
   // Sync mic track enabled state when micMuted or deafened changes
   useEffect(() => {
@@ -1621,7 +2037,126 @@ export function useWebRTC(): UseWebRTCReturn {
     };
   }, [pushToTalkEnabled, pushToTalkKey, toggleMic, toggleDeafen]);
 
+  const stopBrowserScreenRelay = useCallback(() => {
+    if (browserRelayTimerRef.current !== null) {
+      clearInterval(browserRelayTimerRef.current);
+      browserRelayTimerRef.current = null;
+    }
+    if (browserRelayVideoRef.current) {
+      try {
+        browserRelayVideoRef.current.pause();
+        browserRelayVideoRef.current.srcObject = null;
+      } catch {
+        // Ignore cleanup errors
+      }
+      browserRelayVideoRef.current = null;
+    }
+    browserRelayCanvasRef.current = null;
+  }, []);
+
+  const startBrowserScreenRelay = useCallback(
+    (stream: MediaStream) => {
+      stopBrowserScreenRelay();
+
+      const video = document.createElement("video");
+      video.muted = true;
+      video.playsInline = true;
+      video.srcObject = stream;
+      video.play().catch(() => {});
+
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+
+      browserRelayVideoRef.current = video;
+      browserRelayCanvasRef.current = canvas;
+
+      const intervalMs = Math.max(
+        40,
+        Math.round(1000 / BROWSER_SCREEN_RELAY_FPS)
+      );
+
+      browserRelayTimerRef.current = setInterval(() => {
+        if (localScreenStreamRef.current !== stream) return;
+        if (!ctx || video.readyState < 2) return;
+
+        const roomState = useRoomStore.getState();
+        if (!roomState.connected || !roomState.selfPeerId) return;
+        const otherPeers = roomState.peers.filter(
+          (p) => p.peer_id !== roomState.selfPeerId
+        );
+        if (otherPeers.length === 0) return;
+
+        // Only relay JPEG frames over WebSocket when at least one peer lacks P2P ICE connectivity
+        const needsRelay = otherPeers.some((p) => {
+          const entry = peersMapRef.current.get(p.peer_id);
+          return !entry || !isIceConnected(entry.pc);
+        });
+        if (!needsRelay) return;
+
+        if (roomSocket.getBufferedAmount() > SCREEN_WS_MAX_BUFFERED_BYTES) {
+          return;
+        }
+
+        const srcW = video.videoWidth;
+        const srcH = video.videoHeight;
+        if (srcW <= 0 || srcH <= 0) return;
+
+        const scale = Math.min(
+          1,
+          BROWSER_SCREEN_RELAY_MAX_WIDTH / srcW,
+          BROWSER_SCREEN_RELAY_MAX_HEIGHT / srcH
+        );
+        const targetW = Math.max(2, Math.round(srcW * scale));
+        const targetH = Math.max(2, Math.round(srcH * scale));
+
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+
+        try {
+          ctx.drawImage(video, 0, 0, targetW, targetH);
+          const dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+          const commaIdx = dataUrl.indexOf(",");
+          if (commaIdx < 0) return;
+          const b64 = dataUrl.slice(commaIdx + 1);
+          if (b64) {
+            roomSocket.sendScreenFrame(b64, targetW, targetH);
+          }
+        } catch {
+          // Ignore transient canvas capture errors
+        }
+      }, intervalMs);
+    },
+    [stopBrowserScreenRelay]
+  );
+
   const stopScreenShare = useCallback(() => {
+    stopBrowserScreenRelay();
+
+    if (nativeUnlistenFrameRef.current) {
+      try {
+        nativeUnlistenFrameRef.current();
+      } catch {
+        // Ignore unlisten errors
+      }
+      nativeUnlistenFrameRef.current = null;
+    }
+    if (nativeUnlistenAudioRef.current) {
+      try {
+        nativeUnlistenAudioRef.current();
+      } catch {
+        // Ignore unlisten errors
+      }
+      nativeUnlistenAudioRef.current = null;
+    }
+    if (nativeScreenActiveRef.current) {
+      nativeScreenActiveRef.current = false;
+      if (isTauriRuntime()) {
+        void invoke("stop_native_screen_share").catch(() => {});
+      }
+    }
+
     const stream = localScreenStreamRef.current;
     if (stream) {
       stream.getTracks().forEach((t) => {
@@ -1646,15 +2181,124 @@ export function useWebRTC(): UseWebRTCReturn {
       }
     }
 
+    setLocalNativeScreenFrame(null);
     setLocalScreenStream(null);
     setScreenSharing(false);
     broadcastVoiceState({ screenSharing: false });
-  }, [broadcastVoiceState]);
+  }, [broadcastVoiceState, stopBrowserScreenRelay]);
 
   const startScreenShare = useCallback(
     async (options: ScreenShareOptions) => {
-      if (localScreenStreamRef.current) {
+      if (localScreenStreamRef.current || nativeScreenActiveRef.current) {
         stopScreenShare();
+      }
+
+      // Native Tauri screen capture path (works reliably for all users without black screens)
+      if (!options.useBrowserPicker && options.sourceId && isTauriRuntime()) {
+        let unlistenFrame: UnlistenFn | null = null;
+        let unlistenAudio: UnlistenFn | null = null;
+        try {
+          unlistenFrame = await listen<NativeScreenFramePayload>(
+            "native-screen-frame",
+            (event) => {
+              const payload = event.payload;
+              if (!payload?.data_b64) return;
+              const dataUrl = payload.data_b64.startsWith("data:")
+                ? payload.data_b64
+                : `data:image/jpeg;base64,${payload.data_b64}`;
+              const width =
+                Number.isFinite(payload.width) && payload.width > 0
+                  ? payload.width
+                  : options.width;
+              const height =
+                Number.isFinite(payload.height) && payload.height > 0
+                  ? payload.height
+                  : options.height;
+
+              const roomState = useRoomStore.getState();
+              setLocalNativeScreenFrame({
+                peerId: roomState.selfPeerId || "self",
+                nickname: roomState.nickname || "Вы",
+                dataUrl,
+                width,
+                height,
+                updatedAt: Date.now(),
+              });
+
+              // Backpressure guard: drop frame if WebSocket send buffer hasn't drained
+              if (
+                roomSocket.getBufferedAmount() <= SCREEN_WS_MAX_BUFFERED_BYTES
+              ) {
+                roomSocket.sendScreenFrame(payload.data_b64, width, height);
+              }
+            }
+          );
+
+          unlistenAudio = await listen<NativeScreenAudioPayload>(
+            "native-screen-audio",
+            (event) => {
+              const payload = event.payload;
+              if (!payload?.pcm_b64) return;
+              if (
+                roomSocket.getBufferedAmount() <= SCREEN_WS_MAX_BUFFERED_BYTES
+              ) {
+                roomSocket.sendScreenAudio(
+                  payload.pcm_b64,
+                  payload.sample_rate
+                );
+              }
+            }
+          );
+
+          nativeUnlistenFrameRef.current = unlistenFrame;
+          nativeUnlistenAudioRef.current = unlistenAudio;
+
+          await invoke("start_native_screen_share", {
+            sourceId: options.sourceId,
+            sourceType: options.sourceType ?? "monitor",
+            maxWidth: options.width,
+            fps: options.fps,
+            quality: options.quality ?? 72,
+            includeAudio: options.includeAudio,
+          });
+
+          nativeScreenActiveRef.current = true;
+          screenOptionsRef.current = options;
+          screenSharingRef.current = true;
+          setScreenSharing(true);
+          broadcastVoiceState({ screenSharing: true });
+          useRoomStore
+            .getState()
+            .pushToast("Демонстрация экрана запущена", "success");
+          return;
+        } catch (err) {
+          if (unlistenFrame) {
+            try {
+              unlistenFrame();
+            } catch {
+              // Ignore
+            }
+          }
+          if (unlistenAudio) {
+            try {
+              unlistenAudio();
+            } catch {
+              // Ignore
+            }
+          }
+          nativeUnlistenFrameRef.current = null;
+          nativeUnlistenAudioRef.current = null;
+          nativeScreenActiveRef.current = false;
+          setLocalNativeScreenFrame(null);
+          const msg =
+            err instanceof Error
+              ? err.message
+              : typeof err === "string"
+                ? err
+                : "Не удалось запустить нативный захват экрана";
+          useRoomStore.getState().pushToast(msg, "error");
+          return;
+        }
       }
 
       const isAbortCancel = (err: unknown): boolean =>
@@ -1759,6 +2403,9 @@ export function useWebRTC(): UseWebRTCReturn {
           }
         }
 
+        // Start automatic 15 FPS 720p JPEG canvas relay fallback whenever WebRTC P2P is not connected
+        startBrowserScreenRelay(displayStream);
+
         broadcastVoiceState({ screenSharing: true });
         useRoomStore
           .getState()
@@ -1787,7 +2434,12 @@ export function useWebRTC(): UseWebRTCReturn {
         useRoomStore.getState().pushToast(msg, "error");
       }
     },
-    [broadcastVoiceState, getOrCreatePeer, stopScreenShare]
+    [
+      broadcastVoiceState,
+      getOrCreatePeer,
+      startBrowserScreenRelay,
+      stopScreenShare,
+    ]
   );
 
   // Full cleanup when leaving room or unmounting
@@ -1796,15 +2448,47 @@ export function useWebRTC(): UseWebRTCReturn {
       stopVoice();
       stopScreenShare();
       teardownAllRelayPeers();
+      teardownAllScreenAudioPeers();
+      setRemoteNativeScreens({});
     }
-  }, [connected, stopVoice, stopScreenShare, teardownAllRelayPeers]);
+  }, [
+    connected,
+    stopVoice,
+    stopScreenShare,
+    teardownAllRelayPeers,
+    teardownAllScreenAudioPeers,
+  ]);
 
   useEffect(() => {
     return () => {
       voiceActiveRef.current = false;
       relaySendActiveRef.current = false;
       stopSpeakingDetector();
+      stopBrowserScreenRelay();
       teardownAllRelayPeers();
+      teardownAllScreenAudioPeers();
+      if (nativeUnlistenFrameRef.current) {
+        try {
+          nativeUnlistenFrameRef.current();
+        } catch {
+          // Ignore
+        }
+        nativeUnlistenFrameRef.current = null;
+      }
+      if (nativeUnlistenAudioRef.current) {
+        try {
+          nativeUnlistenAudioRef.current();
+        } catch {
+          // Ignore
+        }
+        nativeUnlistenAudioRef.current = null;
+      }
+      if (nativeScreenActiveRef.current) {
+        nativeScreenActiveRef.current = false;
+        if (isTauriRuntime()) {
+          void invoke("stop_native_screen_share").catch(() => {});
+        }
+      }
       if (localMicStreamRef.current) {
         localMicStreamRef.current.getTracks().forEach((t) => t.stop());
         localMicStreamRef.current = null;
@@ -1821,7 +2505,13 @@ export function useWebRTC(): UseWebRTCReturn {
         audioCtxRef.current = null;
       }
     };
-  }, [closePeerConnection, stopSpeakingDetector, teardownAllRelayPeers]);
+  }, [
+    closePeerConnection,
+    stopBrowserScreenRelay,
+    stopSpeakingDetector,
+    teardownAllRelayPeers,
+    teardownAllScreenAudioPeers,
+  ]);
 
   return {
     voiceActive,
@@ -1834,6 +2524,8 @@ export function useWebRTC(): UseWebRTCReturn {
     screenSharing,
     localScreenStream,
     remoteScreenStreams,
+    localNativeScreenFrame,
+    remoteNativeScreens,
     startScreenShare,
     stopScreenShare,
     audioDevices,

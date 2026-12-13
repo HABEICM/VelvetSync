@@ -1318,3 +1318,425 @@ async fn social_sync_restores_friends_and_dms_after_cold_restart() {
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn screen_frame_and_audio_relay_supports_large_frames() {
+    let mut server = start_embedded_server(0)
+        .await
+        .expect("start embedded server");
+    let ws_url = format!("ws://127.0.0.1:{}/ws", server.port);
+
+    let (mut sender, _) = connect_async(&ws_url).await.expect("connect sender");
+    send_client(
+        &mut sender,
+        &ClientMessage::JoinRoom {
+            room_id: "SCREEN-SHARE-ROOM".to_string(),
+            nickname: "Streamer".to_string(),
+            avatar_color: "#f43f5e".to_string(),
+            avatar_url: None,
+            status_text: None,
+            mode: RoomMode::Video,
+            is_public: false,
+        },
+    )
+    .await;
+    let sender_peer_id = match recv_server(&mut sender).await {
+        ServerMessage::RoomState { self_peer_id, .. } => self_peer_id,
+        other => panic!("Expected RoomState, got {other:?}"),
+    };
+
+    let (mut viewer, _) = connect_async(&ws_url).await.expect("connect viewer");
+    send_client(
+        &mut viewer,
+        &ClientMessage::JoinRoom {
+            room_id: "SCREEN-SHARE-ROOM".to_string(),
+            nickname: "Viewer".to_string(),
+            avatar_color: "#3b82f6".to_string(),
+            avatar_url: None,
+            status_text: None,
+            mode: RoomMode::Video,
+            is_public: false,
+        },
+    )
+    .await;
+    let _ = recv_server(&mut viewer).await; // RoomState
+    let _ = recv_server(&mut sender).await; // PeerJoined
+
+    // Send a large 400KB base64 HD screen frame (exceeds old 256KB limit, within new 2MB limit)
+    let large_b64 = "A".repeat(400_000);
+    send_client(
+        &mut sender,
+        &ClientMessage::ScreenFrame {
+            data_b64: large_b64.clone(),
+            width: 1920,
+            height: 1080,
+        },
+    )
+    .await;
+
+    match recv_server(&mut viewer).await {
+        ServerMessage::ScreenFrame {
+            from_peer_id,
+            data_b64,
+            width,
+            height,
+        } => {
+            assert_eq!(from_peer_id, sender_peer_id);
+            assert_eq!(data_b64.len(), 400_000);
+            assert_eq!(width, 1920);
+            assert_eq!(height, 1080);
+        }
+        other => panic!("Expected ScreenFrame on viewer, got {other:?}"),
+    }
+
+    // Send ScreenAudio
+    send_client(
+        &mut sender,
+        &ClientMessage::ScreenAudio {
+            pcm_b64: "AAAA//8AAQ==".to_string(),
+            sample_rate: 32_000,
+        },
+    )
+    .await;
+
+    match recv_server(&mut viewer).await {
+        ServerMessage::ScreenAudio {
+            from_peer_id,
+            pcm_b64,
+            sample_rate,
+        } => {
+            assert_eq!(from_peer_id, sender_peer_id);
+            assert_eq!(pcm_b64, "AAAA//8AAQ==");
+            assert_eq!(sample_rate, 32_000);
+        }
+        other => panic!("Expected ScreenAudio on viewer, got {other:?}"),
+    }
+
+    // Confirm sender does not receive its own ScreenFrame / ScreenAudio
+    send_client(
+        &mut sender,
+        &ClientMessage::Ping {
+            client_ts_ms: 424242,
+        },
+    )
+    .await;
+    match recv_server(&mut sender).await {
+        ServerMessage::Pong { client_ts_ms, .. } => assert_eq!(client_ts_ms, 424242),
+        other => panic!("Expected Pong without self-echo, got {other:?}"),
+    }
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn leaderboard_ads_and_admin_permissions() {
+    let mut server = start_embedded_server(0)
+        .await
+        .expect("start embedded server");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let ws_url = format!("ws://127.0.0.1:{}/ws", server.port);
+    let http = reqwest::Client::new();
+
+    // Register a regular user
+    let suffix = &uuid::Uuid::new_v4().to_string()[..8];
+    let regular_name = format!("player_{suffix}");
+    let reg_user_resp = http
+        .post(format!("{base}/api/auth/register"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "username": regular_name,
+                "password": "userpass123",
+                "display_name": "Pro Gamer",
+                "avatar_color": "#10b981"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("register regular user");
+    assert_eq!(reg_user_resp.status().as_u16(), 200);
+    let regular_auth: sync_server::AuthResponse =
+        serde_json::from_str(&reg_user_resp.text().await.unwrap()).expect("parse regular auth");
+
+    // Register or login admin HABEICM
+    let admin_reg_resp = http
+        .post(format!("{base}/api/auth/register"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "username": "HABEICM",
+                "password": "adminpass123",
+                "display_name": "HABEICM",
+                "avatar_color": "#f43f5e"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("register admin");
+    let admin_auth: sync_server::AuthResponse = if admin_reg_resp.status().as_u16() == 200 {
+        serde_json::from_str(&admin_reg_resp.text().await.unwrap()).expect("parse admin reg")
+    } else {
+        let login_resp = http
+            .post(format!("{base}/api/auth/login"))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "username": "HABEICM",
+                    "password": "adminpass123"
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .expect("login admin");
+        assert_eq!(login_resp.status().as_u16(), 200);
+        serde_json::from_str(&login_resp.text().await.unwrap()).expect("parse admin login")
+    };
+
+    // --- 1. Leaderboard ---
+    let post_lb = http
+        .post(format!("{base}/api/leaderboard"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "token": regular_auth.token,
+                "game": "popcorn",
+                "score": 1500
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("post leaderboard");
+    assert_eq!(post_lb.status().as_u16(), 200);
+
+    // Lower score should NOT overwrite higher score
+    let post_lb_low = http
+        .post(format!("{base}/api/leaderboard"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "token": regular_auth.token,
+                "game": "popcorn",
+                "score": 900
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("post lower score");
+    assert_eq!(post_lb_low.status().as_u16(), 200);
+
+    // Sync local cache with a higher score for breaker
+    let sync_lb = http
+        .post(format!("{base}/api/leaderboard/sync"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "token": regular_auth.token,
+                "entries": [
+                    {
+                        "game": "breaker",
+                        "username": regular_name,
+                        "display_name": "Pro Gamer",
+                        "avatar_color": "#10b981",
+                        "score": 3200,
+                        "updated_at": 1700000000000u64
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("sync leaderboard");
+    assert_eq!(sync_lb.status().as_u16(), 200);
+
+    let get_lb = http
+        .get(format!("{base}/api/leaderboard?game=popcorn"))
+        .send()
+        .await
+        .expect("get leaderboard");
+    assert_eq!(get_lb.status().as_u16(), 200);
+    let lb_json: serde_json::Value =
+        serde_json::from_str(&get_lb.text().await.unwrap()).expect("parse lb json");
+    let popcorn_list = lb_json["scores"]["popcorn"]
+        .as_array()
+        .expect("popcorn scores array");
+    let user_entry = popcorn_list
+        .iter()
+        .find(|e| e["username"] == regular_name)
+        .expect("regular user in popcorn leaderboard");
+    assert_eq!(user_entry["score"], 1500);
+
+    // --- 2. Ads & Admin 403 for non-admin ---
+    let get_ads = http
+        .get(format!("{base}/api/ads"))
+        .send()
+        .await
+        .expect("get ads");
+    assert_eq!(get_ads.status().as_u16(), 200);
+
+    let forbidden_ads = http
+        .post(format!("{base}/api/admin/ads"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "token": regular_auth.token,
+                "ad": {
+                    "active": true,
+                    "title": "Hacked Ad",
+                    "description": "Nope",
+                    "image_url": "",
+                    "link_url": "",
+                    "cta_text": "Go",
+                    "badge": "AD",
+                    "accent_color": "#000000",
+                    "updated_at": 0
+                }
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("non-admin ads post");
+    assert_eq!(forbidden_ads.status().as_u16(), 403);
+
+    let forbidden_stats = http
+        .get(format!("{base}/api/admin/stats?token={}", regular_auth.token))
+        .send()
+        .await
+        .expect("non-admin stats");
+    assert_eq!(forbidden_stats.status().as_u16(), 403);
+
+    let forbidden_broadcast = http
+        .post(format!("{base}/api/admin/broadcast"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "token": regular_auth.token,
+                "text": "Unauthorized"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("non-admin broadcast");
+    assert_eq!(forbidden_broadcast.status().as_u16(), 403);
+
+    // --- 3. Admin HABEICM succeeds on ads, stats, broadcast, and room delete ---
+    let admin_ads_resp = http
+        .post(format!("{base}/api/admin/ads"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "token": admin_auth.token,
+                "ad": {
+                    "active": true,
+                    "title": "VelvetSync Pro",
+                    "description": "Новый релиз 1.1.0",
+                    "image_url": "https://example.com/banner.png",
+                    "link_url": "https://example.com",
+                    "cta_text": "Открыть",
+                    "badge": "НОВОЕ",
+                    "accent_color": "#f43f5e",
+                    "updated_at": 0
+                }
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("admin set ads");
+    assert_eq!(admin_ads_resp.status().as_u16(), 200);
+
+    let get_ads_after = http
+        .get(format!("{base}/api/ads"))
+        .send()
+        .await
+        .expect("get ads after update");
+    let ad: sync_server::AdBanner =
+        serde_json::from_str(&get_ads_after.text().await.unwrap()).expect("parse AdBanner");
+    assert!(ad.active);
+    assert_eq!(ad.title, "VelvetSync Pro");
+    assert!(ad.updated_at > 0);
+
+    // Connect a WS client into a private room so admin can inspect, broadcast, and delete it
+    let (mut ws_client, _) = connect_async(&ws_url).await.expect("connect ws client");
+    send_client(
+        &mut ws_client,
+        &ClientMessage::JoinRoom {
+            room_id: "ADMIN-TEST-ROOM".to_string(),
+            nickname: "Listener".to_string(),
+            avatar_color: "#6366f1".to_string(),
+            avatar_url: None,
+            status_text: None,
+            mode: RoomMode::Lounge,
+            is_public: false,
+        },
+    )
+    .await;
+    let _ = recv_server(&mut ws_client).await; // RoomState
+
+    // Admin stats
+    let stats_resp = http
+        .get(format!("{base}/api/admin/stats?token={}", admin_auth.token))
+        .send()
+        .await
+        .expect("admin stats");
+    assert_eq!(stats_resp.status().as_u16(), 200);
+    let stats: sync_server::AdminStatsResponse =
+        serde_json::from_str(&stats_resp.text().await.unwrap()).expect("parse AdminStatsResponse");
+    assert!(stats.online_peers >= 1);
+    assert!(stats.total_users >= 2);
+    assert!(stats
+        .rooms
+        .iter()
+        .any(|r| r.room_id == "ADMIN-TEST-ROOM" && r.is_private));
+
+    // Admin broadcast -> WS client receives GlobalAnnouncement
+    let bcast_resp = http
+        .post(format!("{base}/api/admin/broadcast"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "token": admin_auth.token,
+                "text": "Всем привет от HABEICM!"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("admin broadcast");
+    assert_eq!(bcast_resp.status().as_u16(), 200);
+
+    match recv_server(&mut ws_client).await {
+        ServerMessage::GlobalAnnouncement { text, from } => {
+            assert_eq!(text, "Всем привет от HABEICM!");
+            assert_eq!(from, "HABEICM");
+        }
+        other => panic!("Expected GlobalAnnouncement, got {other:?}"),
+    }
+
+    // Admin delete room -> WS client receives RoomClosed
+    let del_resp = http
+        .delete(format!(
+            "{base}/api/admin/rooms/ADMIN-TEST-ROOM?token={}",
+            admin_auth.token
+        ))
+        .send()
+        .await
+        .expect("admin delete room");
+    assert_eq!(del_resp.status().as_u16(), 200);
+
+    match recv_server(&mut ws_client).await {
+        ServerMessage::RoomClosed { reason } => {
+            assert!(reason.contains("администратором"));
+        }
+        other => panic!("Expected RoomClosed after admin delete, got {other:?}"),
+    }
+
+    server.shutdown();
+}

@@ -39,7 +39,11 @@ const MAX_POLL_OPTIONS: usize = 6;
 const MAX_DM_PER_PAIR: usize = 200;
 const MAX_AVATAR_URL_BYTES: usize = 120_000;
 const MAX_STATUS_TEXT_CHARS: usize = 60;
-const MAX_WS_MESSAGE_BYTES: usize = 256 * 1024;
+const MAX_WS_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SCREEN_FRAME_B64_BYTES: usize = 1_500_000;
+const MAX_SCREEN_AUDIO_B64_BYTES: usize = 128 * 1024;
+const LEADERBOARD_TOP_LIMIT: usize = 20;
+const DEFAULT_LEADERBOARD_GAMES: [&str; 4] = ["popcorn", "breaker", "flappy", "cosmic"];
 const AUTH_RATE_LIMIT_WINDOW_MS: u64 = 60_000;
 const AUTH_RATE_LIMIT_MAX_ATTEMPTS: usize = 10;
 const PASSWORD_HASH_ROUNDS: usize = 10_000;
@@ -180,6 +184,116 @@ pub struct ActiveRoomSummary {
     pub current_title: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaderboardEntry {
+    pub game: String,
+    pub username: String,
+    pub display_name: String,
+    pub avatar_color: String,
+    pub score: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdBanner {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub image_url: String,
+    #[serde(default)]
+    pub link_url: String,
+    #[serde(default)]
+    pub cta_text: String,
+    #[serde(default)]
+    pub badge: String,
+    #[serde(default)]
+    pub accent_color: String,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl Default for AdBanner {
+    fn default() -> Self {
+        Self {
+            active: false,
+            title: "Здесь могла быть ваша реклама".to_string(),
+            description: "Разместите свой проект, канал или бренд на главном экране VelvetSync"
+                .to_string(),
+            image_url: String::new(),
+            link_url: String::new(),
+            cta_text: "Связаться".to_string(),
+            badge: "РЕКЛАМА".to_string(),
+            accent_color: "#f43f5e".to_string(),
+            updated_at: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LeaderboardQuery {
+    game: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SubmitLeaderboardRequest {
+    #[serde(default)]
+    token: String,
+    game: String,
+    score: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SyncLeaderboardRequest {
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    entries: Vec<LeaderboardEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct AdminAdRequest {
+    #[serde(default)]
+    token: String,
+    ad: AdBanner,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct AdminBroadcastRequest {
+    #[serde(default)]
+    token: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct AdminTokenQuery {
+    token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminRoomSummary {
+    pub room_id: String,
+    pub name: String,
+    pub mode: RoomMode,
+    pub peer_count: usize,
+    pub is_private: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminStatsResponse {
+    pub online_peers: usize,
+    pub total_users: usize,
+    pub active_rooms: usize,
+    pub rooms: Vec<AdminRoomSummary>,
+}
+
+pub fn is_admin_username(username: &str) -> bool {
+    username.eq_ignore_ascii_case("HABEICM")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredUser {
     user: AuthUser,
@@ -303,6 +417,8 @@ impl AuthStore {
 struct AppState {
     rooms: Arc<RwLock<HashMap<String, Room>>>,
     auth: Arc<RwLock<AuthStore>>,
+    leaderboard: Arc<RwLock<HashMap<String, Vec<LeaderboardEntry>>>>,
+    ad_banner: Arc<RwLock<AdBanner>>,
     http_client: reqwest::Client,
     playlist_client: reqwest::Client,
     audio_client: reqwest::Client,
@@ -440,6 +556,8 @@ pub async fn start_embedded_server(port: u16) -> Result<EmbeddedServerHandle, St
     let state = AppState {
         rooms: Arc::new(RwLock::new(HashMap::new())),
         auth: Arc::new(RwLock::new(AuthStore::load())),
+        leaderboard: Arc::new(RwLock::new(load_leaderboard())),
+        ad_banner: Arc::new(RwLock::new(load_ad_banner())),
         http_client,
         playlist_client,
         audio_client,
@@ -471,6 +589,16 @@ pub async fn start_embedded_server(port: u16) -> Result<EmbeddedServerHandle, St
             delete(delete_dm_handler),
         )
         .route("/api/rooms", get(rooms_handler))
+        .route(
+            "/api/leaderboard",
+            get(get_leaderboard_handler).post(post_leaderboard_handler),
+        )
+        .route("/api/leaderboard/sync", post(sync_leaderboard_handler))
+        .route("/api/ads", get(get_ads_handler))
+        .route("/api/admin/ads", post(admin_set_ads_handler))
+        .route("/api/admin/broadcast", post(admin_broadcast_handler))
+        .route("/api/admin/stats", get(admin_stats_handler))
+        .route("/api/admin/rooms/:room_id", delete(admin_delete_room_handler))
         .layer(CorsLayer::permissive())
         .with_state(state);
 
@@ -1159,6 +1287,61 @@ async fn handle_client_message(
                 );
             }
         }
+        ClientMessage::ScreenFrame {
+            data_b64,
+            width,
+            height,
+        } => {
+            if data_b64.is_empty()
+                || data_b64.len() > MAX_SCREEN_FRAME_B64_BYTES
+                || width == 0
+                || height == 0
+            {
+                return;
+            }
+            let Some(room_id) = current_room_id.as_deref() else {
+                return;
+            };
+
+            let rooms = state.rooms.read().await;
+            if let Some(room) = rooms.get(room_id) {
+                room.broadcast(
+                    &ServerMessage::ScreenFrame {
+                        from_peer_id: peer_id.to_string(),
+                        data_b64,
+                        width,
+                        height,
+                    },
+                    Some(peer_id),
+                );
+            }
+        }
+        ClientMessage::ScreenAudio {
+            pcm_b64,
+            sample_rate,
+        } => {
+            if pcm_b64.is_empty()
+                || pcm_b64.len() > MAX_SCREEN_AUDIO_B64_BYTES
+                || !(8_000..=48_000).contains(&sample_rate)
+            {
+                return;
+            }
+            let Some(room_id) = current_room_id.as_deref() else {
+                return;
+            };
+
+            let rooms = state.rooms.read().await;
+            if let Some(room) = rooms.get(room_id) {
+                room.broadcast(
+                    &ServerMessage::ScreenAudio {
+                        from_peer_id: peer_id.to_string(),
+                        pcm_b64,
+                        sample_rate,
+                    },
+                    Some(peer_id),
+                );
+            }
+        }
         ClientMessage::RtcSignal {
             target_peer_id,
             signal_type,
@@ -1682,6 +1865,68 @@ fn resolve_users_file_path() -> Option<PathBuf> {
 
 fn resolve_social_file_path() -> Option<PathBuf> {
     Some(resolve_data_dir().join("velvetsync_social.json"))
+}
+
+fn resolve_leaderboard_file_path() -> Option<PathBuf> {
+    Some(resolve_data_dir().join("velvetsync_leaderboard.json"))
+}
+
+fn resolve_ads_file_path() -> Option<PathBuf> {
+    Some(resolve_data_dir().join("velvetsync_ads.json"))
+}
+
+fn load_leaderboard() -> HashMap<String, Vec<LeaderboardEntry>> {
+    let mut map = resolve_leaderboard_file_path()
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str::<HashMap<String, Vec<LeaderboardEntry>>>(&raw).ok())
+        .unwrap_or_default();
+    for game in DEFAULT_LEADERBOARD_GAMES {
+        map.entry(game.to_string()).or_default();
+    }
+    map
+}
+
+fn persist_leaderboard(scores: &HashMap<String, Vec<LeaderboardEntry>>) {
+    let Some(path) = resolve_leaderboard_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match serde_json::to_string_pretty(scores) {
+        Ok(json) => {
+            if let Err(err) = std::fs::write(&path, json) {
+                warn!("Failed to persist leaderboard file {:?}: {err}", path);
+            }
+        }
+        Err(err) => warn!("Failed to serialize leaderboard: {err}"),
+    }
+}
+
+fn load_ad_banner() -> AdBanner {
+    resolve_ads_file_path()
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str::<AdBanner>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn persist_ad_banner(ad: &AdBanner) {
+    let Some(path) = resolve_ads_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match serde_json::to_string_pretty(ad) {
+        Ok(json) => {
+            if let Err(err) = std::fs::write(&path, json) {
+                warn!("Failed to persist ads file {:?}: {err}", path);
+            }
+        }
+        Err(err) => warn!("Failed to serialize ad banner: {err}"),
+    }
 }
 
 fn dm_pair_key(a: &str, b: &str) -> String {
@@ -3093,6 +3338,380 @@ async fn rooms_handler(State(state): State<AppState>) -> Json<Vec<ActiveRoomSumm
     });
 
     Json(list)
+}
+
+fn resolve_token_from_body_or_header(body_token: &str, headers: &HeaderMap) -> Option<String> {
+    let trimmed = body_token.trim();
+    if !trimmed.is_empty() {
+        Some(trimmed.to_string())
+    } else {
+        extract_bearer_token(headers)
+    }
+}
+
+fn resolve_token_from_query_or_header(
+    query_token: Option<&str>,
+    headers: &HeaderMap,
+) -> Option<String> {
+    query_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| extract_bearer_token(headers))
+}
+
+fn normalize_game_name(raw: &str) -> Option<String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty() || clean.len() > 32 {
+        return None;
+    }
+    if !clean
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(clean)
+}
+
+fn sort_and_trim_leaderboard_entries(entries: &mut Vec<LeaderboardEntry>, limit: usize) {
+    entries.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.updated_at.cmp(&b.updated_at))
+            .then_with(|| a.username.cmp(&b.username))
+    });
+    if entries.len() > limit {
+        entries.truncate(limit);
+    }
+}
+
+fn build_leaderboard_snapshot(
+    map: &HashMap<String, Vec<LeaderboardEntry>>,
+    game_filter: Option<&str>,
+) -> HashMap<String, Vec<LeaderboardEntry>> {
+    let mut scores: HashMap<String, Vec<LeaderboardEntry>> = HashMap::new();
+    if let Some(game) = game_filter {
+        let mut entries = map.get(game).cloned().unwrap_or_default();
+        sort_and_trim_leaderboard_entries(&mut entries, LEADERBOARD_TOP_LIMIT);
+        scores.insert(game.to_string(), entries);
+        return scores;
+    }
+
+    for game in DEFAULT_LEADERBOARD_GAMES {
+        scores.insert(game.to_string(), Vec::new());
+    }
+    for (game, list) in map {
+        let mut entries = list.clone();
+        sort_and_trim_leaderboard_entries(&mut entries, LEADERBOARD_TOP_LIMIT);
+        scores.insert(game.clone(), entries);
+    }
+    scores
+}
+
+async fn get_leaderboard_handler(
+    State(state): State<AppState>,
+    Query(query): Query<LeaderboardQuery>,
+) -> Response {
+    let game_filter = query
+        .game
+        .as_deref()
+        .and_then(normalize_game_name);
+    let lb = state.leaderboard.read().await;
+    let scores = build_leaderboard_snapshot(&lb, game_filter.as_deref());
+    (StatusCode::OK, Json(serde_json::json!({ "scores": scores }))).into_response()
+}
+
+async fn post_leaderboard_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<SubmitLeaderboardRequest>,
+) -> Response {
+    let Some(token) = resolve_token_from_body_or_header(&payload.token, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+    let Some(game) = normalize_game_name(&payload.game) else {
+        return json_error(StatusCode::BAD_REQUEST, "Некорректное название игры");
+    };
+
+    let user = {
+        let auth = state.auth.read().await;
+        resolve_authenticated_user(&auth, &token)
+            .and_then(|key| auth.users.get(&key))
+            .map(|stored| stored.user.clone())
+    };
+    let Some(user) = user else {
+        return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+    };
+
+    let ts = now_ms();
+    let updated_list = {
+        let mut lb = state.leaderboard.write().await;
+        let list = lb.entry(game.clone()).or_default();
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|e| e.username.eq_ignore_ascii_case(&user.username))
+        {
+            if payload.score > existing.score {
+                existing.score = payload.score;
+                existing.updated_at = ts;
+            }
+            existing.display_name = user.display_name.clone();
+            existing.avatar_color = user.avatar_color.clone();
+        } else {
+            list.push(LeaderboardEntry {
+                game: game.clone(),
+                username: user.username.clone(),
+                display_name: user.display_name.clone(),
+                avatar_color: user.avatar_color.clone(),
+                score: payload.score,
+                updated_at: ts,
+            });
+        }
+        sort_and_trim_leaderboard_entries(list, 100);
+        let mut top = list.clone();
+        top.truncate(LEADERBOARD_TOP_LIMIT);
+        persist_leaderboard(&lb);
+        top
+    };
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "game": game,
+            "entries": updated_list,
+            "scores": { game: updated_list }
+        })),
+    )
+        .into_response()
+}
+
+async fn sync_leaderboard_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<SyncLeaderboardRequest>,
+) -> Response {
+    let Some(token) = resolve_token_from_body_or_header(&payload.token, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let is_valid = {
+        let auth = state.auth.read().await;
+        resolve_authenticated_user(&auth, &token).is_some()
+    };
+    if !is_valid {
+        return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+    }
+
+    let scores = {
+        let mut lb = state.leaderboard.write().await;
+        for mut entry in payload.entries.into_iter().take(200) {
+            let Some(game) = normalize_game_name(&entry.game) else {
+                continue;
+            };
+            let username = entry.username.trim().to_string();
+            if username.is_empty() || entry.score == 0 {
+                continue;
+            }
+            entry.game = game.clone();
+            entry.username = username;
+            if entry.display_name.trim().is_empty() {
+                entry.display_name = entry.username.clone();
+            }
+            if entry.avatar_color.trim().is_empty() {
+                entry.avatar_color = "#f43f5e".to_string();
+            }
+            let list = lb.entry(game).or_default();
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|e| e.username.eq_ignore_ascii_case(&entry.username))
+            {
+                if entry.score > existing.score {
+                    existing.score = entry.score;
+                    existing.updated_at = entry.updated_at.max(existing.updated_at);
+                    existing.display_name = entry.display_name;
+                    existing.avatar_color = entry.avatar_color;
+                }
+            } else {
+                list.push(entry);
+            }
+        }
+
+        for list in lb.values_mut() {
+            sort_and_trim_leaderboard_entries(list, 100);
+        }
+        persist_leaderboard(&lb);
+        build_leaderboard_snapshot(&lb, None)
+    };
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "scores": scores })),
+    )
+        .into_response()
+}
+
+async fn verify_admin_token(state: &AppState, token: Option<String>) -> Result<String, Response> {
+    let Some(token) = token else {
+        return Err(json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация"));
+    };
+    let auth = state.auth.read().await;
+    let Some(user_key) = resolve_authenticated_user(&auth, &token) else {
+        return Err(json_error(
+            StatusCode::UNAUTHORIZED,
+            "Сессия истекла или недействительна",
+        ));
+    };
+    if !is_admin_username(&user_key) {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "Доступ запрещён: требуются права администратора",
+        ));
+    }
+    Ok(user_key)
+}
+
+async fn get_ads_handler(State(state): State<AppState>) -> Json<AdBanner> {
+    let ad = state.ad_banner.read().await.clone();
+    Json(ad)
+}
+
+async fn admin_set_ads_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<AdminAdRequest>,
+) -> Response {
+    let token = resolve_token_from_body_or_header(&payload.token, &headers);
+    if let Err(resp) = verify_admin_token(&state, token).await {
+        return resp;
+    }
+
+    let mut ad = payload.ad;
+    ad.updated_at = now_ms();
+    {
+        let mut guard = state.ad_banner.write().await;
+        *guard = ad.clone();
+        persist_ad_banner(&guard);
+    }
+
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "ad": ad }))).into_response()
+}
+
+async fn admin_broadcast_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<AdminBroadcastRequest>,
+) -> Response {
+    let token = resolve_token_from_body_or_header(&payload.token, &headers);
+    if let Err(resp) = verify_admin_token(&state, token).await {
+        return resp;
+    }
+
+    let text = payload.text.trim().to_string();
+    if text.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Текст объявления не может быть пустым");
+    }
+
+    let announcement = ServerMessage::GlobalAnnouncement {
+        text,
+        from: "HABEICM".to_string(),
+    };
+
+    let (rooms_notified, peers_notified) = {
+        let rooms = state.rooms.read().await;
+        let mut peer_count = 0usize;
+        for room in rooms.values() {
+            peer_count += room.peers.len();
+            room.broadcast(&announcement, None);
+        }
+        (rooms.len(), peer_count)
+    };
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "rooms_notified": rooms_notified,
+            "peers_notified": peers_notified
+        })),
+    )
+        .into_response()
+}
+
+async fn admin_stats_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminTokenQuery>,
+) -> Response {
+    let token = resolve_token_from_query_or_header(query.token.as_deref(), &headers);
+    if let Err(resp) = verify_admin_token(&state, token).await {
+        return resp;
+    }
+
+    let total_users = state.auth.read().await.users.len();
+    let rooms = state.rooms.read().await;
+    let mut online_peers = 0usize;
+    let mut room_list: Vec<AdminRoomSummary> = rooms
+        .iter()
+        .map(|(room_id, room)| {
+            let count = room.peers.len();
+            online_peers += count;
+            AdminRoomSummary {
+                room_id: room_id.clone(),
+                name: room_id.clone(),
+                mode: room.mode,
+                peer_count: count,
+                is_private: !room.is_public,
+            }
+        })
+        .collect();
+    room_list.sort_by(|a, b| {
+        b.peer_count
+            .cmp(&a.peer_count)
+            .then_with(|| a.room_id.cmp(&b.room_id))
+    });
+
+    let stats = AdminStatsResponse {
+        online_peers,
+        total_users,
+        active_rooms: room_list.len(),
+        rooms: room_list,
+    };
+
+    (StatusCode::OK, Json(stats)).into_response()
+}
+
+async fn admin_delete_room_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+    Query(query): Query<AdminTokenQuery>,
+) -> Response {
+    let token = resolve_token_from_query_or_header(query.token.as_deref(), &headers);
+    if let Err(resp) = verify_admin_token(&state, token).await {
+        return resp;
+    }
+
+    let removed = {
+        let mut rooms = state.rooms.write().await;
+        if let Some(room) = rooms.remove(&room_id) {
+            room.broadcast(
+                &ServerMessage::RoomClosed {
+                    reason: "Комната закрыта администратором".to_string(),
+                },
+                None,
+            );
+            true
+        } else {
+            false
+        }
+    };
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "removed": removed })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

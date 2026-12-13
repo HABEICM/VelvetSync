@@ -7,17 +7,26 @@ import {
   Gamepad2,
   Heart,
   Layers,
+  Loader2,
   Pause,
   Play,
+  RefreshCw,
+  Rocket,
   RotateCcw,
+  Shield,
   Trophy,
   Zap,
 } from "lucide-react";
 import { playUiSound } from "../hooks/useUiSounds";
+import { useSettingsStore } from "../store/settingsStore";
+import { loadAuthSession, wsToHttpOrigin, type AuthSession } from "./AuthScreen";
+import type { LeaderboardEntry } from "../types/protocol";
 
 const SNAKE_HIGH_SCORE_KEY = "velvetsync_highscore_v1";
 const ARKANOID_HIGH_SCORE_KEY = "velvetsync_arkanoid_highscore_v1";
 const FLAPPY_HIGH_SCORE_KEY = "velvetsync_flappy_highscore_v1";
+const COSMIC_HIGH_SCORE_KEY = "velvetsync_cosmic_highscore_v1";
+const LEADERBOARD_CACHE_KEY = "velvetsync_leaderboard_cache_v1";
 
 const COLS = 20;
 const ROWS = 16;
@@ -25,9 +34,14 @@ const CELL = 30;
 const BOARD_W = COLS * CELL; // 600
 const BOARD_H = ROWS * CELL; // 480
 
-type GameMode = "snake" | "arkanoid" | "flappy";
+type GameMode = "snake" | "arkanoid" | "flappy" | "cosmic" | "leaderboard";
+type LeaderboardGameKey = "popcorn" | "breaker" | "flappy" | "cosmic";
 type Dir = "UP" | "DOWN" | "LEFT" | "RIGHT";
 type GameStatus = "idle" | "playing" | "paused" | "gameover";
+
+interface GameComponentProps {
+  onGameOver?: (score: number) => void;
+}
 
 interface Point {
   x: number;
@@ -136,7 +150,9 @@ function isOpposite(a: Dir, b: Dir): boolean {
 /* =========================================================
    GAME 1: POPCORN RUSH (Smooth 60 FPS Snake)
    ========================================================= */
-const PopcornRushGame: React.FC = () => {
+const PopcornRushGame: React.FC<GameComponentProps> = ({ onGameOver }) => {
+  const onGameOverRef = useRef(onGameOver);
+  onGameOverRef.current = onGameOver;
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const [status, setStatus] = useState<GameStatus>("idle");
@@ -385,6 +401,7 @@ const PopcornRushGame: React.FC = () => {
       if (hitWall || hitSelf) {
         s.status = "gameover";
         setStatus("gameover");
+        onGameOverRef.current?.(s.score);
         spawnBurst(head.x, head.y, [theme.accent1, theme.accent2, "#FFFFFF"], 28);
         playUiSound("pause");
         return;
@@ -860,7 +877,9 @@ const PopcornRushGame: React.FC = () => {
 /* =========================================================
    GAME 2: NEON BRICK BREAKER (Кино-Арканоид, 60 FPS Canvas)
    ========================================================= */
-const NeonBrickBreakerGame: React.FC = () => {
+const NeonBrickBreakerGame: React.FC<GameComponentProps> = ({ onGameOver }) => {
+  const onGameOverRef = useRef(onGameOver);
+  onGameOverRef.current = onGameOver;
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const [status, setStatus] = useState<GameStatus>("idle");
@@ -1248,6 +1267,7 @@ const NeonBrickBreakerGame: React.FC = () => {
         if (s.lives <= 0) {
           s.status = "gameover";
           setStatus("gameover");
+          onGameOverRef.current?.(s.score);
           return;
         } else {
           s.balls = [
@@ -1683,7 +1703,9 @@ const FLAPPY_MILESTONES: Array<{ score: number; text: string }> = [
   { score: 50, text: "Легенда кинозала! 👑" },
 ];
 
-const FlappyPopcornGame: React.FC = () => {
+const FlappyPopcornGame: React.FC<GameComponentProps> = ({ onGameOver }) => {
+  const onGameOverRef = useRef(onGameOver);
+  onGameOverRef.current = onGameOver;
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const [status, setStatus] = useState<GameStatus>("idle");
@@ -2055,6 +2077,7 @@ const FlappyPopcornGame: React.FC = () => {
         if (crashed) {
           s.status = "gameover";
           setStatus("gameover");
+          onGameOverRef.current?.(s.score);
           spawnFlappyBurst(
             s.birdX,
             s.birdY,
@@ -2389,14 +2412,1249 @@ const FlappyPopcornGame: React.FC = () => {
 };
 
 /* =========================================================
-   MINI-GAME WRAPPER WITH TOP GAME SWITCHER
+   GAME 4: COSMIC BLASTER (Neon Space Arcade Shooter)
+   ========================================================= */
+interface CosmicBullet {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  damage: number;
+  color: string;
+}
+
+interface CosmicEnemyBullet {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+}
+
+interface CosmicEnemy {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  w: number;
+  h: number;
+  hp: number;
+  maxHp: number;
+  kind: "scout" | "zigzag" | "tank" | "boss";
+  phase: number;
+  shootCd: number;
+  color: string;
+  points: number;
+}
+
+type CosmicPowerKind = "double" | "triple" | "shield" | "rapid";
+
+interface CosmicPowerUp {
+  x: number;
+  y: number;
+  vy: number;
+  kind: CosmicPowerKind;
+}
+
+interface CosmicStar {
+  x: number;
+  y: number;
+  speed: number;
+  size: number;
+  alpha: number;
+}
+
+const CosmicBlasterGame: React.FC<GameComponentProps> = ({ onGameOver }) => {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const onGameOverRef = useRef(onGameOver);
+  onGameOverRef.current = onGameOver;
+
+  const [status, setStatus] = useState<GameStatus>("idle");
+  const [score, setScore] = useState(0);
+  const [highScore, setHighScore] = useState(() =>
+    loadHighScore(COSMIC_HIGH_SCORE_KEY)
+  );
+  const [wave, setWave] = useState(1);
+  const [lives, setLives] = useState(3);
+  const [combo, setCombo] = useState(1);
+  const [hasShield, setHasShield] = useState(false);
+
+  const simRef = useRef<{
+    status: GameStatus;
+    playerX: number;
+    playerY: number;
+    targetX: number | null;
+    keys: { left: boolean; right: boolean };
+    bullets: CosmicBullet[];
+    enemyBullets: CosmicEnemyBullet[];
+    enemies: CosmicEnemy[];
+    powerUps: CosmicPowerUp[];
+    particles: Particle[];
+    popups: ScorePopup[];
+    stars: CosmicStar[];
+    score: number;
+    highScore: number;
+    wave: number;
+    lives: number;
+    combo: number;
+    comboTimer: number;
+    weaponLevel: 1 | 2 | 3;
+    weaponTimer: number;
+    rapidTimer: number;
+    shield: boolean;
+    invulnTimer: number;
+    fireCooldown: number;
+    wavePendingTimer: number;
+    lastFrameMs: number;
+  }>({
+    status: "idle",
+    playerX: BOARD_W / 2,
+    playerY: BOARD_H - 46,
+    targetX: null,
+    keys: { left: false, right: false },
+    bullets: [],
+    enemyBullets: [],
+    enemies: [],
+    powerUps: [],
+    particles: [],
+    popups: [],
+    stars: Array.from({ length: 65 }, () => ({
+      x: Math.random() * BOARD_W,
+      y: Math.random() * BOARD_H,
+      speed: 25 + Math.random() * 85,
+      size: 1 + Math.random() * 1.8,
+      alpha: 0.25 + Math.random() * 0.65,
+    })),
+    score: 0,
+    highScore: loadHighScore(COSMIC_HIGH_SCORE_KEY),
+    wave: 1,
+    lives: 3,
+    combo: 1,
+    comboTimer: 0,
+    weaponLevel: 1,
+    weaponTimer: 0,
+    rapidTimer: 0,
+    shield: false,
+    invulnTimer: 0,
+    fireCooldown: 0,
+    wavePendingTimer: 0,
+    lastFrameMs: 0,
+  });
+
+  const spawnExplosion = useCallback(
+    (x: number, y: number, colors: string[], count: number) => {
+      const s = simRef.current;
+      for (let i = 0; i < count; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const sp = 1.2 + Math.random() * 4.4;
+        s.particles.push({
+          x,
+          y,
+          vx: Math.cos(a) * sp,
+          vy: Math.sin(a) * sp,
+          life: 1,
+          maxLife: 0.4 + Math.random() * 0.4,
+          color: colors[Math.floor(Math.random() * colors.length)],
+          size: 2 + Math.random() * 3.4,
+        });
+      }
+    },
+    []
+  );
+
+  const spawnWave = useCallback((waveNum: number) => {
+    const s = simRef.current;
+    s.enemies = [];
+    const isBossWave = waveNum % 5 === 0;
+
+    if (isBossWave) {
+      const bossHp = 28 + waveNum * 8;
+      s.enemies.push({
+        x: BOARD_W / 2,
+        y: -50,
+        vx: 95 + waveNum * 5,
+        vy: 38,
+        w: 96,
+        h: 46,
+        hp: bossHp,
+        maxHp: bossHp,
+        kind: "boss",
+        phase: 0,
+        shootCd: 1.1,
+        color: "#F43F5E",
+        points: 500 + waveNum * 60,
+      });
+      // Escort scouts
+      for (let i = 0; i < 4; i++) {
+        s.enemies.push({
+          x: 90 + i * 140,
+          y: -90 - (i % 2) * 30,
+          vx: 0,
+          vy: 42,
+          w: 30,
+          h: 24,
+          hp: 2 + Math.floor(waveNum / 4),
+          maxHp: 2 + Math.floor(waveNum / 4),
+          kind: "zigzag",
+          phase: i * 1.4,
+          shootCd: 1.6 + Math.random(),
+          color: "#38BDF8",
+          points: 45,
+        });
+      }
+      return;
+    }
+
+    const count = Math.min(20, 6 + waveNum * 2);
+    const cols = Math.min(7, count);
+    const spacingX = (BOARD_W - 110) / Math.max(1, cols - 1);
+
+    for (let i = 0; i < count; i++) {
+      const col = i % cols;
+      const row = Math.floor(i / cols);
+      const roll = Math.random();
+      const kind: CosmicEnemy["kind"] =
+        waveNum >= 3 && roll < 0.22
+          ? "tank"
+          : waveNum >= 2 && roll < 0.56
+            ? "zigzag"
+            : "scout";
+      const hp =
+        kind === "tank"
+          ? 4 + Math.floor(waveNum / 2)
+          : kind === "zigzag"
+            ? 2 + Math.floor(waveNum / 4)
+            : 1 + Math.floor(waveNum / 5);
+      s.enemies.push({
+        x: 55 + col * spacingX + (row % 2 === 1 ? 14 : 0),
+        y: -30 - row * 48 - Math.random() * 20,
+        vx: kind === "zigzag" ? 75 : 22,
+        vy:
+          kind === "tank"
+            ? 26 + waveNum * 2.2
+            : 36 + waveNum * 3.2 + Math.random() * 14,
+        w: kind === "tank" ? 38 : 28,
+        h: kind === "tank" ? 30 : 24,
+        hp,
+        maxHp: hp,
+        kind,
+        phase: Math.random() * Math.PI * 2,
+        shootCd: 1.2 + Math.random() * 2.4,
+        color:
+          kind === "tank"
+            ? "#F59E0B"
+            : kind === "zigzag"
+              ? "#A855F7"
+              : "#38BDF8",
+        points: kind === "tank" ? 60 : kind === "zigzag" ? 35 : 20,
+      });
+    }
+  }, []);
+
+  const resetAndStart = useCallback(() => {
+    const s = simRef.current;
+    s.status = "playing";
+    s.playerX = BOARD_W / 2;
+    s.playerY = BOARD_H - 46;
+    s.targetX = null;
+    s.bullets = [];
+    s.enemyBullets = [];
+    s.enemies = [];
+    s.powerUps = [];
+    s.particles = [];
+    s.popups = [];
+    s.score = 0;
+    s.wave = 1;
+    s.lives = 3;
+    s.combo = 1;
+    s.comboTimer = 0;
+    s.weaponLevel = 1;
+    s.weaponTimer = 0;
+    s.rapidTimer = 0;
+    s.shield = false;
+    s.invulnTimer = 0;
+    s.fireCooldown = 0;
+    s.wavePendingTimer = 0;
+    s.lastFrameMs = performance.now();
+
+    spawnWave(1);
+    setStatus("playing");
+    setScore(0);
+    setWave(1);
+    setLives(3);
+    setCombo(1);
+    setHasShield(false);
+    playUiSound("play");
+  }, [spawnWave]);
+
+  const togglePause = useCallback(() => {
+    const s = simRef.current;
+    if (s.status === "playing") {
+      s.status = "paused";
+      setStatus("paused");
+    } else if (s.status === "paused") {
+      s.status = "playing";
+      s.lastFrameMs = performance.now();
+      setStatus("playing");
+    } else {
+      resetAndStart();
+    }
+  }, [resetAndStart]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const s = simRef.current;
+      if (e.code === "ArrowLeft" || e.code === "KeyA") {
+        s.keys.left = true;
+        s.targetX = null;
+      } else if (e.code === "ArrowRight" || e.code === "KeyD") {
+        s.keys.right = true;
+        s.targetX = null;
+      } else if (e.code === "KeyP") {
+        e.preventDefault();
+        togglePause();
+      } else if (e.code === "Space" && s.status !== "playing") {
+        e.preventDefault();
+        resetAndStart();
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      const s = simRef.current;
+      if (e.code === "ArrowLeft" || e.code === "KeyA") s.keys.left = false;
+      if (e.code === "ArrowRight" || e.code === "KeyD") s.keys.right = false;
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [togglePause, resetAndStart]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    let rafId = 0;
+
+    const frame = (now: number) => {
+      const s = simRef.current;
+      const dt = Math.min(0.05, Math.max(0.001, (now - (s.lastFrameMs || now)) / 1000));
+      s.lastFrameMs = now;
+      const theme = getThemeColors();
+
+      // Update background stars always
+      for (const star of s.stars) {
+        star.y += star.speed * dt;
+        if (star.y > BOARD_H) {
+          star.y = -2;
+          star.x = Math.random() * BOARD_W;
+        }
+      }
+
+      if (s.status === "playing") {
+        // Player movement
+        const speed = 380;
+        if (s.keys.left) s.playerX -= speed * dt;
+        if (s.keys.right) s.playerX += speed * dt;
+        if (s.targetX !== null) {
+          s.playerX += (s.targetX - s.playerX) * Math.min(1, dt * 16);
+        }
+        s.playerX = Math.max(24, Math.min(BOARD_W - 24, s.playerX));
+
+        // Timers
+        if (s.invulnTimer > 0) s.invulnTimer = Math.max(0, s.invulnTimer - dt);
+        if (s.rapidTimer > 0) s.rapidTimer = Math.max(0, s.rapidTimer - dt);
+        if (s.weaponTimer > 0) {
+          s.weaponTimer = Math.max(0, s.weaponTimer - dt);
+          if (s.weaponTimer === 0 && s.weaponLevel > 1) {
+            s.weaponLevel = 1;
+          }
+        }
+        if (s.comboTimer > 0) {
+          s.comboTimer = Math.max(0, s.comboTimer - dt);
+          if (s.comboTimer === 0 && s.combo > 1) {
+            s.combo = 1;
+            setCombo(1);
+          }
+        }
+
+        // Auto-fire
+        s.fireCooldown -= dt;
+        const fireInterval = s.rapidTimer > 0 ? 0.1 : 0.18;
+        if (s.fireCooldown <= 0) {
+          s.fireCooldown = fireInterval;
+          if (s.weaponLevel === 1) {
+            s.bullets.push({
+              x: s.playerX,
+              y: s.playerY - 18,
+              vx: 0,
+              vy: -560,
+              damage: 1,
+              color: theme.accent1,
+            });
+          } else if (s.weaponLevel === 2) {
+            s.bullets.push(
+              { x: s.playerX - 10, y: s.playerY - 14, vx: 0, vy: -580, damage: 1, color: "#38BDF8" },
+              { x: s.playerX + 10, y: s.playerY - 14, vx: 0, vy: -580, damage: 1, color: "#38BDF8" }
+            );
+          } else {
+            s.bullets.push(
+              { x: s.playerX, y: s.playerY - 18, vx: 0, vy: -600, damage: 1, color: "#F59E0B" },
+              { x: s.playerX - 10, y: s.playerY - 14, vx: -115, vy: -575, damage: 1, color: "#F59E0B" },
+              { x: s.playerX + 10, y: s.playerY - 14, vx: 115, vy: -575, damage: 1, color: "#F59E0B" }
+            );
+          }
+        }
+
+        // Move player bullets
+        for (let i = s.bullets.length - 1; i >= 0; i--) {
+          const b = s.bullets[i];
+          b.x += b.vx * dt;
+          b.y += b.vy * dt;
+          if (b.y < -20 || b.x < -20 || b.x > BOARD_W + 20) {
+            s.bullets.splice(i, 1);
+          }
+        }
+
+        // Move enemy bullets
+        for (let i = s.enemyBullets.length - 1; i >= 0; i--) {
+          const eb = s.enemyBullets[i];
+          eb.x += eb.vx * dt;
+          eb.y += eb.vy * dt;
+          if (eb.y > BOARD_H + 20 || eb.x < -20 || eb.x > BOARD_W + 20) {
+            s.enemyBullets.splice(i, 1);
+            continue;
+          }
+          const dx = eb.x - s.playerX;
+          const dy = eb.y - s.playerY;
+          if (dx * dx + dy * dy < 18 * 18 && s.invulnTimer <= 0) {
+            s.enemyBullets.splice(i, 1);
+            if (s.shield) {
+              s.shield = false;
+              setHasShield(false);
+              s.invulnTimer = 1.0;
+              spawnExplosion(s.playerX, s.playerY, ["#38BDF8", "#FFFFFF"], 18);
+              playUiSound("reaction");
+            } else {
+              s.lives -= 1;
+              setLives(s.lives);
+              s.combo = 1;
+              setCombo(1);
+              s.invulnTimer = 1.4;
+              spawnExplosion(s.playerX, s.playerY, [theme.accent1, "#F59E0B", "#FFFFFF"], 26);
+              playUiSound("pause");
+              if (s.lives <= 0) {
+                s.status = "gameover";
+                setStatus("gameover");
+                onGameOverRef.current?.(s.score);
+              }
+            }
+          }
+        }
+
+        // Update enemies
+        for (let i = s.enemies.length - 1; i >= 0; i--) {
+          const en = s.enemies[i];
+          en.phase += dt * 3.2;
+          if (en.kind === "boss") {
+            if (en.y < 88) {
+              en.y += en.vy * dt;
+            } else {
+              en.x += en.vx * dt;
+              if (en.x < en.w / 2 + 16 || en.x > BOARD_W - en.w / 2 - 16) {
+                en.vx *= -1;
+              }
+            }
+            en.shootCd -= dt;
+            if (en.shootCd <= 0 && en.y >= 60) {
+              en.shootCd = Math.max(0.65, 1.35 - s.wave * 0.04);
+              for (const angle of [-0.35, 0, 0.35]) {
+                s.enemyBullets.push({
+                  x: en.x,
+                  y: en.y + en.h / 2,
+                  vx: Math.sin(angle) * 210,
+                  vy: Math.cos(angle) * 210,
+                });
+              }
+            }
+          } else {
+            en.y += en.vy * dt;
+            if (en.kind === "zigzag") {
+              en.x += Math.sin(en.phase) * 115 * dt;
+            } else {
+              en.x += Math.sin(en.phase * 0.6) * 24 * dt;
+            }
+            en.x = Math.max(en.w / 2 + 8, Math.min(BOARD_W - en.w / 2 - 8, en.x));
+
+            en.shootCd -= dt;
+            if (en.shootCd <= 0 && en.y > 20 && en.y < BOARD_H - 150) {
+              en.shootCd = Math.max(1.2, 2.8 - s.wave * 0.08) + Math.random() * 1.4;
+              if (Math.random() < 0.45) {
+                s.enemyBullets.push({
+                  x: en.x,
+                  y: en.y + en.h / 2,
+                  vx: 0,
+                  vy: 210 + s.wave * 8,
+                });
+              }
+            }
+          }
+
+          // Bullet hits enemy
+          let destroyed = false;
+          for (let j = s.bullets.length - 1; j >= 0; j--) {
+            const b = s.bullets[j];
+            if (
+              Math.abs(b.x - en.x) < en.w / 2 + 4 &&
+              Math.abs(b.y - en.y) < en.h / 2 + 8
+            ) {
+              en.hp -= b.damage;
+              s.bullets.splice(j, 1);
+              spawnExplosion(b.x, b.y, [en.color, "#FFFFFF"], 4);
+              if (en.hp <= 0) {
+                destroyed = true;
+                break;
+              }
+            }
+          }
+
+          if (destroyed) {
+            s.enemies.splice(i, 1);
+            s.combo = Math.min(8, s.combo + 1);
+            s.comboTimer = 2.6;
+            setCombo(s.combo);
+
+            const gained = en.points * s.combo;
+            s.score += gained;
+            setScore(s.score);
+            if (s.score > s.highScore) {
+              s.highScore = s.score;
+              setHighScore(s.score);
+              saveHighScore(COSMIC_HIGH_SCORE_KEY, s.score);
+            }
+
+            s.popups.push({
+              x: en.x,
+              y: en.y,
+              text: `+${gained}${s.combo > 1 ? ` x${s.combo}` : ""}`,
+              color: en.kind === "boss" ? "#F59E0B" : en.color,
+              life: 1,
+            });
+            spawnExplosion(
+              en.x,
+              en.y,
+              [en.color, theme.accent1, "#FFFFFF"],
+              en.kind === "boss" ? 44 : 16
+            );
+            playUiSound(en.kind === "boss" ? "reaction" : "message");
+
+            // Drop power-up
+            const dropChance = en.kind === "boss" ? 1 : en.kind === "tank" ? 0.35 : 0.12;
+            if (Math.random() < dropChance) {
+              const kinds: CosmicPowerKind[] = ["double", "triple", "shield", "rapid"];
+              s.powerUps.push({
+                x: en.x,
+                y: en.y,
+                vy: 115,
+                kind: kinds[Math.floor(Math.random() * kinds.length)],
+              });
+            }
+            continue;
+          }
+
+          // Enemy reaches bottom or collides with player
+          const hitsPlayer =
+            Math.abs(en.x - s.playerX) < en.w / 2 + 14 &&
+            Math.abs(en.y - s.playerY) < en.h / 2 + 14;
+          if (en.y > BOARD_H + 24 || (hitsPlayer && s.invulnTimer <= 0)) {
+            if (en.kind !== "boss") {
+              s.enemies.splice(i, 1);
+            }
+            if (hitsPlayer && s.shield) {
+              s.shield = false;
+              setHasShield(false);
+              s.invulnTimer = 1.0;
+              spawnExplosion(s.playerX, s.playerY, ["#38BDF8", "#FFFFFF"], 18);
+            } else if (hitsPlayer || en.y > BOARD_H + 24) {
+              s.lives -= 1;
+              setLives(s.lives);
+              s.combo = 1;
+              setCombo(1);
+              s.invulnTimer = 1.2;
+              playUiSound("pause");
+              if (s.lives <= 0) {
+                s.status = "gameover";
+                setStatus("gameover");
+                onGameOverRef.current?.(s.score);
+              }
+            }
+          }
+        }
+
+        // Update power-ups
+        for (let i = s.powerUps.length - 1; i >= 0; i--) {
+          const pu = s.powerUps[i];
+          pu.y += pu.vy * dt;
+          if (pu.y > BOARD_H + 20) {
+            s.powerUps.splice(i, 1);
+            continue;
+          }
+          if (
+            Math.abs(pu.x - s.playerX) < 26 &&
+            Math.abs(pu.y - s.playerY) < 26
+          ) {
+            s.powerUps.splice(i, 1);
+            playUiSound("play");
+            if (pu.kind === "double") {
+              s.weaponLevel = Math.max(s.weaponLevel, 2) as 1 | 2 | 3;
+              s.weaponTimer = 11;
+              s.popups.push({ x: s.playerX, y: s.playerY - 20, text: "2X ЛАЗЕР!", color: "#38BDF8", life: 1 });
+            } else if (pu.kind === "triple") {
+              s.weaponLevel = 3;
+              s.weaponTimer = 10;
+              s.popups.push({ x: s.playerX, y: s.playerY - 20, text: "3X ВЕЕР!", color: "#F59E0B", life: 1 });
+            } else if (pu.kind === "shield") {
+              s.shield = true;
+              setHasShield(true);
+              s.popups.push({ x: s.playerX, y: s.playerY - 20, text: "🛡️ ЩИТ!", color: "#22C55E", life: 1 });
+            } else {
+              s.rapidTimer = 9;
+              s.popups.push({ x: s.playerX, y: s.playerY - 20, text: "⚡ УСКОРЕНИЕ!", color: "#E879F9", life: 1 });
+            }
+          }
+        }
+
+        // Next wave check
+        if (s.enemies.length === 0 && s.status === "playing") {
+          s.wavePendingTimer += dt;
+          if (s.wavePendingTimer >= 0.85) {
+            s.wavePendingTimer = 0;
+            s.wave += 1;
+            setWave(s.wave);
+            spawnWave(s.wave);
+            s.popups.push({
+              x: BOARD_W / 2,
+              y: BOARD_H / 2 - 20,
+              text: s.wave % 5 === 0 ? `⚠️ БОСС · ВОЛНА ${s.wave}!` : `ВОЛНА ${s.wave}`,
+              color: s.wave % 5 === 0 ? "#F43F5E" : "#FFFFFF",
+              life: 1.4,
+            });
+          }
+        }
+      }
+
+      // Particles & popups
+      for (let i = s.particles.length - 1; i >= 0; i--) {
+        const p = s.particles[i];
+        p.x += p.vx;
+        p.y += p.vy;
+        p.life -= dt / p.maxLife;
+        if (p.life <= 0) s.particles.splice(i, 1);
+      }
+      for (let i = s.popups.length - 1; i >= 0; i--) {
+        const pop = s.popups[i];
+        pop.y -= 36 * dt;
+        pop.life -= dt * 1.1;
+        if (pop.life <= 0) s.popups.splice(i, 1);
+      }
+
+      // Render
+      ctx.fillStyle = "#070911";
+      ctx.fillRect(0, 0, BOARD_W, BOARD_H);
+
+      // Stars
+      for (const star of s.stars) {
+        ctx.fillStyle = `rgba(220, 235, 255, ${star.alpha})`;
+        ctx.fillRect(star.x, star.y, star.size, star.size);
+      }
+
+      // Power-ups
+      for (const pu of s.powerUps) {
+        const puColor =
+          pu.kind === "double"
+            ? "#38BDF8"
+            : pu.kind === "triple"
+              ? "#F59E0B"
+              : pu.kind === "shield"
+                ? "#22C55E"
+                : "#E879F9";
+        const label =
+          pu.kind === "double"
+            ? "2X"
+            : pu.kind === "triple"
+              ? "3X"
+              : pu.kind === "shield"
+                ? "SH"
+                : "⚡";
+        ctx.save();
+        ctx.shadowColor = puColor;
+        ctx.shadowBlur = 12;
+        ctx.fillStyle = puColor;
+        ctx.beginPath();
+        ctx.arc(pu.x, pu.y, 12, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#070911";
+        ctx.font = "bold 10px Inter, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, pu.x, pu.y + 0.5);
+        ctx.restore();
+      }
+
+      // Player bullets
+      for (const b of s.bullets) {
+        ctx.save();
+        ctx.shadowColor = b.color;
+        ctx.shadowBlur = 10;
+        ctx.fillStyle = b.color;
+        ctx.fillRect(b.x - 2, b.y - 8, 4, 14);
+        ctx.restore();
+      }
+
+      // Enemy bullets
+      for (const eb of s.enemyBullets) {
+        ctx.save();
+        ctx.shadowColor = "#F43F5E";
+        ctx.shadowBlur = 10;
+        ctx.fillStyle = "#FB7185";
+        ctx.beginPath();
+        ctx.arc(eb.x, eb.y, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Enemies
+      for (const en of s.enemies) {
+        ctx.save();
+        ctx.shadowColor = en.color;
+        ctx.shadowBlur = en.kind === "boss" ? 20 : 12;
+        ctx.fillStyle = en.color;
+        ctx.beginPath();
+        if (en.kind === "boss") {
+          ctx.roundRect(en.x - en.w / 2, en.y - en.h / 2, en.w, en.h, 12);
+        } else {
+          ctx.moveTo(en.x, en.y + en.h / 2);
+          ctx.lineTo(en.x - en.w / 2, en.y - en.h / 2);
+          ctx.lineTo(en.x + en.w / 2, en.y - en.h / 2);
+          ctx.closePath();
+        }
+        ctx.fill();
+
+        // Boss / tank HP bar
+        if (en.maxHp > 1) {
+          const bw = en.kind === "boss" ? en.w : en.w * 0.9;
+          const pct = Math.max(0, en.hp / en.maxHp);
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = "rgba(0,0,0,0.6)";
+          ctx.fillRect(en.x - bw / 2, en.y - en.h / 2 - 9, bw, 4);
+          ctx.fillStyle = en.kind === "boss" ? "#F43F5E" : "#22C55E";
+          ctx.fillRect(en.x - bw / 2, en.y - en.h / 2 - 9, bw * pct, 4);
+        }
+        ctx.restore();
+      }
+
+      // Player ship
+      const blinkHide = s.invulnTimer > 0 && Math.floor(now / 80) % 2 === 0;
+      if (!blinkHide) {
+        ctx.save();
+        ctx.translate(s.playerX, s.playerY);
+        ctx.shadowColor = theme.accent1;
+        ctx.shadowBlur = 16;
+        ctx.fillStyle = "#FFFFFF";
+        ctx.beginPath();
+        ctx.moveTo(0, -18);
+        ctx.lineTo(-16, 14);
+        ctx.lineTo(0, 7);
+        ctx.lineTo(16, 14);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = theme.accent1;
+        ctx.beginPath();
+        ctx.moveTo(0, -10);
+        ctx.lineTo(-7, 8);
+        ctx.lineTo(7, 8);
+        ctx.closePath();
+        ctx.fill();
+
+        if (s.shield) {
+          ctx.strokeStyle = "#38BDF8";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(0, 0, 24, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Particles
+      for (const p of s.particles) {
+        ctx.globalAlpha = Math.max(0, p.life);
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+
+      // Score popups
+      for (const pop of s.popups) {
+        ctx.globalAlpha = Math.max(0, Math.min(1, pop.life));
+        ctx.font = "bold 13px Inter, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillStyle = pop.color;
+        ctx.fillText(pop.text, pop.x, pop.y);
+      }
+      ctx.globalAlpha = 1;
+
+      rafId = requestAnimationFrame(frame);
+    };
+
+    rafId = requestAnimationFrame(frame);
+    return () => cancelAnimationFrame(rafId);
+  }, [spawnExplosion, spawnWave]);
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const scaleX = BOARD_W / rect.width;
+    simRef.current.targetX = (e.clientX - rect.left) * scaleX;
+  };
+
+  return (
+    <>
+      {/* HUD Header */}
+      <div className="w-full max-w-[600px] flex items-center justify-between gap-3 flex-wrap">
+        <div className="flex items-center gap-2.5">
+          <div className="w-9 h-9 rounded-2xl velvet-gradient flex items-center justify-center shadow-md">
+            <Rocket className="w-5 h-5" />
+          </div>
+          <div>
+            <h2 className="text-base font-bold text-white leading-tight">
+              Cosmic Blaster
+            </h2>
+            <p className="text-[11px] text-zinc-400">
+              Волны врагов, апгрейды оружия и боссы каждые 5 волн
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <div className="px-2.5 py-1.5 rounded-xl bg-[#0F1219] border border-white/[0.07] text-center">
+            <div className="text-[10px] uppercase tracking-wider text-zinc-500">
+              Волна
+            </div>
+            <div className="text-sm font-mono font-bold text-white">{wave}</div>
+          </div>
+
+          <div className="px-2.5 py-1.5 rounded-xl bg-[#0F1219] border border-white/[0.07] text-center">
+            <div className="text-[10px] uppercase tracking-wider text-zinc-500">
+              Комбо
+            </div>
+            <div className="text-sm font-mono font-bold accent-text">
+              x{combo}
+            </div>
+          </div>
+
+          <div className="px-2.5 py-1.5 rounded-xl bg-[#0F1219] border border-white/[0.07] text-center">
+            <div className="text-[10px] uppercase tracking-wider text-zinc-500">
+              Жизни
+            </div>
+            <div className="text-sm font-mono font-bold text-rose-400 flex items-center justify-center gap-1">
+              <Heart className="w-3.5 h-3.5 fill-current" />
+              <span>{lives}</span>
+              {hasShield && <Shield className="w-3.5 h-3.5 text-sky-400" />}
+            </div>
+          </div>
+
+          <div className="px-3 py-1.5 rounded-xl bg-[#0F1219] border border-white/[0.07] text-center">
+            <div className="text-[10px] uppercase tracking-wider text-zinc-500">
+              Счёт
+            </div>
+            <div className="text-sm font-mono font-bold text-white">{score}</div>
+          </div>
+
+          <div className="px-3 py-1.5 rounded-xl bg-[#F5A623]/10 border border-[#F5A623]/30 text-center">
+            <div className="text-[10px] uppercase tracking-wider text-[#F5A623] flex items-center gap-1 justify-center">
+              <Trophy className="w-2.5 h-2.5" />
+              <span>Рекорд</span>
+            </div>
+            <div className="text-sm font-mono font-bold text-amber-200">
+              {highScore}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Canvas Stage */}
+      <div className="relative w-full max-w-[600px] rounded-3xl overflow-hidden border border-white/10 shadow-2xl bg-[#070911] select-none">
+        <canvas
+          ref={canvasRef}
+          width={BOARD_W}
+          height={BOARD_H}
+          onPointerMove={handlePointerMove}
+          onPointerDown={(e) => {
+            handlePointerMove(e);
+            if (status !== "playing") resetAndStart();
+          }}
+          className="w-full h-auto block cursor-crosshair"
+        />
+
+        {status !== "playing" && (
+          <div className="absolute inset-0 bg-[#070911]/78 backdrop-blur-[3px] flex flex-col items-center justify-center p-6 text-center animate-fade-in">
+            {status === "idle" && (
+              <>
+                <div className="text-4xl mb-2">🚀</div>
+                <h3 className="text-xl font-bold text-white">Cosmic Blaster</h3>
+                <p className="text-xs text-zinc-300 mt-1 max-w-xs">
+                  Двигайте корабль мышью или A/D · ←/→. Автострельба включена!
+                  Собирайте 2X, 3X, щиты и побеждайте мини-боссов!
+                </p>
+                <button
+                  type="button"
+                  onClick={resetAndStart}
+                  className="velvet-btn mt-4 px-6 py-2.5 text-sm"
+                >
+                  <Play className="w-4 h-4 fill-current" />
+                  <span>В бой!</span>
+                </button>
+              </>
+            )}
+
+            {status === "paused" && (
+              <>
+                <h3 className="text-xl font-bold text-white">Пауза</h3>
+                <div className="mt-4 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={togglePause}
+                    className="velvet-btn px-5 py-2.5 text-sm"
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                    <span>Продолжить</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={resetAndStart}
+                    className="glass-btn px-4 py-2.5 text-sm"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    <span>Заново</span>
+                  </button>
+                </div>
+              </>
+            )}
+
+            {status === "gameover" && (
+              <>
+                <div className="text-3xl mb-1">💥</div>
+                <h3 className="text-xl font-bold text-white">Корабль уничтожен</h3>
+                <p className="text-sm text-zinc-300 mt-1">
+                  Волна <span className="font-mono font-bold text-white">{wave}</span> · Счёт:{" "}
+                  <span className="font-mono font-bold accent-text">{score}</span>
+                </p>
+                <button
+                  type="button"
+                  onClick={resetAndStart}
+                  className="velvet-btn mt-4 px-6 py-2.5 text-sm"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  <span>Новый вылет</span>
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Controls */}
+      <div className="w-full max-w-[600px] flex items-center justify-between gap-4 flex-wrap">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={togglePause}
+            className="glass-btn px-3.5 py-2 text-xs rounded-xl"
+          >
+            {status === "playing" ? (
+              <>
+                <Pause className="w-3.5 h-3.5" />
+                <span>Пауза (P)</span>
+              </>
+            ) : (
+              <>
+                <Play className="w-3.5 h-3.5" />
+                <span>{status === "paused" ? "Продолжить" : "Старт"}</span>
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={resetAndStart}
+            className="glass-btn px-3 py-2 text-xs rounded-xl"
+            title="Начать заново"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <span className="text-[11px] text-zinc-400">
+          Мышь или A/D · ←/→ — движение · Автострельба
+        </span>
+      </div>
+    </>
+  );
+};
+
+/* =========================================================
+   LEADERBOARD HELPERS & PANEL
+   ========================================================= */
+type LeaderboardMap = Record<LeaderboardGameKey, LeaderboardEntry[]>;
+
+const EMPTY_LEADERBOARD: LeaderboardMap = {
+  popcorn: [],
+  breaker: [],
+  flappy: [],
+  cosmic: [],
+};
+
+const LEADERBOARD_GAMES: Array<{
+  key: LeaderboardGameKey;
+  label: string;
+  emoji: string;
+}> = [
+  { key: "popcorn", label: "Popcorn Rush", emoji: "🍿" },
+  { key: "breaker", label: "Кино-Арканоид", emoji: "🧱" },
+  { key: "flappy", label: "Flappy Popcorn", emoji: "🐦" },
+  { key: "cosmic", label: "Cosmic Blaster", emoji: "🚀" },
+];
+
+function readLeaderboardCache(): LeaderboardMap {
+  try {
+    const raw = localStorage.getItem(LEADERBOARD_CACHE_KEY);
+    if (!raw) return { ...EMPTY_LEADERBOARD };
+    const parsed = JSON.parse(raw) as Partial<LeaderboardMap>;
+    return {
+      popcorn: Array.isArray(parsed.popcorn) ? parsed.popcorn : [],
+      breaker: Array.isArray(parsed.breaker) ? parsed.breaker : [],
+      flappy: Array.isArray(parsed.flappy) ? parsed.flappy : [],
+      cosmic: Array.isArray(parsed.cosmic) ? parsed.cosmic : [],
+    };
+  } catch {
+    return { ...EMPTY_LEADERBOARD };
+  }
+}
+
+function writeLeaderboardCache(data: LeaderboardMap): void {
+  try {
+    localStorage.setItem(LEADERBOARD_CACHE_KEY, JSON.stringify(data));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function mergeLeaderboardLists(
+  a: LeaderboardEntry[],
+  b: LeaderboardEntry[]
+): LeaderboardEntry[] {
+  const byUser = new Map<string, LeaderboardEntry>();
+  for (const item of [...a, ...b]) {
+    if (!item || !item.username) continue;
+    const key = item.username.toLowerCase();
+    const prev = byUser.get(key);
+    if (!prev || item.score > prev.score) {
+      byUser.set(key, item);
+    }
+  }
+  return Array.from(byUser.values())
+    .sort((x, y) => y.score - x.score || x.updated_at - y.updated_at)
+    .slice(0, 20);
+}
+
+/* =========================================================
+   MINI-GAME WRAPPER WITH TOP GAME SWITCHER & LEADERBOARD
    ========================================================= */
 interface MiniGameProps {
   compact?: boolean;
+  session?: AuthSession | null;
+  serverWsUrl?: string;
 }
 
-export const MiniGame: React.FC<MiniGameProps> = ({ compact = false }) => {
+export const MiniGame: React.FC<MiniGameProps> = ({
+  compact = false,
+  session: propSession,
+  serverWsUrl: propServerWsUrl,
+}) => {
+  const lastServerUrl = useSettingsStore((s) => s.lastServerUrl);
+  const activeSession = propSession ?? loadAuthSession();
+  const origin = wsToHttpOrigin(propServerWsUrl || lastServerUrl);
+
   const [gameMode, setGameMode] = useState<GameMode>("snake");
+  const [lbTab, setLbTab] = useState<LeaderboardGameKey>("popcorn");
+  const [leaderboard, setLeaderboard] = useState<LeaderboardMap>(() =>
+    readLeaderboardCache()
+  );
+  const [lbLoading, setLbLoading] = useState(false);
+  const syncedRef = useRef(false);
+
+  const fetchLeaderboard = useCallback(async () => {
+    setLbLoading(true);
+    try {
+      const res = await fetch(`${origin}/api/leaderboard`);
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        scores?: Partial<Record<LeaderboardGameKey, LeaderboardEntry[]>>;
+      };
+      if (data.scores && typeof data.scores === "object") {
+        setLeaderboard((prev) => {
+          const next: LeaderboardMap = {
+            popcorn: mergeLeaderboardLists(prev.popcorn, data.scores?.popcorn ?? []),
+            breaker: mergeLeaderboardLists(prev.breaker, data.scores?.breaker ?? []),
+            flappy: mergeLeaderboardLists(prev.flappy, data.scores?.flappy ?? []),
+            cosmic: mergeLeaderboardLists(prev.cosmic, data.scores?.cosmic ?? []),
+          };
+          writeLeaderboardCache(next);
+          return next;
+        });
+      }
+    } catch {
+      // Offline — cached leaderboard remains visible
+    } finally {
+      setLbLoading(false);
+    }
+  }, [origin]);
+
+  // Sync local cached scores to server once per mount, then fetch latest
+  useEffect(() => {
+    let active = true;
+    const syncAndLoad = async () => {
+      if (!syncedRef.current && activeSession?.token) {
+        syncedRef.current = true;
+        const cached = readLeaderboardCache();
+        const flat: LeaderboardEntry[] = [
+          ...cached.popcorn,
+          ...cached.breaker,
+          ...cached.flappy,
+          ...cached.cosmic,
+        ];
+        if (flat.length > 0) {
+          try {
+            const res = await fetch(`${origin}/api/leaderboard/sync`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${activeSession.token}`,
+              },
+              body: JSON.stringify({
+                token: activeSession.token,
+                entries: flat,
+              }),
+            });
+            if (res.ok && active) {
+              const data = (await res.json()) as {
+                scores?: Partial<Record<LeaderboardGameKey, LeaderboardEntry[]>>;
+              };
+              if (data.scores) {
+                setLeaderboard((prev) => {
+                  const next: LeaderboardMap = {
+                    popcorn: mergeLeaderboardLists(prev.popcorn, data.scores?.popcorn ?? []),
+                    breaker: mergeLeaderboardLists(prev.breaker, data.scores?.breaker ?? []),
+                    flappy: mergeLeaderboardLists(prev.flappy, data.scores?.flappy ?? []),
+                    cosmic: mergeLeaderboardLists(prev.cosmic, data.scores?.cosmic ?? []),
+                  };
+                  writeLeaderboardCache(next);
+                  return next;
+                });
+                return;
+              }
+            }
+          } catch {
+            // Fall through to GET
+          }
+        }
+      }
+      if (active) {
+        await fetchLeaderboard();
+      }
+    };
+    void syncAndLoad();
+    return () => {
+      active = false;
+    };
+  }, [origin, activeSession?.token, fetchLeaderboard]);
+
+  const submitScore = useCallback(
+    async (game: LeaderboardGameKey, finalScore: number) => {
+      const cleanScore = Math.floor(finalScore);
+      if (!Number.isFinite(cleanScore) || cleanScore <= 0) return;
+
+      const user = activeSession?.user;
+      if (user) {
+        const localEntry: LeaderboardEntry = {
+          game,
+          username: user.username,
+          display_name: user.display_name || user.username,
+          avatar_color: user.avatar_color || "#FF4D4D",
+          score: cleanScore,
+          updated_at: Date.now(),
+        };
+        setLeaderboard((prev) => {
+          const next: LeaderboardMap = {
+            ...prev,
+            [game]: mergeLeaderboardLists(prev[game], [localEntry]),
+          };
+          writeLeaderboardCache(next);
+          return next;
+        });
+      }
+
+      if (!activeSession?.token) return;
+      try {
+        const res = await fetch(`${origin}/api/leaderboard`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${activeSession.token}`,
+          },
+          body: JSON.stringify({
+            token: activeSession.token,
+            game,
+            score: cleanScore,
+          }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            entries?: LeaderboardEntry[];
+          };
+          if (Array.isArray(data.entries)) {
+            setLeaderboard((prev) => {
+              const next: LeaderboardMap = {
+                ...prev,
+                [game]: mergeLeaderboardLists(prev[game], data.entries ?? []),
+              };
+              writeLeaderboardCache(next);
+              return next;
+            });
+          }
+        }
+      } catch {
+        // Already persisted in local cache
+      }
+    },
+    [origin, activeSession]
+  );
+
+  const currentUserLower = activeSession?.user?.username?.toLowerCase() ?? "";
+  const activeLbEntries = leaderboard[lbTab] ?? [];
 
   return (
     <div
@@ -2404,12 +3662,12 @@ export const MiniGame: React.FC<MiniGameProps> = ({ compact = false }) => {
         compact ? "w-full" : "max-w-3xl mx-auto animate-fade-slide-up"
       }`}
     >
-      {/* Sleek 3-Tab Game Switcher */}
-      <div className="inline-flex items-center p-1 rounded-2xl bg-[#0F1219] border border-white/[0.08] gap-1 flex-wrap justify-center">
+      {/* Sleek 5-Tab Game & Leaderboard Switcher */}
+      <div className="inline-flex items-center p-1 rounded-2xl bg-[#0F1219]/90 border border-white/[0.08] gap-1 flex-wrap justify-center">
         <button
           type="button"
           onClick={() => setGameMode("snake")}
-          className={`px-4 py-2 rounded-xl text-xs font-semibold transition-all duration-150 ${
+          className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-all duration-150 ${
             gameMode === "snake"
               ? "accent-pill-active"
               : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]"
@@ -2420,7 +3678,7 @@ export const MiniGame: React.FC<MiniGameProps> = ({ compact = false }) => {
         <button
           type="button"
           onClick={() => setGameMode("arkanoid")}
-          className={`px-4 py-2 rounded-xl text-xs font-semibold transition-all duration-150 ${
+          className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-all duration-150 ${
             gameMode === "arkanoid"
               ? "accent-pill-active"
               : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]"
@@ -2431,7 +3689,7 @@ export const MiniGame: React.FC<MiniGameProps> = ({ compact = false }) => {
         <button
           type="button"
           onClick={() => setGameMode("flappy")}
-          className={`px-4 py-2 rounded-xl text-xs font-semibold transition-all duration-150 ${
+          className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-all duration-150 ${
             gameMode === "flappy"
               ? "accent-pill-active"
               : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]"
@@ -2439,14 +3697,157 @@ export const MiniGame: React.FC<MiniGameProps> = ({ compact = false }) => {
         >
           🐦 Flappy Popcorn
         </button>
+        <button
+          type="button"
+          onClick={() => setGameMode("cosmic")}
+          className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-all duration-150 ${
+            gameMode === "cosmic"
+              ? "accent-pill-active"
+              : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]"
+          }`}
+        >
+          🚀 Cosmic Blaster
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setGameMode("leaderboard");
+            void fetchLeaderboard();
+          }}
+          className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-all duration-150 ${
+            gameMode === "leaderboard"
+              ? "bg-[#F5A623]/20 border border-[#F5A623]/50 text-amber-200"
+              : "text-amber-300/80 hover:text-amber-200 hover:bg-white/[0.04]"
+          }`}
+        >
+          🏆 Рекорды
+        </button>
       </div>
 
       {gameMode === "snake" ? (
-        <PopcornRushGame />
+        <PopcornRushGame onGameOver={(sc) => void submitScore("popcorn", sc)} />
       ) : gameMode === "arkanoid" ? (
-        <NeonBrickBreakerGame />
+        <NeonBrickBreakerGame
+          onGameOver={(sc) => void submitScore("breaker", sc)}
+        />
+      ) : gameMode === "flappy" ? (
+        <FlappyPopcornGame onGameOver={(sc) => void submitScore("flappy", sc)} />
+      ) : gameMode === "cosmic" ? (
+        <CosmicBlasterGame onGameOver={(sc) => void submitScore("cosmic", sc)} />
       ) : (
-        <FlappyPopcornGame />
+        <div className="w-full max-w-[600px] glass-panel p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2">
+              <Trophy className="w-5 h-5 text-[#F5A623]" />
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  Таблица рекордов VelvetSync
+                </h3>
+                <p className="text-[11px] text-zinc-400">
+                  Топ-20 игроков по каждой мини-игре
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void fetchLeaderboard()}
+              disabled={lbLoading}
+              className="glass-btn px-3 py-1.5 text-xs rounded-xl"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${lbLoading ? "animate-spin" : ""}`}
+              />
+              <span>Обновить</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+            {LEADERBOARD_GAMES.map((g) => (
+              <button
+                key={g.key}
+                type="button"
+                onClick={() => setLbTab(g.key)}
+                className={`px-2.5 py-2 rounded-xl text-xs font-semibold border transition-all ${
+                  lbTab === g.key
+                    ? "accent-pill-active"
+                    : "bg-white/[0.04] border-white/[0.07] text-zinc-300 hover:bg-white/[0.08]"
+                }`}
+              >
+                {g.emoji} {g.label}
+              </button>
+            ))}
+          </div>
+
+          {lbLoading && activeLbEntries.length === 0 ? (
+            <div className="py-10 flex items-center justify-center gap-2 text-xs text-zinc-400">
+              <Loader2 className="w-4 h-4 animate-spin accent-text" />
+              <span>Загрузка таблицы рекордов...</span>
+            </div>
+          ) : activeLbEntries.length === 0 ? (
+            <div className="py-10 text-center text-xs text-zinc-400">
+              Пока нет рекордов в этой игре — станьте первым! 🏆
+            </div>
+          ) : (
+            <div className="max-h-80 overflow-y-auto space-y-1.5 pr-1">
+              {activeLbEntries.map((entry, idx) => {
+                const isSelf =
+                  currentUserLower &&
+                  entry.username.toLowerCase() === currentUserLower;
+                const medal =
+                  idx === 0
+                    ? "🥇"
+                    : idx === 1
+                      ? "🥈"
+                      : idx === 2
+                        ? "🥉"
+                        : `#${idx + 1}`;
+                const initials = (entry.display_name || entry.username || "?")
+                  .slice(0, 2)
+                  .toUpperCase();
+                return (
+                  <div
+                    key={`${entry.game}_${entry.username}`}
+                    className={`flex items-center justify-between gap-3 px-3 py-2 rounded-2xl border transition-colors ${
+                      isSelf
+                        ? "accent-pill-active"
+                        : "bg-white/[0.03] border-white/[0.06]"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-7 text-center text-xs font-bold shrink-0">
+                        {medal}
+                      </span>
+                      <div
+                        className="w-7 h-7 rounded-full flex items-center justify-center text-[10px] font-bold text-white shrink-0"
+                        style={{
+                          backgroundColor: entry.avatar_color || "#FF4D4D",
+                        }}
+                      >
+                        {initials}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-white truncate">
+                          {entry.display_name || entry.username}
+                          {isSelf && (
+                            <span className="ml-1.5 text-[10px] accent-text">
+                              (Вы)
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-zinc-400 truncate">
+                          @{entry.username}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="text-sm font-mono font-bold text-amber-200 shrink-0">
+                      {entry.score.toLocaleString("ru-RU")}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

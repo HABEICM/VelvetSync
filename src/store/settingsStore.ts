@@ -28,6 +28,19 @@ export interface SettingsState {
   backgroundStyle: BackgroundStyle;
   petType: PetType;
   clickFxEnabled: boolean;
+  glassOpacity: number;
+  glassBlur: number;
+  glassGlow: number;
+  uiRadius: number;
+  uiScale: number;
+  customAccentColor: string;
+  animationsSpeed: "normal" | "snappy" | "reduced";
+  petNotifications: boolean;
+  voiceStudioMode: boolean;
+  voiceEchoCancellation: boolean;
+  voiceNoiseSuppression: boolean;
+  voiceAutoGain: boolean;
+  screenAudioVolume: number;
 
   setPeerVolume: (key: string, vol: number) => void;
   togglePeerMute: (key: string) => void;
@@ -50,6 +63,20 @@ export interface SettingsState {
   setBackgroundStyle: (s: BackgroundStyle) => void;
   setPetType: (p: PetType) => void;
   setClickFxEnabled: (b: boolean) => void;
+  setGlassOpacity: (v: number) => void;
+  setGlassBlur: (v: number) => void;
+  setGlassGlow: (v: number) => void;
+  setUiRadius: (v: number) => void;
+  setUiScale: (v: number) => void;
+  setCustomAccentColor: (c: string) => void;
+  setAnimationsSpeed: (s: "normal" | "snappy" | "reduced") => void;
+  setPetNotifications: (b: boolean) => void;
+  setVoiceStudioMode: (b: boolean) => void;
+  setVoiceEchoCancellation: (b: boolean) => void;
+  setVoiceNoiseSuppression: (b: boolean) => void;
+  setVoiceAutoGain: (b: boolean) => void;
+  setScreenAudioVolume: (v: number) => void;
+  applyGlassPreset: (preset: "liquid" | "crystal" | "neon" | "cinema") => void;
 }
 
 const clamp = (value: number, min: number, max: number): number =>
@@ -77,6 +104,19 @@ export const useSettingsStore = create<SettingsState>()(
       backgroundStyle: "carbon",
       petType: "cat",
       clickFxEnabled: true,
+      glassOpacity: 0.45,
+      glassBlur: 20,
+      glassGlow: 65,
+      uiRadius: 20,
+      uiScale: 100,
+      customAccentColor: "",
+      animationsSpeed: "normal",
+      petNotifications: true,
+      voiceStudioMode: true,
+      voiceEchoCancellation: false,
+      voiceNoiseSuppression: false,
+      voiceAutoGain: true,
+      screenAudioVolume: 85,
 
       setPeerVolume: (key, vol) =>
         set((state) => ({
@@ -177,6 +217,77 @@ export const useSettingsStore = create<SettingsState>()(
       setPetType: (p) => set({ petType: p }),
 
       setClickFxEnabled: (b) => set({ clickFxEnabled: b }),
+
+      setGlassOpacity: (v) =>
+        set({ glassOpacity: Math.round(clamp(v, 0.18, 0.85) * 100) / 100 }),
+
+      setGlassBlur: (v) =>
+        set({ glassBlur: clamp(Math.round(v), 4, 36) }),
+
+      setGlassGlow: (v) =>
+        set({ glassGlow: clamp(Math.round(v), 0, 100) }),
+
+      setUiRadius: (v) =>
+        set({ uiRadius: clamp(Math.round(v), 10, 28) }),
+
+      setUiScale: (v) =>
+        set({ uiScale: clamp(Math.round(v), 90, 115) }),
+
+      setCustomAccentColor: (c) =>
+        set({ customAccentColor: c.trim() }),
+
+      setAnimationsSpeed: (s) => set({ animationsSpeed: s }),
+
+      setPetNotifications: (b) => set({ petNotifications: b }),
+
+      setVoiceStudioMode: (b) => set({ voiceStudioMode: b }),
+
+      setVoiceEchoCancellation: (b) => set({ voiceEchoCancellation: b }),
+
+      setVoiceNoiseSuppression: (b) => set({ voiceNoiseSuppression: b }),
+
+      setVoiceAutoGain: (b) => set({ voiceAutoGain: b }),
+
+      setScreenAudioVolume: (v) =>
+        set({ screenAudioVolume: clamp(Math.round(v), 0, 100) }),
+
+      applyGlassPreset: (preset) => {
+        switch (preset) {
+          case "crystal":
+            set({
+              glassOpacity: 0.28,
+              glassBlur: 28,
+              glassGlow: 80,
+              uiRadius: 24,
+            });
+            break;
+          case "neon":
+            set({
+              glassOpacity: 0.38,
+              glassBlur: 18,
+              glassGlow: 95,
+              uiRadius: 18,
+            });
+            break;
+          case "cinema":
+            set({
+              glassOpacity: 0.72,
+              glassBlur: 12,
+              glassGlow: 30,
+              uiRadius: 14,
+            });
+            break;
+          case "liquid":
+          default:
+            set({
+              glassOpacity: 0.45,
+              glassBlur: 20,
+              glassGlow: 65,
+              uiRadius: 20,
+            });
+            break;
+        }
+      },
     }),
     {
       name: "velvetsync_settings_v2",
@@ -200,6 +311,19 @@ export const useSettingsStore = create<SettingsState>()(
         backgroundStyle: state.backgroundStyle,
         petType: state.petType,
         clickFxEnabled: state.clickFxEnabled,
+        glassOpacity: state.glassOpacity,
+        glassBlur: state.glassBlur,
+        glassGlow: state.glassGlow,
+        uiRadius: state.uiRadius,
+        uiScale: state.uiScale,
+        customAccentColor: state.customAccentColor,
+        animationsSpeed: state.animationsSpeed,
+        petNotifications: state.petNotifications,
+        voiceStudioMode: state.voiceStudioMode,
+        voiceEchoCancellation: state.voiceEchoCancellation,
+        voiceNoiseSuppression: state.voiceNoiseSuppression,
+        voiceAutoGain: state.voiceAutoGain,
+        screenAudioVolume: state.screenAudioVolume,
       }),
     }
   )

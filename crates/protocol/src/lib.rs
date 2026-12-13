@@ -190,6 +190,15 @@ pub enum ClientMessage {
         pcm_b64: String,
         sample_rate: u32,
     },
+    ScreenFrame {
+        data_b64: String,
+        width: u32,
+        height: u32,
+    },
+    ScreenAudio {
+        pcm_b64: String,
+        sample_rate: u32,
+    },
     RtcSignal {
         target_peer_id: String,
         signal_type: RtcSignalType,
@@ -255,6 +264,21 @@ pub enum ServerMessage {
         from_peer_id: String,
         pcm_b64: String,
         sample_rate: u32,
+    },
+    ScreenFrame {
+        from_peer_id: String,
+        data_b64: String,
+        width: u32,
+        height: u32,
+    },
+    ScreenAudio {
+        from_peer_id: String,
+        pcm_b64: String,
+        sample_rate: u32,
+    },
+    GlobalAnnouncement {
+        text: String,
+        from: String,
     },
     ChatMessage {
         message: ChatMessageItem,
@@ -398,6 +422,15 @@ mod tests {
                 pcm_b64: "AAAA//8AAQ==".to_string(),
                 sample_rate: 16_000,
             },
+            ClientMessage::ScreenFrame {
+                data_b64: "/9j/4AAQSkZJRg==".to_string(),
+                width: 1280,
+                height: 720,
+            },
+            ClientMessage::ScreenAudio {
+                pcm_b64: "AAAA//8AAQ==".to_string(),
+                sample_rate: 32_000,
+            },
             ClientMessage::RtcSignal {
                 target_peer_id: "peer-2".to_string(),
                 signal_type: RtcSignalType::Offer,
@@ -510,6 +543,30 @@ mod tests {
                     from_peer_id: "peer-1".to_string(),
                     pcm_b64: "AAAA//8AAQ==".to_string(),
                     sample_rate: 16_000,
+                },
+            ),
+            (
+                "screen_frame",
+                ServerMessage::ScreenFrame {
+                    from_peer_id: "peer-1".to_string(),
+                    data_b64: "/9j/4AAQSkZJRg==".to_string(),
+                    width: 1280,
+                    height: 720,
+                },
+            ),
+            (
+                "screen_audio",
+                ServerMessage::ScreenAudio {
+                    from_peer_id: "peer-1".to_string(),
+                    pcm_b64: "AAAA//8AAQ==".to_string(),
+                    sample_rate: 32_000,
+                },
+            ),
+            (
+                "global_announcement",
+                ServerMessage::GlobalAnnouncement {
+                    text: "Обновление 1.1.0 доступно!".to_string(),
+                    from: "HABEICM".to_string(),
                 },
             ),
             ("chat_message", ServerMessage::ChatMessage { message: chat }),

@@ -56,6 +56,7 @@ interface FriendsPanelProps {
     autoVoice?: boolean
   ) => Promise<void> | void;
   onIncomingCountChange?: (count: number) => void;
+  initialSelectedUsername?: string | null;
 }
 
 const DM_QUICK_EMOJIS = ["👋", "🔥", "😂", "🍿", "🎧", "❤️", "👀", "⚡"];
@@ -148,6 +149,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
   serverWsUrl,
   onJoinRoom,
   onIncomingCountChange,
+  initialSelectedUsername = null,
 }) => {
   const pushToast = useRoomStore((s) => s.pushToast);
 
@@ -170,7 +172,28 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
   const [addingFriend, setAddingFriend] = useState(false);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
 
-  const [selectedUsername, setSelectedUsername] = useState<string | null>(null);
+  const [selectedUsername, setSelectedUsername] = useState<string | null>(
+    initialSelectedUsername
+  );
+  const notifiedDmIdsRef = useRef<Set<string>>(new Set());
+  const prevIncomingIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (initialSelectedUsername) {
+      setSelectedUsername(initialSelectedUsername);
+    }
+  }, [initialSelectedUsername]);
+
+  useEffect(() => {
+    const onOpenDm = (e: Event) => {
+      const detail = (e as CustomEvent<{ username?: string }>).detail;
+      if (detail?.username) {
+        setSelectedUsername(detail.username);
+      }
+    };
+    window.addEventListener("velvetsync:open-dm", onOpenDm);
+    return () => window.removeEventListener("velvetsync:open-dm", onOpenDm);
+  }, []);
   const [messages, setMessages] = useState<DmMessage[]>([]);
   const [loadingDm, setLoadingDm] = useState(false);
   const [draft, setDraft] = useState("");
@@ -214,6 +237,23 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
         };
         const nextFriends = Array.isArray(data.friends) ? data.friends : [];
         const nextIncoming = Array.isArray(data.incoming) ? data.incoming : [];
+        if (prevIncomingIdsRef.current.size > 0 || silent) {
+          for (const req of nextIncoming) {
+            if (req.id && !prevIncomingIdsRef.current.has(req.id)) {
+              window.dispatchEvent(
+                new CustomEvent("velvetsync:pet-event", {
+                  detail: {
+                    type: "friend_request",
+                    title: req.from_display_name || req.from_username,
+                    text: "Хочет добавить вас в друзья!",
+                    fromUsername: req.from_username,
+                  },
+                })
+              );
+            }
+          }
+        }
+        prevIncomingIdsRef.current = new Set(nextIncoming.map((r) => r.id));
         setFriends(nextFriends);
         setIncoming(nextIncoming);
         onIncomingCountChange?.(nextIncoming.length);
@@ -301,6 +341,37 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
         const data = (await res.json()) as DmMessage[];
         if (Array.isArray(data)) {
           const key = username.toLowerCase();
+          const prevList = messagesByFriendRef.current[key] ?? [];
+          const knownIds = new Set(prevList.map((m) => m.id));
+          if (silent && data.length > 0) {
+            const friendInfo = friendsRef.current.find(
+              (f) => f.username.toLowerCase() === key
+            );
+            const newestIncoming = [...data]
+              .reverse()
+              .find(
+                (m) =>
+                  m.id &&
+                  !knownIds.has(m.id) &&
+                  !notifiedDmIdsRef.current.has(m.id) &&
+                  m.from_username.toLowerCase() !== currentUsername.toLowerCase()
+              );
+            if (newestIncoming) {
+              notifiedDmIdsRef.current.add(newestIncoming.id);
+              window.dispatchEvent(
+                new CustomEvent("velvetsync:pet-event", {
+                  detail: {
+                    type: newestIncoming.room_invite_code ? "invite" : "dm",
+                    title: friendInfo?.display_name || newestIncoming.from_username,
+                    text: newestIncoming.room_invite_code
+                      ? `Приглашает в комнату ${newestIncoming.room_invite_code}`
+                      : newestIncoming.text,
+                    fromUsername: newestIncoming.from_username,
+                  },
+                })
+              );
+            }
+          }
           setMessagesByFriend((prev) => {
             const existing = prev[key] ?? [];
             const merged =

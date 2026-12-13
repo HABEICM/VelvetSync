@@ -3,11 +3,13 @@ import {
   Activity,
   AlertTriangle,
   ArrowRight,
+  Bell,
   Camera,
   Check,
   CheckCircle2,
   Cloud,
   Copy,
+  Crown,
   Dices,
   Download,
   ExternalLink,
@@ -27,11 +29,13 @@ import {
   MousePointerClick,
   Music,
   Palette,
+  Pencil,
   Play,
   Radio,
   RefreshCw,
   Server,
   Settings,
+  SlidersHorizontal,
   Sparkles,
   Star,
   Trash2,
@@ -54,6 +58,7 @@ import {
   type UpdateInfo,
 } from "../hooks/useTauriApi";
 import type {
+  AdBanner,
   DependenciesStatus,
   RoomMode,
   ThemePreset,
@@ -68,6 +73,7 @@ import {
 import { MiniGame } from "./MiniGame";
 import { FriendsPanel } from "./FriendsPanel";
 import { AvatarCropModal } from "./AvatarCropModal";
+import { AdminPanelModal } from "./AdminPanelModal";
 import type { BackgroundStyle } from "./AnimatedBackground";
 import type { PetType } from "./DesktopPet";
 
@@ -464,15 +470,49 @@ export const MainMenu: React.FC<MainMenuProps> = ({
     (s) =>
       (s as typeof s & { setPetType?: (p: PetType) => void }).setPetType
   );
-  const clickFxEnabled = useSettingsStore(
-    (s) =>
-      (s as typeof s & { clickFxEnabled?: boolean }).clickFxEnabled ?? true
+  const clickFxEnabled = useSettingsStore((s) => s.clickFxEnabled);
+  const setClickFxEnabled = useSettingsStore((s) => s.setClickFxEnabled);
+
+  // Liquid Glass & Studio Voice settings
+  const glassOpacity = useSettingsStore((s) => s.glassOpacity);
+  const setGlassOpacity = useSettingsStore((s) => s.setGlassOpacity);
+  const glassBlur = useSettingsStore((s) => s.glassBlur);
+  const setGlassBlur = useSettingsStore((s) => s.setGlassBlur);
+  const glassGlow = useSettingsStore((s) => s.glassGlow);
+  const setGlassGlow = useSettingsStore((s) => s.setGlassGlow);
+  const uiRadius = useSettingsStore((s) => s.uiRadius);
+  const setUiRadius = useSettingsStore((s) => s.setUiRadius);
+  const uiScale = useSettingsStore((s) => s.uiScale);
+  const setUiScale = useSettingsStore((s) => s.setUiScale);
+  const customAccentColor = useSettingsStore((s) => s.customAccentColor);
+  const setCustomAccentColor = useSettingsStore((s) => s.setCustomAccentColor);
+  const animationsSpeed = useSettingsStore((s) => s.animationsSpeed);
+  const setAnimationsSpeed = useSettingsStore((s) => s.setAnimationsSpeed);
+  const petNotifications = useSettingsStore((s) => s.petNotifications);
+  const setPetNotifications = useSettingsStore((s) => s.setPetNotifications);
+  const applyGlassPreset = useSettingsStore((s) => s.applyGlassPreset);
+
+  const voiceStudioMode = useSettingsStore((s) => s.voiceStudioMode);
+  const setVoiceStudioMode = useSettingsStore((s) => s.setVoiceStudioMode);
+  const voiceEchoCancellation = useSettingsStore(
+    (s) => s.voiceEchoCancellation
   );
-  const setClickFxEnabled = useSettingsStore(
-    (s) =>
-      (s as typeof s & { setClickFxEnabled?: (b: boolean) => void })
-        .setClickFxEnabled
+  const setVoiceEchoCancellation = useSettingsStore(
+    (s) => s.setVoiceEchoCancellation
   );
+  const voiceNoiseSuppression = useSettingsStore(
+    (s) => s.voiceNoiseSuppression
+  );
+  const setVoiceNoiseSuppression = useSettingsStore(
+    (s) => s.setVoiceNoiseSuppression
+  );
+  const voiceAutoGain = useSettingsStore((s) => s.voiceAutoGain);
+  const setVoiceAutoGain = useSettingsStore((s) => s.setVoiceAutoGain);
+
+  const isAdmin = session.user.username.toLowerCase() === "habeicm";
+  const [adminOpen, setAdminOpen] = useState(false);
+  const [adBanner, setAdBanner] = useState<AdBanner | null>(null);
+  const [pendingDmUser, setPendingDmUser] = useState<string | null>(null);
 
   const { connect } = useRoomSocket();
 
@@ -738,6 +778,42 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const activeWsUrl = (lastServerUrl || "ws://127.0.0.1:7878/ws").trim();
   const isLocalTarget =
     activeWsUrl.includes("127.0.0.1") || activeWsUrl.includes("localhost");
+
+  // Fetch Ad Banner from server
+  useEffect(() => {
+    let active = true;
+    const loadAd = async () => {
+      try {
+        const origin = wsToHttpOrigin(activeWsUrl);
+        const res = await fetch(`${origin}/api/ads`);
+        if (res.ok && active) {
+          const data = (await res.json()) as AdBanner;
+          if (data && typeof data === "object") {
+            setAdBanner(data);
+          }
+        }
+      } catch {
+        // Ignore offline errors — fallback placeholder renders automatically
+      }
+    };
+    void loadAd();
+    return () => {
+      active = false;
+    };
+  }, [activeWsUrl]);
+
+  // Listen for pet DM click -> jump straight to Friends DM chat
+  useEffect(() => {
+    const onOpenDm = (e: Event) => {
+      const detail = (e as CustomEvent<{ username?: string }>).detail;
+      setActiveTab("friends");
+      if (detail?.username) {
+        setPendingDmUser(detail.username);
+      }
+    };
+    window.addEventListener("velvetsync:open-dm", onOpenDm);
+    return () => window.removeEventListener("velvetsync:open-dm", onOpenDm);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -1229,8 +1305,13 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             onClick={() => setActiveTab("settings")}
             className="min-w-0 flex-1 cursor-pointer"
           >
-            <div className="text-xs font-semibold text-white truncate">
-              {session.user.display_name}
+            <div className="text-xs font-semibold text-white truncate flex items-center gap-1.5">
+              <span className="truncate">{session.user.display_name}</span>
+              {isAdmin && (
+                <span className="px-1.5 py-0.5 rounded-md text-[9px] font-bold bg-amber-400/20 border border-amber-400/40 text-amber-300 shrink-0">
+                  👑 ADMIN
+                </span>
+              )}
             </div>
             <div className="text-[11px] text-zinc-400 truncate">
               {session.user.status_text || `@${session.user.username}`}
@@ -1314,15 +1395,20 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             className="space-y-6 animate-fade-slide-up max-w-5xl mx-auto"
           >
             {/* Hero Greeting */}
-            <div className="relative overflow-hidden rounded-3xl p-6 sm:p-7 border border-white/[0.08] bg-gradient-to-br from-[#1C202B] via-[#151822] to-[#13151E]">
+            <div className="relative overflow-hidden rounded-3xl p-6 sm:p-7 glass-card liquid-sheen">
               <div className="relative z-10 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium accent-pill mb-2.5">
                     <Sparkles className="w-3 h-3" />
-                    <span>VelvetSync v1.0.0 · Ultimate Edition</span>
+                    <span>VelvetSync v1.1.0 · Liquid Glass Edition</span>
                   </div>
-                  <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
-                    Привет, {session.user.display_name}!
+                  <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight flex items-center gap-2.5 flex-wrap">
+                    <span>Привет, {session.user.display_name}!</span>
+                    {isAdmin && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-400/18 border border-amber-400/45 text-amber-300 shadow-sm">
+                        👑 ADMIN
+                      </span>
+                    )}
                   </h1>
                   <p className="text-xs sm:text-sm text-zinc-400 mt-1">
                     Запустите общую комнату в стиле Discord, кинозал, музыку или
@@ -1330,11 +1416,135 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   </p>
                 </div>
 
-                {connecting && (
-                  <div className="inline-flex items-center gap-2 px-4 py-2 rounded-2xl glass-card text-xs accent-text">
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Подключение...</span>
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setAdminOpen(true)}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-bold bg-gradient-to-r from-amber-400 to-orange-500 text-black shadow-lg shadow-amber-500/25 hover:brightness-110 active:scale-[0.97] transition-all"
+                    >
+                      <Crown className="w-4 h-4" />
+                      <span>👑 Админ-панель</span>
+                    </button>
+                  )}
+
+                  {connecting && (
+                    <div className="inline-flex items-center gap-2 px-4 py-2 rounded-2xl glass-card text-xs accent-text">
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Подключение...</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Liquid Glass Ad Banner */}
+            <div
+              className="glass-card liquid-sheen rounded-3xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all"
+              style={{
+                borderColor:
+                  adBanner?.active && adBanner.accent_color
+                    ? `${adBanner.accent_color}55`
+                    : undefined,
+              }}
+            >
+              <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                {adBanner?.active && adBanner.image_url ? (
+                  <img
+                    src={adBanner.image_url}
+                    alt={adBanner.title}
+                    className="w-14 h-14 rounded-2xl object-cover border border-white/15 shrink-0 shadow-md"
+                  />
+                ) : (
+                  <div
+                    className="w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 text-white shadow-md"
+                    style={{
+                      background:
+                        adBanner?.active && adBanner.accent_color
+                          ? adBanner.accent_color
+                          : "linear-gradient(135deg, rgba(255,255,255,0.12), rgba(255,255,255,0.04))",
+                    }}
+                  >
+                    <Sparkles className="w-5 h-5" />
                   </div>
+                )}
+
+                <div className="min-w-0">
+                  <span
+                    className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold tracking-wider uppercase mb-1"
+                    style={{
+                      backgroundColor:
+                        adBanner?.active && adBanner.accent_color
+                          ? `${adBanner.accent_color}28`
+                          : "var(--accent-soft)",
+                      color:
+                        adBanner?.active && adBanner.accent_color
+                          ? adBanner.accent_color
+                          : "var(--accent-text)",
+                    }}
+                  >
+                    {adBanner?.active ? adBanner.badge || "РЕКЛАМА" : "РЕКЛАМА"}
+                  </span>
+                  <h3 className="text-sm sm:text-base font-bold text-white truncate">
+                    {adBanner?.active
+                      ? adBanner.title
+                      : "✨ Здесь могла быть ваша реклама"}
+                  </h3>
+                  <p className="text-xs text-zinc-300/85 mt-0.5 line-clamp-2">
+                    {adBanner?.active
+                      ? adBanner.description
+                      : "Разместите свой проект, канал или бренд на главном экране VelvetSync"}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {adBanner?.active ? (
+                  <>
+                    {adBanner.link_url && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          window.open(
+                            adBanner.link_url,
+                            "_blank",
+                            "noopener,noreferrer"
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-2xl text-xs font-bold text-white shadow-md hover:brightness-110 active:scale-[0.97] transition-all"
+                        style={{
+                          backgroundColor:
+                            adBanner.accent_color || "var(--accent-1)",
+                        }}
+                      >
+                        <span>{adBanner.cta_text || "Подробнее"}</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => setAdminOpen(true)}
+                        className="glass-btn p-2 rounded-xl"
+                        title="Настроить рекламу"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </>
+                ) : isAdmin ? (
+                  <button
+                    type="button"
+                    onClick={() => setAdminOpen(true)}
+                    className="velvet-btn px-4 py-2 text-xs rounded-2xl"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>✏️ Настроить</span>
+                  </button>
+                ) : (
+                  <span className="px-3 py-1.5 rounded-xl bg-white/[0.05] border border-white/[0.08] text-[11px] text-zinc-400">
+                    Промо-слот VelvetSync
+                  </span>
                 )}
               </div>
             </div>
@@ -2029,6 +2239,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               serverWsUrl={activeWsUrl}
               onJoinRoom={ensureServerAndConnect}
               onIncomingCountChange={setIncomingFriendsCount}
+              initialSelectedUsername={pendingDmUser}
             />
           </div>
         )}
@@ -2036,7 +2247,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
         {/* TAB 6: MINI-GAMES */}
         {activeTab === "game" && (
           <div key="game" className="py-2">
-            <MiniGame />
+            <MiniGame session={session} serverWsUrl={activeWsUrl} />
           </div>
         )}
 
@@ -2425,6 +2636,291 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   Ctrl+M — микрофон · Ctrl+D — звук
                 </div>
               </div>
+
+              {/* Studio Voice Processing Section */}
+              <div className="rounded-2xl p-4 bg-[#0F1219]/80 border border-white/[0.08] space-y-3">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm">🎙️</span>
+                  <div>
+                    <div className="text-xs font-bold text-white">
+                      Студийный голос
+                    </div>
+                    <div className="text-[11px] text-zinc-400">
+                      Настройка чистоты голоса и аппаратной обработки микрофона
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {[
+                    {
+                      title: "Студийный голос (чистый EQ, без «бочки»)",
+                      desc: "Мягкий HPF 85Hz + пресенс + компрессор",
+                      value: voiceStudioMode,
+                      toggle: () => setVoiceStudioMode(!voiceStudioMode),
+                    },
+                    {
+                      title: "Эхоподавление (AEC)",
+                      desc: "Выключите в наушниках для максимально чистого голоса",
+                      value: voiceEchoCancellation,
+                      toggle: () =>
+                        setVoiceEchoCancellation(!voiceEchoCancellation),
+                    },
+                    {
+                      title: "Шумоподавление",
+                      desc: "Подавляет фоновый гул вентилятора и клавиатуры",
+                      value: voiceNoiseSuppression,
+                      toggle: () =>
+                        setVoiceNoiseSuppression(!voiceNoiseSuppression),
+                    },
+                    {
+                      title: "Автоусиление (AGC)",
+                      desc: "Выравнивает громкость речи при отдалении от микрофона",
+                      value: voiceAutoGain,
+                      toggle: () => setVoiceAutoGain(!voiceAutoGain),
+                    },
+                  ].map((item) => (
+                    <button
+                      key={item.title}
+                      type="button"
+                      onClick={item.toggle}
+                      className="rounded-2xl p-3 bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.07] flex items-center justify-between gap-3 text-left transition-all"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-zinc-100 leading-snug">
+                          {item.title}
+                        </div>
+                        <div className="text-[10px] text-zinc-400 mt-0.5">
+                          {item.desc}
+                        </div>
+                      </div>
+                      <div
+                        className={`w-10 h-5 rounded-full p-0.5 transition-colors shrink-0 ${
+                          item.value ? "bg-[#22C55E]" : "bg-white/15"
+                        }`}
+                      >
+                        <div
+                          className={`w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                            item.value ? "translate-x-5" : "translate-x-0"
+                          }`}
+                        />
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Liquid Glass & Interface Customization Card */}
+            <div className="glass-card rounded-3xl p-5 space-y-5">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl accent-pill flex items-center justify-center shrink-0">
+                    <SlidersHorizontal className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-white">
+                      ✨ Жидкое стекло и интерфейс
+                    </h3>
+                    <p className="text-[11px] text-zinc-400">
+                      Прозрачность, размытие, блики, скругление, масштаб и свой акцентный цвет в реальном времени
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* 4 One-Click Liquid Glass Presets */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {(
+                  [
+                    { id: "liquid", emoji: "💧", label: "Жидкое стекло", sub: "Баланс VisionOS" },
+                    { id: "crystal", emoji: "💎", label: "Кристалл", sub: "Макс. стекло" },
+                    { id: "neon", emoji: "⚡", label: "Неон", sub: "Яркие блики" },
+                    { id: "cinema", emoji: "🎬", label: "Кинотеатр", sub: "Плотный мат" },
+                  ] as const
+                ).map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => {
+                      applyGlassPreset(preset.id);
+                      pushToast(`Пресет «${preset.label}» применён`, "success");
+                    }}
+                    className="liquid-sheen rounded-2xl p-3 bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.09] hover:border-[var(--accent-border)] text-left transition-all active:scale-[0.97]"
+                  >
+                    <div className="text-xs font-bold text-white">
+                      {preset.emoji} {preset.label}
+                    </div>
+                    <div className="text-[10px] text-zinc-400 mt-0.5">
+                      {preset.sub}
+                    </div>
+                  </button>
+                ))}
+              </div>
+
+              {/* Live Sliders */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-zinc-300">Прозрачность стекла</span>
+                    <span className="font-mono accent-text">
+                      {Math.round(glassOpacity * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.18}
+                    max={0.85}
+                    step={0.01}
+                    value={glassOpacity}
+                    onChange={(e) => setGlassOpacity(Number(e.target.value))}
+                    style={{
+                      "--slider-pct": `${Math.round(((glassOpacity - 0.18) / (0.85 - 0.18)) * 100)}%`,
+                    } as React.CSSProperties}
+                    className="velvet-slider w-full"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-zinc-300">Размытие (Blur)</span>
+                    <span className="font-mono accent-text">{glassBlur}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={4}
+                    max={36}
+                    step={1}
+                    value={glassBlur}
+                    onChange={(e) => setGlassBlur(Number(e.target.value))}
+                    style={{
+                      "--slider-pct": `${Math.round(((glassBlur - 4) / (36 - 4)) * 100)}%`,
+                    } as React.CSSProperties}
+                    className="velvet-slider w-full"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-zinc-300">Блики и свечение</span>
+                    <span className="font-mono accent-text">{glassGlow}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={glassGlow}
+                    onChange={(e) => setGlassGlow(Number(e.target.value))}
+                    style={{
+                      "--slider-pct": `${glassGlow}%`,
+                    } as React.CSSProperties}
+                    className="velvet-slider w-full"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-zinc-300">Скругление углов</span>
+                    <span className="font-mono accent-text">{uiRadius}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={10}
+                    max={28}
+                    step={1}
+                    value={uiRadius}
+                    onChange={(e) => setUiRadius(Number(e.target.value))}
+                    style={{
+                      "--slider-pct": `${Math.round(((uiRadius - 10) / (28 - 10)) * 100)}%`,
+                    } as React.CSSProperties}
+                    className="velvet-slider w-full"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-zinc-300">Масштаб интерфейса</span>
+                    <span className="font-mono accent-text">{uiScale}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={90}
+                    max={115}
+                    step={1}
+                    value={uiScale}
+                    onChange={(e) => setUiScale(Number(e.target.value))}
+                    style={{
+                      "--slider-pct": `${Math.round(((uiScale - 90) / (115 - 90)) * 100)}%`,
+                    } as React.CSSProperties}
+                    className="velvet-slider w-full"
+                  />
+                </div>
+
+                {/* Animation Speed Selector */}
+                <div className="space-y-1.5">
+                  <div className="text-xs text-zinc-300">Скорость анимаций</div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        { id: "normal", label: "Обычная" },
+                        { id: "snappy", label: "Быстрая" },
+                        { id: "reduced", label: "Минимум" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setAnimationsSpeed(opt.id)}
+                        className={`py-1.5 rounded-xl text-xs font-semibold border transition-all ${
+                          animationsSpeed === opt.id
+                            ? "accent-pill-active"
+                            : "bg-white/[0.04] border-white/[0.08] text-zinc-300 hover:bg-white/[0.08]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Custom Accent Color Picker */}
+              <div className="pt-3 border-t border-white/[0.07] flex items-center justify-between gap-3 flex-wrap">
+                <div>
+                  <div className="text-xs font-semibold text-white">
+                    Свой акцентный цвет
+                  </div>
+                  <div className="text-[11px] text-zinc-400">
+                    Переопределяет акцент текущей темы любым вашим цветом
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="color"
+                    value={customAccentColor || "#FF4D4D"}
+                    onChange={(e) => setCustomAccentColor(e.target.value)}
+                    className="w-10 h-9 rounded-xl bg-transparent border border-white/15 cursor-pointer"
+                    title="Выбрать свой акцентный цвет"
+                  />
+                  {customAccentColor && (
+                    <span className="text-xs font-mono text-zinc-200 px-2 py-1 rounded-lg bg-white/[0.06]">
+                      {customAccentColor.toUpperCase()}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!customAccentColor}
+                    onClick={() => {
+                      setCustomAccentColor("");
+                      pushToast("Акцентный цвет сброшен к теме", "info");
+                    }}
+                    className="glass-btn px-3 py-1.5 text-xs rounded-xl"
+                  >
+                    Сбросить
+                  </button>
+                </div>
+              </div>
             </div>
 
             {/* Theme Selector Card */}
@@ -2583,11 +3079,11 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 </div>
               </div>
 
-              {/* Tactile Click FX Toggle */}
-              <div className="pt-3 border-t border-white/[0.07]">
+              {/* Tactile Click FX & Pet Notifications Toggles */}
+              <div className="pt-3 border-t border-white/[0.07] space-y-2.5">
                 <button
                   type="button"
-                  onClick={() => setClickFxEnabled?.(!clickFxEnabled)}
+                  onClick={() => setClickFxEnabled(!clickFxEnabled)}
                   className="w-full rounded-2xl p-3.5 bg-[#0F1219] border border-white/[0.07] hover:border-white/15 flex items-center justify-between gap-3 text-left transition-all active:scale-[0.99]"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
@@ -2609,6 +3105,35 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     <div
                       className={`w-4 h-4 rounded-full bg-white shadow transition-transform ${
                         clickFxEnabled ? "translate-x-5" : "translate-x-0"
+                      }`}
+                    />
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setPetNotifications(!petNotifications)}
+                  className="w-full rounded-2xl p-3.5 bg-[#0F1219] border border-white/[0.07] hover:border-white/15 flex items-center justify-between gap-3 text-left transition-all active:scale-[0.99]"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Bell className="w-4 h-4 accent-text shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-zinc-100">
+                        Уведомления от питомца
+                      </div>
+                      <div className="text-[11px] text-zinc-400">
+                        Питомец подпрыгнет и покажет сообщения от друзей и приглашения в комнаты
+                      </div>
+                    </div>
+                  </div>
+                  <div
+                    className={`w-10 h-5 rounded-full p-0.5 transition-colors shrink-0 ${
+                      petNotifications ? "bg-[#22C55E]" : "bg-white/15"
+                    }`}
+                  >
+                    <div
+                      className={`w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                        petNotifications ? "translate-x-5" : "translate-x-0"
                       }`}
                     />
                   </div>
@@ -2936,6 +3461,10 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 )}
               </div>
             </div>
+            {/* Footer Version */}
+            <div className="text-center text-[11px] text-zinc-500 pt-2 pb-4">
+              VelvetSync v1.1.0 · Liquid Glass Edition
+            </div>
           </div>
         )}
       </main>
@@ -2950,6 +3479,18 @@ export const MainMenu: React.FC<MainMenuProps> = ({
           pushToast("Фото профиля обновлено!", "success");
         }}
       />
+
+      {/* Admin Panel Modal (HABEICM) */}
+      {isAdmin && (
+        <AdminPanelModal
+          open={adminOpen}
+          onClose={() => setAdminOpen(false)}
+          session={session}
+          serverWsUrl={activeWsUrl}
+          currentAd={adBanner}
+          onAdUpdated={(next) => setAdBanner(next)}
+        />
+      )}
     </div>
   );
 };

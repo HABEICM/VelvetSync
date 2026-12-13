@@ -1,4 +1,5 @@
 mod media_resolver;
+mod screen_capture;
 mod updater;
 
 use std::sync::{Arc, Mutex};
@@ -623,7 +624,10 @@ pub fn run() {
             control_cinema_browser,
             close_cinema_browser,
             check_for_updates,
-            install_update
+            install_update,
+            screen_capture::list_capture_sources,
+            screen_capture::start_native_screen_share,
+            screen_capture::stop_native_screen_share
         ])
         .run(tauri::generate_context!())
         .expect("error while running VelvetSync application");

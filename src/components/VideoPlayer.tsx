@@ -40,7 +40,7 @@ import {
   resolveMedia,
 } from "../hooks/useTauriApi";
 import type { UseWebRTCReturn } from "../hooks/useWebRTC";
-import type { MediaQuality } from "../types/protocol";
+import type { MediaQuality, NativeScreenFrame } from "../types/protocol";
 
 interface VideoPlayerProps {
   webrtc: UseWebRTCReturn;
@@ -215,6 +215,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 }) => {
   const media = useRoomStore((s) => s.media);
   const peers = useRoomStore((s) => s.peers);
+  const selfPeerId = useRoomStore((s) => s.selfPeerId);
   const readiness = useRoomStore((s) => s.readiness);
   const mediaRatings = useRoomStore((s) => s.mediaRatings);
   const reactions = useRoomStore((s) => s.reactions);
@@ -228,6 +229,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const setMasterMediaVolume = useSettingsStore((s) => s.setMasterMediaVolume);
   const screenShareVolume = useSettingsStore((s) => s.screenShareVolume);
   const setScreenShareVolume = useSettingsStore((s) => s.setScreenShareVolume);
+  const screenAudioVolume = useSettingsStore((s) => s.screenAudioVolume);
+  const setScreenAudioVolume = useSettingsStore((s) => s.setScreenAudioVolume);
   const selectedSpeakerId = useSettingsStore((s) => s.selectedSpeakerId);
   const deafened = useSettingsStore((s) => s.deafened);
   const savePersonalRating = useSettingsStore((s) => s.savePersonalRating);
@@ -289,32 +292,76 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [inlineReloadNonce, setInlineReloadNonce] = useState(0);
   const embedSlotRef = useRef<HTMLDivElement>(null);
 
-  // Screen share view state
+  // Screen share view state (supports both Native WS frames and WebRTC streams)
   const availableScreens = useMemo(() => {
-    const list: Array<{
-      id: string;
-      label: string;
-      stream: MediaStream;
-      isLocal: boolean;
-    }> = [];
+    const byId = new Map<
+      string,
+      {
+        id: string;
+        label: string;
+        stream: MediaStream | null;
+        nativeFrame: NativeScreenFrame | null;
+        isLocal: boolean;
+      }
+    >();
+
     for (const remote of Object.values(webrtc.remoteScreenStreams)) {
-      list.push({
+      byId.set(remote.peerId, {
         id: remote.peerId,
         label: remote.nickname,
         stream: remote.stream,
+        nativeFrame: webrtc.remoteNativeScreens[remote.peerId] ?? null,
         isLocal: false,
       });
     }
-    if (webrtc.localScreenStream) {
-      list.push({
+
+    for (const frame of Object.values(webrtc.remoteNativeScreens)) {
+      const existing = byId.get(frame.peerId);
+      if (existing) {
+        existing.nativeFrame = frame;
+      } else {
+        byId.set(frame.peerId, {
+          id: frame.peerId,
+          label: frame.nickname,
+          stream: null,
+          nativeFrame: frame,
+          isLocal: false,
+        });
+      }
+    }
+
+    for (const peer of peers) {
+      if (!peer.screen_sharing || peer.peer_id === selfPeerId) continue;
+      if (!byId.has(peer.peer_id)) {
+        byId.set(peer.peer_id, {
+          id: peer.peer_id,
+          label: peer.nickname,
+          stream: null,
+          nativeFrame: null,
+          isLocal: false,
+        });
+      }
+    }
+
+    if (webrtc.localScreenStream || webrtc.localNativeScreenFrame) {
+      byId.set("local", {
         id: "local",
         label: "Ваш экран",
         stream: webrtc.localScreenStream,
+        nativeFrame: webrtc.localNativeScreenFrame,
         isLocal: true,
       });
     }
-    return list;
-  }, [webrtc.remoteScreenStreams, webrtc.localScreenStream]);
+
+    return Array.from(byId.values());
+  }, [
+    webrtc.remoteScreenStreams,
+    webrtc.remoteNativeScreens,
+    webrtc.localScreenStream,
+    webrtc.localNativeScreenFrame,
+    peers,
+    selfPeerId,
+  ]);
 
   const [activeScreenId, setActiveScreenId] = useState<string | null>(null);
   const [screenAudioBlocked, setScreenAudioBlocked] = useState(false);
@@ -473,7 +520,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   useEffect(() => {
     const el = screenVideoRef.current;
-    if (!el || !activeScreen) {
+    if (!el || !activeScreen || !activeScreen.stream || activeScreen.nativeFrame) {
       setScreenAudioBlocked(false);
       return;
     }
@@ -1319,7 +1366,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       ? `${Math.min(100, (displayedTime / effectiveDuration) * 100)}%`
       : "0%";
   const volPct = `${localMuted || deafened ? 0 : masterMediaVolume}%`;
-  const screenVolPct = `${deafened ? 0 : screenShareVolume}%`;
+  const effectiveScreenVol = activeScreen?.nativeFrame
+    ? screenAudioVolume
+    : screenShareVolume;
+  const screenVolPct = `${deafened ? 0 : effectiveScreenVol}%`;
 
   const browserTargetUrl = urlInput.trim() || item?.original_url || "";
   const currentRatingSummary = item ? mediaRatings[item.id] : undefined;
@@ -1735,19 +1785,44 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 : "cursor-default"
             }`}
           >
-            <video
-              ref={screenVideoRef}
-              autoPlay
-              playsInline
-              draggable={false}
-              style={{
-                transform: `translate(${screenPan.x}px, ${screenPan.y}px) scale(${screenZoom})`,
-                transformOrigin: "center center",
-              }}
-              className={`w-full h-full object-contain bg-black pointer-events-none ${
-                isPanning ? "" : "transition-transform duration-100 ease-out"
-              }`}
-            />
+            {activeScreen.nativeFrame ? (
+              <img
+                src={activeScreen.nativeFrame.dataUrl}
+                alt={`Экран ${activeScreen.label}`}
+                draggable={false}
+                style={{
+                  transform: `translate(${screenPan.x}px, ${screenPan.y}px) scale(${screenZoom})`,
+                  transformOrigin: "center center",
+                }}
+                className={`w-full h-full object-contain bg-black pointer-events-none select-none ${
+                  isPanning ? "" : "transition-transform duration-100 ease-out"
+                }`}
+              />
+            ) : activeScreen.stream ? (
+              <video
+                ref={screenVideoRef}
+                autoPlay
+                playsInline
+                draggable={false}
+                style={{
+                  transform: `translate(${screenPan.x}px, ${screenPan.y}px) scale(${screenZoom})`,
+                  transformOrigin: "center center",
+                }}
+                className={`w-full h-full object-contain bg-black pointer-events-none ${
+                  isPanning ? "" : "transition-transform duration-100 ease-out"
+                }`}
+              />
+            ) : (
+              <div className="w-full h-full flex flex-col items-center justify-center gap-3 text-zinc-300 bg-[#07090F]">
+                <Loader2 className="w-8 h-8 animate-spin accent-text" />
+                <div className="text-sm font-semibold text-white">
+                  Подключение к трансляции {activeScreen.label}...
+                </div>
+                <div className="text-xs text-zinc-400">
+                  Ожидание первого кадра от стримера
+                </div>
+              </div>
+            )}
           </div>
 
           {renderReactionsOverlay()}
@@ -1781,15 +1856,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     type="range"
                     min={0}
                     max={100}
-                    value={deafened ? 0 : screenShareVolume}
-                    onChange={(e) => setScreenShareVolume(Number(e.target.value))}
+                    value={deafened ? 0 : effectiveScreenVol}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setScreenAudioVolume(val);
+                      setScreenShareVolume(val);
+                    }}
                     style={{ "--slider-pct": screenVolPct } as React.CSSProperties}
                     className="velvet-slider w-24 sm:w-28"
                   />
                   <span className="text-[11px] font-mono text-zinc-400 w-8">
-                    {deafened ? "0%" : `${screenShareVolume}%`}
+                    {deafened ? "0%" : `${effectiveScreenVol}%`}
                   </span>
-                  {!deafened && (
+                  {!deafened && !activeScreen.nativeFrame && (
                     <button
                       type="button"
                       onClick={handleUnlockScreenAudio}

@@ -27,6 +27,16 @@ export type RtcSignalMessage = Extract<ServerMessage, { type: "rtc_signal" }>;
 export type RtcSignalListener = (msg: RtcSignalMessage) => void;
 export type VoiceAudioMessage = Extract<ServerMessage, { type: "voice_audio" }>;
 export type VoiceAudioListener = (msg: VoiceAudioMessage) => void;
+export type ScreenFrameMessage = Extract<
+  ServerMessage,
+  { type: "screen_frame" }
+>;
+export type ScreenFrameListener = (msg: ScreenFrameMessage) => void;
+export type ScreenAudioMessage = Extract<
+  ServerMessage,
+  { type: "screen_audio" }
+>;
+export type ScreenAudioListener = (msg: ScreenAudioMessage) => void;
 
 const PING_INTERVAL_MS = 5000;
 
@@ -63,6 +73,12 @@ class RoomSocketManager {
   private intentionalClose = false;
   private rtcListeners = new Set<RtcSignalListener>();
   private voiceAudioListeners = new Set<VoiceAudioListener>();
+  private screenFrameListeners = new Set<ScreenFrameListener>();
+  private screenAudioListeners = new Set<ScreenAudioListener>();
+
+  public getBufferedAmount(): number {
+    return this.ws ? this.ws.bufferedAmount : 0;
+  }
 
   private clearPingTimer(): void {
     if (this.pingTimer !== null) {
@@ -369,6 +385,39 @@ class RoomSocketManager {
         break;
       }
 
+      case "screen_frame": {
+        for (const listener of this.screenFrameListeners) {
+          try {
+            listener(msg);
+          } catch {
+            // Keep other listeners running
+          }
+        }
+        break;
+      }
+
+      case "screen_audio": {
+        for (const listener of this.screenAudioListeners) {
+          try {
+            listener(msg);
+          } catch {
+            // Keep other listeners running
+          }
+        }
+        break;
+      }
+
+      case "global_announcement": {
+        const body = (msg.text || msg.message || "").trim();
+        if (body) {
+          const prefix = msg.title?.trim()
+            ? `📢 ${msg.title.trim()}: `
+            : "📢 ";
+          store.pushToast(`${prefix}${body}`, msg.kind ?? "warning");
+        }
+        break;
+      }
+
       case "pong": {
         const now = Date.now();
         const rtt = Math.max(0, now - msg.client_ts_ms);
@@ -517,6 +566,29 @@ class RoomSocketManager {
     });
   }
 
+  public sendScreenFrame(
+    data_b64: string,
+    width: number,
+    height: number
+  ): boolean {
+    if (!data_b64) return false;
+    return this.send({
+      type: "screen_frame",
+      data_b64,
+      width,
+      height,
+    });
+  }
+
+  public sendScreenAudio(pcm_b64: string, sample_rate: number): boolean {
+    if (!pcm_b64) return false;
+    return this.send({
+      type: "screen_audio",
+      pcm_b64,
+      sample_rate,
+    });
+  }
+
   public sendRtcSignal(
     targetPeerId: string,
     signalType: RtcSignalType,
@@ -603,6 +675,20 @@ class RoomSocketManager {
       this.voiceAudioListeners.delete(listener);
     };
   }
+
+  public subscribeScreenFrame(listener: ScreenFrameListener): () => void {
+    this.screenFrameListeners.add(listener);
+    return () => {
+      this.screenFrameListeners.delete(listener);
+    };
+  }
+
+  public subscribeScreenAudio(listener: ScreenAudioListener): () => void {
+    this.screenAudioListeners.add(listener);
+    return () => {
+      this.screenAudioListeners.delete(listener);
+    };
+  }
 }
 
 export const roomSocket = new RoomSocketManager();
@@ -685,6 +771,25 @@ export function useRoomSocket() {
     return roomSocket.subscribeVoiceAudio(listener);
   }, []);
 
+  const sendScreenFrame = useCallback(
+    (data_b64: string, width: number, height: number) => {
+      return roomSocket.sendScreenFrame(data_b64, width, height);
+    },
+    []
+  );
+
+  const sendScreenAudio = useCallback((pcm_b64: string, sample_rate: number) => {
+    return roomSocket.sendScreenAudio(pcm_b64, sample_rate);
+  }, []);
+
+  const subscribeScreenFrame = useCallback((listener: ScreenFrameListener) => {
+    return roomSocket.subscribeScreenFrame(listener);
+  }, []);
+
+  const subscribeScreenAudio = useCallback((listener: ScreenAudioListener) => {
+    return roomSocket.subscribeScreenAudio(listener);
+  }, []);
+
   const sendRtcSignal = useCallback(
     (targetPeerId: string, signalType: RtcSignalType, payload: unknown) => {
       return roomSocket.sendRtcSignal(targetPeerId, signalType, payload);
@@ -734,6 +839,10 @@ export function useRoomSocket() {
     sendVoiceState,
     sendVoiceAudio,
     subscribeVoiceAudio,
+    sendScreenFrame,
+    sendScreenAudio,
+    subscribeScreenFrame,
+    subscribeScreenAudio,
     sendRtcSignal,
     subscribeRtcSignal,
     sendMediaReady,
