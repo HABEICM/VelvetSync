@@ -7,6 +7,8 @@ import {
   Cloud,
   Copy,
   Dices,
+  Download,
+  ExternalLink,
   Film,
   Gamepad2,
   Globe,
@@ -31,9 +33,12 @@ import { useSettingsStore } from "../store/settingsStore";
 import { useRoomSocket } from "../hooks/useRoomSocket";
 import {
   checkDependencies,
+  checkForUpdates,
   getServerStatus,
+  installUpdate,
   startLocalServer,
   stopLocalServer,
+  type UpdateInfo,
 } from "../hooks/useTauriApi";
 import type { DependenciesStatus, RoomMode } from "../types/protocol";
 import {
@@ -281,6 +286,12 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const [copiedText, setCopiedText] = useState<string | null>(null);
   const [deps, setDeps] = useState<DependenciesStatus | null>(null);
 
+  // Auto-Updater state
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateCheckedOnce, setUpdateCheckedOnce] = useState(false);
+
   const [editName, setEditName] = useState(session.user.display_name);
 
   const activeWsUrl = (lastServerUrl || "ws://127.0.0.1:7878/ws").trim();
@@ -335,10 +346,60 @@ export const MainMenu: React.FC<MainMenuProps> = ({
       })
       .catch(() => {});
 
+    // Silent background check for GitHub Releases updates
+    checkForUpdates()
+      .then((info) => {
+        if (mounted && info) {
+          setUpdateInfo(info);
+          setUpdateCheckedOnce(true);
+        }
+      })
+      .catch(() => {});
+
     return () => {
       mounted = false;
     };
   }, [fetchRooms, setLocalServerInfo]);
+
+  const handleManualCheckUpdates = async () => {
+    setCheckingUpdate(true);
+    try {
+      const info = await checkForUpdates();
+      setUpdateCheckedOnce(true);
+      if (!info) {
+        pushToast("Проверка обновлений доступна в десктоп-версии", "info");
+        return;
+      }
+      setUpdateInfo(info);
+      if (info.has_update) {
+        pushToast(`Доступна новая версия v${info.latest_version}!`, "success");
+      } else {
+        pushToast("У вас установлена последняя версия VelvetSync", "info");
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      pushToast(`Не удалось проверить обновления: ${msg}`, "warning");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo) return;
+    if (!updateInfo.download_url) {
+      window.open(updateInfo.release_page_url, "_blank", "noopener,noreferrer");
+      return;
+    }
+    setInstallingUpdate(true);
+    try {
+      await installUpdate(updateInfo.download_url);
+      pushToast("Обновление скачано — запускаем установщик...", "success");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      pushToast(`Ошибка установки обновления: ${msg}`, "error");
+      setInstallingUpdate(false);
+    }
+  };
 
   const ensureServerAndConnect = async (
     roomId: string,
@@ -625,6 +686,56 @@ export const MainMenu: React.FC<MainMenuProps> = ({
 
       {/* Right Main Content Canvas */}
       <main className="relative z-10 flex-1 min-w-0 glass-panel rounded-3xl overflow-y-auto p-6 sm:p-8">
+        {/* Auto-Update Available Banner */}
+        {updateInfo?.has_update && (
+          <div className="mb-5 rounded-2xl px-4 py-3.5 bg-gradient-to-r from-[#FF4D4D]/15 via-[#1A1D24] to-[#F5A623]/12 border border-[#FF4D4D]/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-fade-slide-up">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl velvet-gradient flex items-center justify-center shrink-0 shadow-md mt-0.5">
+                <Download className="w-4 h-4 text-white" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-bold text-white flex items-center gap-2 flex-wrap">
+                  <span>
+                    Доступно обновление VelvetSync v{updateInfo.latest_version}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md text-[10px] font-mono bg-white/10 text-zinc-300">
+                    текущая v{updateInfo.current_version}
+                  </span>
+                </div>
+                {updateInfo.release_notes && (
+                  <p className="text-xs text-zinc-300/90 mt-0.5 line-clamp-2">
+                    {updateInfo.release_notes}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={installingUpdate}
+              onClick={() => void handleInstallUpdate()}
+              className="velvet-btn px-4 py-2 text-xs rounded-xl shrink-0"
+            >
+              {installingUpdate ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Скачивание и перезапуск...</span>
+                </>
+              ) : updateInfo.download_url ? (
+                <>
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Обновить сейчас</span>
+                </>
+              ) : (
+                <>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Открыть релиз</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
+
         {error && (
           <div className="mb-5 rounded-2xl px-4 py-3 text-xs bg-[#FF4D4D]/15 border border-[#FF4D4D]/35 text-red-200 flex items-center gap-2.5 animate-fade-in">
             <AlertTriangle className="w-4 h-4 text-[#FF4D4D] shrink-0" />
@@ -1454,6 +1565,73 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     </button>
                   </div>
                 </div>
+              </div>
+            </div>
+
+            {/* App Auto-Updater Card */}
+            <div className="glass-card rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#FF4D4D]/15 border border-[#FF4D4D]/30 text-[#FF6B4A] flex items-center justify-center shrink-0">
+                  <Download className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-sm font-semibold text-white flex items-center gap-2">
+                    <span>Обновления приложения</span>
+                    <span className="px-2 py-0.5 rounded-lg text-[11px] font-mono bg-[#101217] border border-white/[0.08] text-zinc-300">
+                      v{updateInfo?.current_version || "0.5.0"}
+                    </span>
+                  </div>
+                  <div className="text-xs text-zinc-400 mt-0.5">
+                    {updateInfo?.has_update ? (
+                      <span className="text-[#FF8066] font-medium">
+                        Доступна v{updateInfo.latest_version}
+                      </span>
+                    ) : updateCheckedOnce ? (
+                      <span className="text-[#22C55E]">
+                        Установлена последняя версия
+                      </span>
+                    ) : (
+                      "Автоматические обновления через GitHub Releases"
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={checkingUpdate || installingUpdate}
+                  onClick={() => void handleManualCheckUpdates()}
+                  className="glass-btn px-3.5 py-2 text-xs rounded-xl"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${checkingUpdate ? "animate-spin" : ""}`}
+                  />
+                  <span>
+                    {checkingUpdate ? "Проверка..." : "Проверить обновления"}
+                  </span>
+                </button>
+
+                {updateInfo?.has_update && (
+                  <button
+                    type="button"
+                    disabled={installingUpdate}
+                    onClick={() => void handleInstallUpdate()}
+                    className="velvet-btn px-4 py-2 text-xs rounded-xl"
+                  >
+                    {installingUpdate ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Скачивание...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Обновить</span>
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
             </div>
 

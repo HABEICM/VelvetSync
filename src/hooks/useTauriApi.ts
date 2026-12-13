@@ -215,6 +215,30 @@ export async function resolveTrackStream(target: string): Promise<MediaItem> {
   return invoke<MediaItem>("resolve_track_stream", { target });
 }
 
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_notes: string;
+  download_url?: string | null;
+  release_page_url: string;
+}
+
+export async function checkForUpdates(): Promise<UpdateInfo | null> {
+  if (!isTauriEnv()) {
+    return null;
+  }
+  return invoke<UpdateInfo>("check_for_updates");
+}
+
+export async function installUpdate(downloadUrl: string): Promise<void> {
+  if (!isTauriEnv()) {
+    window.open(downloadUrl, "_blank", "noopener,noreferrer");
+    return;
+  }
+  await invoke<void>("install_update", { downloadUrl });
+}
+
 export function useTauriApi() {
   return {
     isTauri: isTauriEnv(),
@@ -230,5 +254,7 @@ export function useTauriApi() {
     resizeCinemaWebview,
     closeCinemaWebview,
     resolveTrackStream,
+    checkForUpdates,
+    installUpdate,
   };
 }

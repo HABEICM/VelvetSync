@@ -1,4 +1,5 @@
 mod media_resolver;
+mod updater;
 
 use std::sync::Mutex;
 
@@ -349,6 +350,18 @@ async fn close_cinema_browser(app: tauri::AppHandle) -> Result<(), String> {
     close_cinema_webview(app).await
 }
 
+#[tauri::command]
+async fn check_for_updates() -> Result<updater::UpdateInfo, String> {
+    updater::check_for_updates().await
+}
+
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle, download_url: String) -> Result<(), String> {
+    updater::install_update(download_url).await?;
+    app.exit(0);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -365,7 +378,9 @@ pub fn run() {
             close_cinema_webview,
             open_cinema_browser,
             control_cinema_browser,
-            close_cinema_browser
+            close_cinema_browser,
+            check_for_updates,
+            install_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running VelvetSync application");

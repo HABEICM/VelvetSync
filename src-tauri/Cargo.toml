@@ -1,6 +1,6 @@
 [package]
 name = "velvetsync"
-version = "0.1.0"
+version = "0.5.0"
 description = "VelvetSync — Watch-party and music-room desktop app"
 authors = ["VelvetSync"]
 edition = "2021"
