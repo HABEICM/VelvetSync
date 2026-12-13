@@ -8,7 +8,11 @@ use media_resolver::{check_binary_available, ResolvedMediaResult};
 use protocol::{MediaItem, MediaSourceType};
 use serde::{Deserialize, Serialize};
 use sync_server::{get_local_ipv4_addresses, start_embedded_server, EmbeddedServerHandle};
-use tauri::{LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    menu::{MenuBuilder, MenuItemBuilder},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder,
+};
 use url::Url;
 use uuid::Uuid;
 
@@ -613,7 +617,61 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.center();
             }
+
+            let open_item = MenuItemBuilder::with_id("open", "Открыть VelvetSync").build(app)?;
+            let quit_item = MenuItemBuilder::with_id("quit", "Выйти полностью").build(app)?;
+            let tray_menu = MenuBuilder::new(app)
+                .item(&open_item)
+                .separator()
+                .item(&quit_item)
+                .build()?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .tooltip("VelvetSync")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "open" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(window) = tray.app_handle().get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            tray_builder.build(app)?;
+
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .manage(AppServerState::default())
         .invoke_handler(tauri::generate_handler![

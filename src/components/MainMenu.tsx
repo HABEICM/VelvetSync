@@ -35,7 +35,6 @@ import {
   RefreshCw,
   Server,
   Settings,
-  Shield,
   SlidersHorizontal,
   Sparkles,
   Star,
@@ -562,8 +561,6 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const setNoiseGateThreshold = useSettingsStore(
     (s) => s.setNoiseGateThreshold
   );
-  const screenAntiEcho = useSettingsStore((s) => s.screenAntiEcho);
-  const setScreenAntiEcho = useSettingsStore((s) => s.setScreenAntiEcho);
 
   const profileBio = useSettingsStore((s) => s.profileBio);
   const setProfileBio = useSettingsStore((s) => s.setProfileBio);
@@ -1563,7 +1560,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 <div>
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium accent-pill mb-2.5">
                     <Sparkles className="w-3 h-3" />
-                    <span>VelvetSync v1.2.0 · Liquid Glass Edition</span>
+                    <span>VelvetSync v1.3.0 · Liquid Glass Edition</span>
                   </div>
                   <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight flex items-center gap-2.5 flex-wrap">
                     <span>Привет, {session.user.display_name}!</span>
@@ -2991,36 +2988,6 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     />
                   </div>
                 </div>
-
-                {/* Screen Share Anti-Echo Toggle */}
-                <button
-                  type="button"
-                  onClick={() => setScreenAntiEcho(!screenAntiEcho)}
-                  className="w-full rounded-2xl p-3 bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.07] flex items-center justify-between gap-3 text-left transition-all"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Shield className="w-4 h-4 accent-text shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-zinc-100 leading-snug">
-                        🛡️ Анти-эхо на демонстрации экрана
-                      </div>
-                      <div className="text-[10px] text-zinc-400 mt-0.5">
-                        Автоматически приглушает петлю звука стрима, чтобы собеседники не слышали своё эхо
-                      </div>
-                    </div>
-                  </div>
-                  <div
-                    className={`w-10 h-5 rounded-full p-0.5 transition-colors shrink-0 ${
-                      screenAntiEcho ? "bg-[#22C55E]" : "bg-white/15"
-                    }`}
-                  >
-                    <div
-                      className={`w-4 h-4 rounded-full bg-white shadow transition-transform ${
-                        screenAntiEcho ? "translate-x-5" : "translate-x-0"
-                      }`}
-                    />
-                  </div>
-                </button>
               </div>
             </div>
 
@@ -3776,7 +3743,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             </div>
             {/* Footer Version */}
             <div className="text-center text-[11px] text-zinc-500 pt-2 pb-4">
-              VelvetSync v1.2.0 · Liquid Glass Edition
+              VelvetSync v1.3.0 · Liquid Glass Edition
             </div>
           </div>
         )}

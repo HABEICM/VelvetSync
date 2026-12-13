@@ -14,6 +14,10 @@ import {
 } from "lucide-react";
 import { useRoomStore } from "../store/roomStore";
 import type { RoomMode } from "../types/protocol";
+import type {
+  WsDmDeletedDetail,
+  WsDmReceivedDetail,
+} from "../hooks/useUserSocket";
 import { wsToHttpOrigin, type AuthSession } from "./AuthScreen";
 
 export interface FriendItem {
@@ -240,6 +244,8 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
   const dmEndRef = useRef<HTMLDivElement>(null);
   const dmInputRef = useRef<HTMLInputElement>(null);
   const prevMsgCountRef = useRef(0);
+  const selectedUsernameRef = useRef<string | null>(selectedUsername);
+  selectedUsernameRef.current = selectedUsername;
   const messagesByFriendRef = useRef(messagesByFriend);
   messagesByFriendRef.current = messagesByFriend;
   const friendsRef = useRef(friends);
@@ -352,12 +358,94 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     };
 
     void runSyncAndFetch();
-    const timer = setInterval(() => void fetchFriends(true), 3000);
+    const timer = setInterval(() => void fetchFriends(true), 12000);
     return () => {
       active = false;
       clearInterval(timer);
     };
   }, [currentUsername, origin, session.token, fetchFriends]);
+
+  // Realtime User WebSocket listeners: instant DM receive, instant DM deletion, instant friend updates
+  useEffect(() => {
+    const onWsDmReceived = (e: Event) => {
+      const detail = (e as CustomEvent<WsDmReceivedDetail>).detail;
+      const msg = detail?.message;
+      if (!msg?.id) return;
+
+      const meLower = currentUsername.toLowerCase();
+      const friendKey =
+        msg.from_username.toLowerCase() === meLower
+          ? msg.to_username.toLowerCase()
+          : msg.from_username.toLowerCase();
+      if (!friendKey) return;
+
+      setMessagesByFriend((prev) => {
+        const list = prev[friendKey] ?? [];
+        if (list.some((m) => m.id === msg.id)) return prev;
+        const nextList = [...list, msg].sort(
+          (a, b) => (a.timestamp_ms || 0) - (b.timestamp_ms || 0)
+        );
+        const nextMap = { ...prev, [friendKey]: nextList };
+        writeSocialCache(currentUsername, {
+          friends: friendsRef.current,
+          messagesByFriend: nextMap,
+          updatedAt: Date.now(),
+        });
+        return nextMap;
+      });
+
+      if (selectedUsernameRef.current?.toLowerCase() === friendKey) {
+        setMessages((prev) => {
+          if (prev.some((m) => m.id === msg.id)) return prev;
+          return [...prev, msg].sort(
+            (a, b) => (a.timestamp_ms || 0) - (b.timestamp_ms || 0)
+          );
+        });
+      }
+    };
+
+    const onWsDmDeleted = (e: Event) => {
+      const detail = (e as CustomEvent<WsDmDeletedDetail>).detail;
+      const messageId = detail?.message_id;
+      if (!messageId) return;
+
+      setMessages((prev) =>
+        prev.some((m) => m.id === messageId)
+          ? prev.filter((m) => m.id !== messageId)
+          : prev
+      );
+
+      setMessagesByFriend((prev) => {
+        let changed = false;
+        const nextMap: Record<string, DmMessage[]> = {};
+        for (const [k, list] of Object.entries(prev)) {
+          const filtered = list.filter((m) => m.id !== messageId);
+          if (filtered.length !== list.length) changed = true;
+          nextMap[k] = filtered;
+        }
+        if (!changed) return prev;
+        writeSocialCache(currentUsername, {
+          friends: friendsRef.current,
+          messagesByFriend: nextMap,
+          updatedAt: Date.now(),
+        });
+        return nextMap;
+      });
+    };
+
+    const onWsFriendUpdate = () => {
+      void fetchFriends(true);
+    };
+
+    window.addEventListener("velvetsync:ws-dm-received", onWsDmReceived);
+    window.addEventListener("velvetsync:ws-dm-deleted", onWsDmDeleted);
+    window.addEventListener("velvetsync:ws-friend-update", onWsFriendUpdate);
+    return () => {
+      window.removeEventListener("velvetsync:ws-dm-received", onWsDmReceived);
+      window.removeEventListener("velvetsync:ws-dm-deleted", onWsDmDeleted);
+      window.removeEventListener("velvetsync:ws-friend-update", onWsFriendUpdate);
+    };
+  }, [currentUsername, fetchFriends]);
 
   const selectedFriend =
     friends.find((f) => f.username === selectedUsername) ?? null;
@@ -407,15 +495,23 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
               );
             }
           }
+          // Server is the source of truth: replace local list so deleted messages never resurrect from cache
+          const sortedRemote = [...data]
+            .filter((m) => m && m.id)
+            .sort((a, b) => (a.timestamp_ms || 0) - (b.timestamp_ms || 0));
+
           setMessagesByFriend((prev) => {
-            const existing = prev[key] ?? [];
-            const merged =
-              data.length > 0 ? mergeDmLists(existing, data) : existing;
-            return { ...prev, [key]: merged };
+            const nextMap = { ...prev, [key]: sortedRemote };
+            writeSocialCache(currentUsername, {
+              friends: friendsRef.current,
+              messagesByFriend: nextMap,
+              updatedAt: Date.now(),
+            });
+            return nextMap;
           });
-          setMessages((prev) =>
-            data.length > 0 ? mergeDmLists(prev, data) : prev
-          );
+          if (selectedUsernameRef.current?.toLowerCase() === key) {
+            setMessages(sortedRemote);
+          }
         }
       } catch {
         // Ignore transient network errors — cached messages remain visible
@@ -423,10 +519,10 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
         if (!silent) setLoadingDm(false);
       }
     },
-    [origin, session.token]
+    [origin, session.token, currentUsername]
   );
 
-  // Hydrate cached DMs instantly on friend select, then poll every 3 seconds
+  // Hydrate cached DMs instantly on friend select, then lightweight fallback poll every 12s
   useEffect(() => {
     if (!selectedUsername) {
       setMessages([]);
@@ -439,7 +535,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     void fetchDm(selectedUsername, cached.length > 0);
     const timer = setInterval(() => {
       void fetchDm(selectedUsername, true);
-    }, 3000);
+    }, 12000);
     return () => clearInterval(timer);
   }, [selectedUsername, fetchDm]);
 
@@ -585,10 +681,18 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     if (!selectedFriend) return;
     const key = selectedFriend.username.toLowerCase();
     setMessages((prev) => prev.filter((m) => m.id !== msgId));
-    setMessagesByFriend((prev) => ({
-      ...prev,
-      [key]: (prev[key] ?? []).filter((m) => m.id !== msgId),
-    }));
+    setMessagesByFriend((prev) => {
+      const nextMap = {
+        ...prev,
+        [key]: (prev[key] ?? []).filter((m) => m.id !== msgId),
+      };
+      writeSocialCache(currentUsername, {
+        friends: friendsRef.current,
+        messagesByFriend: nextMap,
+        updatedAt: Date.now(),
+      });
+      return nextMap;
+    });
     try {
       const res = await fetch(
         `${origin}/api/dm/${encodeURIComponent(

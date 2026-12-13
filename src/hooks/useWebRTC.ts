@@ -432,7 +432,6 @@ export function useWebRTC(): UseWebRTCReturn {
   const voiceAutoGain = useSettingsStore((s) => s.voiceAutoGain);
   const screenAudioVolume = useSettingsStore((s) => s.screenAudioVolume);
   const micInputGain = useSettingsStore((s) => s.micInputGain);
-  const screenAntiEcho = useSettingsStore((s) => s.screenAntiEcho);
 
   const [voiceActive, setVoiceActive] = useState(false);
   const [voiceTransport, setVoiceTransport] = useState<VoiceTransport>("idle");
@@ -617,7 +616,8 @@ export function useWebRTC(): UseWebRTCReturn {
     const settings = useSettingsStore.getState();
     if (settings.deafened) return 0;
     const baseGain = Math.min(1, Math.max(0, settings.screenAudioVolume / 100));
-    if (settings.screenAntiEcho && speakingStateRef.current) {
+    // Anti-echo ducking is always active automatically while speaking
+    if (speakingStateRef.current) {
       return baseGain * 0.25;
     }
     return baseGain;
@@ -677,7 +677,6 @@ export function useWebRTC(): UseWebRTCReturn {
     peerMuted,
     deafened,
     screenAudioVolume,
-    screenAntiEcho,
     peers,
     updateAllRemoteGains,
   ]);

@@ -28,6 +28,7 @@ import {
 import { useSettingsStore } from "../store/settingsStore";
 import { useRoomSocket } from "../hooks/useRoomSocket";
 import { resolveMedia, resolveTrackStream } from "../hooks/useTauriApi";
+import type { MediaItem } from "../types/protocol";
 import { wsToHttpOrigin } from "./AuthScreen";
 
 const musicBgUrl = new URL("../assets/music-bg.png", import.meta.url).href;
@@ -86,6 +87,23 @@ function shouldForceCloudStream(url: string): boolean {
     lower.includes("vk.com") ||
     lower.includes("vk.ru") ||
     lower.includes("spotify.com") ||
+    lower.includes("music.yandex")
+  );
+}
+
+function isAudioSeekable(audio: HTMLAudioElement): boolean {
+  return (
+    Number.isFinite(audio.duration) &&
+    audio.duration > 0 &&
+    audio.seekable.length > 0
+  );
+}
+
+function isCloudPlaylistUrl(input: string): boolean {
+  const lower = input.toLowerCase();
+  return (
+    lower.includes("spotify.com/playlist") ||
+    lower.includes("spotify.com/album") ||
     lower.includes("music.yandex")
   );
 }
@@ -171,6 +189,7 @@ export const MusicRoom: React.FC = () => {
   const audioRef = useRef<HTMLAudioElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const lastLoadedSrcRef = useRef<string>("");
   const suppressSyncUntilRef = useRef<number>(0);
   const resolvedCacheRef = useRef<Map<string, string>>(new Map());
   const resolvedUrlsRef = useRef<Map<string, string>>(new Map());
@@ -285,7 +304,7 @@ export const MusicRoom: React.FC = () => {
       : resolvedDirectUrl;
   }, [resolvedDirectUrl, item, serverUrl]);
 
-  // Load audio source (supports direct + HLS) with 9-second cloud-fallback watchdog
+  // Load audio source (supports direct chunked MP3 + HLS) with 9-second cloud-fallback watchdog
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio || !effectiveUrl || !item) {
@@ -294,8 +313,21 @@ export const MusicRoom: React.FC = () => {
         hlsRef.current = null;
       }
       if (audio && !effectiveUrl) {
+        lastLoadedSrcRef.current = "";
         audio.pause();
         audio.removeAttribute("src");
+      }
+      return;
+    }
+
+    const isHlsStream =
+      item.source_type === "hls" || effectiveUrl.toLowerCase().includes(".m3u8");
+
+    // Never reset audio.src if the exact same direct stream URL is already loaded
+    if (!isHlsStream && lastLoadedSrcRef.current === effectiveUrl) {
+      const state = useRoomStore.getState();
+      if (state.media.is_playing && audio.paused) {
+        tryPlayAudio(audio);
       }
       return;
     }
@@ -307,11 +339,35 @@ export const MusicRoom: React.FC = () => {
 
     const currentItem = item;
     let watchdogFired = false;
+    let initialSynced = false;
 
     const clearWatchdog = () => {
       if (watchdogTimer !== null) {
         clearTimeout(watchdogTimer);
         watchdogTimer = null;
+      }
+    };
+
+    const applyInitialSync = () => {
+      if (initialSynced) return;
+      initialSynced = true;
+      clearWatchdog();
+
+      const state = useRoomStore.getState();
+      const expected = computeExpectedPosition(state.media, state.clockOffsetMs);
+      suppressSyncUntilRef.current = Date.now() + 400;
+      const isSeekable = isAudioSeekable(audio);
+      if (isSeekable && Number.isFinite(expected) && expected > 0) {
+        try {
+          audio.currentTime = expected;
+        } catch {
+          // Ignore
+        }
+      }
+      if (state.media.is_playing) {
+        tryPlayAudio(audio);
+      } else {
+        audio.pause();
       }
     };
 
@@ -330,27 +386,33 @@ export const MusicRoom: React.FC = () => {
       cloudFallbackTrackIdsRef.current.add(currentItem.id);
       resolvedUrlsRef.current.set(currentItem.id, nextUrl);
       setResolvedDirectUrl(nextUrl);
+      lastLoadedSrcRef.current = nextUrl;
       audio.src = nextUrl;
       audio.load();
-      audio.addEventListener(
-        "loadedmetadata",
-        () => {
-          const st = useRoomStore.getState();
-          const exp = computeExpectedPosition(st.media, st.clockOffsetMs);
-          suppressSyncUntilRef.current = Date.now() + 400;
-          if (Number.isFinite(exp) && exp > 0) {
-            try {
-              audio.currentTime = exp;
-            } catch {
-              // Ignore
-            }
+
+      let retryHandled = false;
+      const onRetryReady = () => {
+        if (retryHandled) return;
+        retryHandled = true;
+        audio.removeEventListener("loadeddata", onRetryReady);
+        audio.removeEventListener("canplay", onRetryReady);
+        const st = useRoomStore.getState();
+        const exp = computeExpectedPosition(st.media, st.clockOffsetMs);
+        suppressSyncUntilRef.current = Date.now() + 400;
+        const isSeekable = isAudioSeekable(audio);
+        if (isSeekable && Number.isFinite(exp) && exp > 0) {
+          try {
+            audio.currentTime = exp;
+          } catch {
+            // Ignore
           }
-          if (st.media.is_playing) {
-            tryPlayAudio(audio);
-          }
-        },
-        { once: true }
-      );
+        }
+        if (st.media.is_playing) {
+          tryPlayAudio(audio);
+        }
+      };
+      audio.addEventListener("loadeddata", onRetryReady);
+      audio.addEventListener("canplay", onRetryReady);
     }, 9000);
 
     const onReadyClear = () => clearWatchdog();
@@ -358,43 +420,26 @@ export const MusicRoom: React.FC = () => {
     audio.addEventListener("loadeddata", onReadyClear);
     audio.addEventListener("playing", onReadyClear);
 
-    const applyInitialSync = () => {
-      const state = useRoomStore.getState();
-      const expected = computeExpectedPosition(state.media, state.clockOffsetMs);
-      suppressSyncUntilRef.current = Date.now() + 400;
-      if (Number.isFinite(expected) && expected > 0) {
-        try {
-          audio.currentTime = expected;
-        } catch {
-          // Ignore
-        }
-      }
-      if (state.media.is_playing) {
-        tryPlayAudio(audio);
-      } else {
-        audio.pause();
-      }
-    };
-
-    const isHlsStream =
-      item.source_type === "hls" || effectiveUrl.toLowerCase().includes(".m3u8");
-
     if (isHlsStream && Hls.isSupported()) {
+      lastLoadedSrcRef.current = effectiveUrl;
       const hls = new Hls({ enableWorker: true });
       hlsRef.current = hls;
       hls.loadSource(effectiveUrl);
       hls.attachMedia(audio);
       hls.on(Hls.Events.MANIFEST_PARSED, applyInitialSync);
     } else {
+      lastLoadedSrcRef.current = effectiveUrl;
       audio.src = effectiveUrl;
       audio.load();
-      audio.addEventListener("loadedmetadata", applyInitialSync, { once: true });
+      audio.addEventListener("loadeddata", applyInitialSync);
+      audio.addEventListener("canplay", applyInitialSync);
       return () => {
         clearWatchdog();
         audio.removeEventListener("canplay", onReadyClear);
         audio.removeEventListener("loadeddata", onReadyClear);
         audio.removeEventListener("playing", onReadyClear);
-        audio.removeEventListener("loadedmetadata", applyInitialSync);
+        audio.removeEventListener("loadeddata", applyInitialSync);
+        audio.removeEventListener("canplay", applyInitialSync);
       };
     }
 
@@ -431,7 +476,9 @@ export const MusicRoom: React.FC = () => {
     suppressSyncUntilRef.current = Date.now() + 350;
     const expected = computeExpectedPosition(media, clockOffsetMs);
 
+    const isSeekable = isAudioSeekable(audio);
     if (
+      isSeekable &&
       Number.isFinite(expected) &&
       audio.readyState >= 1 &&
       Math.abs(audio.currentTime - expected) > 0.45
@@ -517,14 +564,64 @@ export const MusicRoom: React.FC = () => {
 
     setResolvingQuery(true);
     try {
-      const res = await resolveMedia(trimmed, "music");
-      if (res.items.length === 0) {
-        pushToast("Треки по этой ссылке не найдены", "warning");
-        return;
+      let resolvedItems: MediaItem[] = [];
+
+      // 1. Try local/Tauri resolver first
+      try {
+        const res = await resolveMedia(trimmed, "music");
+        if (Array.isArray(res?.items) && res.items.length > 0) {
+          resolvedItems = res.items;
+        }
+      } catch {
+        // Fallback to cloud API below
+      }
+
+      // 2. If empty or failed and it's a Spotify/Yandex playlist link -> fetch cloud /api/playlist directly
+      if (resolvedItems.length === 0 && isCloudPlaylistUrl(trimmed)) {
+        try {
+          const targetWs =
+            serverUrl ||
+            useSettingsStore.getState().lastServerUrl ||
+            DEFAULT_CLOUD_SERVER_URL;
+          const playlistUrl = `${wsToHttpOrigin(targetWs)}/api/playlist?url=${encodeURIComponent(trimmed)}`;
+          const resp = await fetch(playlistUrl);
+          if (resp.ok) {
+            const data = (await resp.json()) as { items?: MediaItem[] };
+            if (Array.isArray(data?.items) && data.items.length > 0) {
+              resolvedItems = data.items;
+            }
+          }
+        } catch {
+          // Fall through to direct cloud audio-stream below
+        }
+      }
+
+      // 3. Guaranteed fallback for any single track URL or plain text query -> cloud /api/audio-stream
+      if (resolvedItems.length === 0) {
+        const cleanTitle = /^https?:\/\//i.test(trimmed)
+          ? trimmed
+              .replace(/^https?:\/\/(www\.)?/i, "")
+              .split("?")[0]
+              .slice(0, 64)
+          : trimmed;
+        resolvedItems = [
+          {
+            id: `cloud-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            url: buildCloudAudioStreamUrl(serverUrl, trimmed),
+            original_url: trimmed,
+            title: cleanTitle || trimmed,
+            artist: null,
+            thumbnail: null,
+            duration_sec: null,
+            source_type: "direct",
+            qualities: [],
+            needs_proxy: false,
+          },
+        ];
       }
 
       // Normalize lazy: and music service URLs to cloud audio-stream so ALL participants hear music immediately
-      const normalizedItems = res.items.map((it) => {
+      const normalizedItems = resolvedItems.map((it) => {
         if (
           !it.url.includes("/api/audio-stream") &&
           (shouldForceCloudStream(it.url) ||
@@ -663,8 +760,16 @@ export const MusicRoom: React.FC = () => {
   const handleSeekCommit = (targetSec: number) => {
     const audio = audioRef.current;
     if (!audio || !item) return;
+    if (!isAudioSeekable(audio)) {
+      setIsSeeking(false);
+      return;
+    }
     suppressSyncUntilRef.current = Date.now() + 350;
-    audio.currentTime = targetSec;
+    try {
+      audio.currentTime = targetSec;
+    } catch {
+      // Ignore unseekable stream errors
+    }
     setCurrentTime(targetSec);
     setIsSeeking(false);
     sendMediaControl("seek", targetSec, 1);
@@ -710,8 +815,17 @@ export const MusicRoom: React.FC = () => {
   const handleTrackEnded = () => {
     if (repeatMode === "one" && audioRef.current) {
       suppressSyncUntilRef.current = Date.now() + 350;
-      audioRef.current.currentTime = 0;
-      audioRef.current.play().catch(() => {});
+      if (isAudioSeekable(audioRef.current)) {
+        try {
+          audioRef.current.currentTime = 0;
+        } catch {
+          // Ignore
+        }
+        tryPlayAudio(audioRef.current);
+      } else {
+        audioRef.current.load();
+        tryPlayAudio(audioRef.current);
+      }
       sendMediaControl("seek", 0, 1);
       sendMediaControl("play", 0, 1);
       return;
@@ -757,11 +871,17 @@ export const MusicRoom: React.FC = () => {
         currentState.media,
         currentState.clockOffsetMs
       );
+      lastLoadedSrcRef.current = nextUrl;
       audio.src = nextUrl;
       audio.load();
+      let readyHandled = false;
       const onReady = () => {
+        if (readyHandled) return;
+        readyHandled = true;
+        audio.removeEventListener("loadeddata", onReady);
+        audio.removeEventListener("canplay", onReady);
         suppressSyncUntilRef.current = Date.now() + 400;
-        if (Number.isFinite(expected) && expected > 0) {
+        if (isAudioSeekable(audio) && Number.isFinite(expected) && expected > 0) {
           try {
             audio.currentTime = expected;
           } catch {
@@ -772,7 +892,8 @@ export const MusicRoom: React.FC = () => {
           tryPlayAudio(audio);
         }
       };
-      audio.addEventListener("loadedmetadata", onReady, { once: true });
+      audio.addEventListener("loadeddata", onReady);
+      audio.addEventListener("canplay", onReady);
     }
   };
 
@@ -825,7 +946,10 @@ export const MusicRoom: React.FC = () => {
           if (!isSeeking) setCurrentTime(e.currentTarget.currentTime);
         }}
         onLoadedMetadata={(e) => {
-          setDuration(e.currentTarget.duration || item?.duration_sec || 0);
+          const d = e.currentTarget.duration;
+          setDuration(
+            Number.isFinite(d) && d > 0 ? d : item?.duration_sec || 0
+          );
         }}
         onDurationChange={(e) => {
           if (Number.isFinite(e.currentTarget.duration)) {

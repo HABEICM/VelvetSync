@@ -2058,3 +2058,200 @@ async fn v120_profiles_privileged_auth_media_ads_calls_and_empty_room_cleanup() 
 
     server.shutdown();
 }
+
+async fn recv_ws_text(ws: &mut WsClient) -> String {
+    let next = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("timed out waiting for user ws frame")
+        .expect("user ws stream ended")
+        .expect("user ws frame error");
+
+    match next {
+        Message::Text(text) => text,
+        other => panic!("Expected text frame on /ws/user, got {other:?}"),
+    }
+}
+
+async fn recv_ws_json(ws: &mut WsClient) -> serde_json::Value {
+    let text = recv_ws_text(ws).await;
+    serde_json::from_str(&text).expect("parse /ws/user JSON")
+}
+
+#[tokio::test]
+async fn user_ws_instant_dm_delete_and_call_delivery() {
+    let mut server = start_embedded_server(0)
+        .await
+        .expect("start embedded server");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let http = reqwest::Client::new();
+
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        % 100_000;
+    let alice_name = format!("alice_ws_{suffix}");
+    let bob_name = format!("bob_ws_{suffix}");
+
+    // Register Alice and Bob
+    let alice_auth: sync_server::AuthResponse = http
+        .post(format!("{base}/api/auth/register"))
+        .json(&serde_json::json!({
+            "username": alice_name,
+            "password": "password123",
+            "display_name": "Alice WS",
+            "avatar_color": "#e11d48"
+        }))
+        .send()
+        .await
+        .expect("register alice")
+        .json()
+        .await
+        .expect("alice auth json");
+
+    let bob_auth: sync_server::AuthResponse = http
+        .post(format!("{base}/api/auth/register"))
+        .json(&serde_json::json!({
+            "username": bob_name,
+            "password": "password123",
+            "display_name": "Bob WS",
+            "avatar_color": "#3b82f6"
+        }))
+        .send()
+        .await
+        .expect("register bob")
+        .json()
+        .await
+        .expect("bob auth json");
+
+    // Connect both users to /ws/user?token=...
+    let (mut ws_alice, _) = connect_async(format!(
+        "ws://127.0.0.1:{}/ws/user?token={}",
+        server.port, alice_auth.token
+    ))
+    .await
+    .expect("connect alice /ws/user");
+    let (mut ws_bob, _) = connect_async(format!(
+        "ws://127.0.0.1:{}/ws/user?token={}",
+        server.port, bob_auth.token
+    ))
+    .await
+    .expect("connect bob /ws/user");
+
+    let connected_alice = recv_ws_json(&mut ws_alice).await;
+    assert_eq!(connected_alice["type"], "connected");
+    assert_eq!(connected_alice["username"], alice_name);
+
+    let connected_bob = recv_ws_json(&mut ws_bob).await;
+    assert_eq!(connected_bob["type"], "connected");
+    assert_eq!(connected_bob["username"], bob_name);
+
+    // Ping -> Pong
+    ws_alice
+        .send(Message::Text("ping".to_string()))
+        .await
+        .expect("send ping");
+    assert_eq!(recv_ws_text(&mut ws_alice).await, "pong");
+
+    // 1. Send DM from Alice to Bob -> both receive dm_received instantaneously
+    let dm_resp: sync_server::DirectMessageItem = http
+        .post(format!("{base}/api/dm/{bob_name}"))
+        .header("Authorization", format!("Bearer {}", alice_auth.token))
+        .json(&serde_json::json!({ "text": "Привет в реалтайме!" }))
+        .send()
+        .await
+        .expect("send dm")
+        .json()
+        .await
+        .expect("dm json");
+
+    let bob_dm_evt = recv_ws_json(&mut ws_bob).await;
+    assert_eq!(bob_dm_evt["type"], "dm_received");
+    assert_eq!(bob_dm_evt["message"]["id"], dm_resp.id);
+    assert_eq!(bob_dm_evt["message"]["text"], "Привет в реалтайме!");
+    assert_eq!(bob_dm_evt["from_display_name"], "Alice WS");
+    assert_eq!(bob_dm_evt["from_avatar_color"], "#e11d48");
+
+    let alice_dm_evt = recv_ws_json(&mut ws_alice).await;
+    assert_eq!(alice_dm_evt["type"], "dm_received");
+    assert_eq!(alice_dm_evt["message"]["id"], dm_resp.id);
+
+    // 2. Delete DM -> both receive dm_deleted instantaneously
+    let del_resp = http
+        .delete(format!("{base}/api/dm/{bob_name}/{}", dm_resp.id))
+        .header("Authorization", format!("Bearer {}", alice_auth.token))
+        .send()
+        .await
+        .expect("delete dm");
+    assert_eq!(del_resp.status().as_u16(), 200);
+
+    let bob_del_evt = recv_ws_json(&mut ws_bob).await;
+    assert_eq!(bob_del_evt["type"], "dm_deleted");
+    assert_eq!(bob_del_evt["message_id"], dm_resp.id);
+    assert_eq!(bob_del_evt["from_username"], alice_name.to_ascii_lowercase());
+    assert_eq!(bob_del_evt["to_username"], bob_name.to_ascii_lowercase());
+
+    let alice_del_evt = recv_ws_json(&mut ws_alice).await;
+    assert_eq!(alice_del_evt["type"], "dm_deleted");
+    assert_eq!(alice_del_evt["message_id"], dm_resp.id);
+
+    // 3. Call signal ring -> Bob receives incoming_call instantaneously
+    let ring_resp = http
+        .post(format!("{base}/api/call/signal"))
+        .header("Authorization", format!("Bearer {}", alice_auth.token))
+        .json(&serde_json::json!({
+            "to_username": bob_name,
+            "action": "ring",
+            "room_id": "CALL-RT-1"
+        }))
+        .send()
+        .await
+        .expect("ring call");
+    assert_eq!(ring_resp.status().as_u16(), 200);
+
+    let bob_call_evt = recv_ws_json(&mut ws_bob).await;
+    assert_eq!(bob_call_evt["type"], "incoming_call");
+    assert_eq!(bob_call_evt["call"]["room_id"], "CALL-RT-1");
+    assert_eq!(bob_call_evt["call"]["from_username"], alice_name);
+    let call_id = bob_call_evt["call"]["id"].as_str().unwrap().to_string();
+
+    // 4. Call signal decline -> both receive call_ended instantaneously
+    let decline_resp = http
+        .post(format!("{base}/api/call/signal"))
+        .header("Authorization", format!("Bearer {}", bob_auth.token))
+        .json(&serde_json::json!({
+            "to_username": alice_name,
+            "action": "decline",
+            "room_id": "CALL-RT-1"
+        }))
+        .send()
+        .await
+        .expect("decline call");
+    assert_eq!(decline_resp.status().as_u16(), 200);
+
+    let bob_end_evt = recv_ws_json(&mut ws_bob).await;
+    assert_eq!(bob_end_evt["type"], "call_ended");
+    assert_eq!(bob_end_evt["call_id"], call_id);
+    assert_eq!(bob_end_evt["room_id"], "CALL-RT-1");
+    assert_eq!(bob_end_evt["action"], "decline");
+
+    let alice_end_evt = recv_ws_json(&mut ws_alice).await;
+    assert_eq!(alice_end_evt["type"], "call_ended");
+    assert_eq!(alice_end_evt["call_id"], call_id);
+    assert_eq!(alice_end_evt["action"], "decline");
+
+    // 5. Friend request -> Bob receives friend_update
+    let fr_resp = http
+        .post(format!("{base}/api/friends/request"))
+        .header("Authorization", format!("Bearer {}", alice_auth.token))
+        .json(&serde_json::json!({ "username": bob_name }))
+        .send()
+        .await
+        .expect("friend request");
+    assert_eq!(fr_resp.status().as_u16(), 200);
+
+    let bob_fr_evt = recv_ws_json(&mut ws_bob).await;
+    assert_eq!(bob_fr_evt["type"], "friend_update");
+
+    server.shutdown();
+}

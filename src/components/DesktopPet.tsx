@@ -34,19 +34,13 @@ type PetBehavior = "idle" | "walking" | "sitting" | "sleeping";
 
 const PET_STATS_KEY = "velvetsync_pet_stats_v1";
 
-function clampPetPos(x: number, y: number): { x: number; y: number } {
-  const maxX = Math.max(40, window.innerWidth - 110);
-  const maxY = Math.max(60, window.innerHeight - 110);
-  return {
-    x: Math.max(40, Math.min(maxX, x)),
-    y: Math.max(60, Math.min(maxY, y)),
-  };
+function clampPetX(x: number): number {
+  const maxX = Math.max(24, window.innerWidth - 92);
+  return Math.max(24, Math.min(maxX, x));
 }
 
-function getInitialPetPos(): { x: number; y: number } {
-  const x = Math.max(80, window.innerWidth - 150);
-  const y = Math.max(80, window.innerHeight - 135);
-  return clampPetPos(x, y);
+function getInitialPetX(): number {
+  return clampPetX(Math.max(48, window.innerWidth - 130));
 }
 
 function loadPetStats(): PetStats {
@@ -73,35 +67,11 @@ function savePetStats(stats: PetStats): void {
   }
 }
 
-const PET_QUIPS: Record<Exclude<PetType, "none">, string[]> = {
-  cat: [
-    "Мур-р-р! Какой фильм смотрим? 🍿",
-    "Погладь ещё! ❤️",
-    "Мяу! Синхронизация 100%",
-    "Уютный вечер в VelvetSync ✨",
-    "Не забудь попкорн! 🎬",
-  ],
-  fox: [
-    "Фыр-фыр! Погнали смотреть! 🦊",
-    "Ушки на макушке! ✨",
-    "Прыг-скок! Отличный выбор!",
-    "Зови друзей в комнату! 🎧",
-    "Киновечер начинается! 🍿",
-  ],
-  bot: [
-    "Бип-буп! Пинг идеален ⚡",
-    "HABEICM на связи! 🤖",
-    "Системы кинозала: 100% ОК",
-    "Оптимизирую уют... Готово! ✨",
-    "Режим блокбастера активен 🎬",
-  ],
-  slime: [
-    "Буль-буль! Привет! 👾",
-    "Мягкий как попкорн! 🍿",
-    "Прыг-скок в кинозал!",
-    "Желейный кайф ✨",
-    "Кликни ещё — я люблю прыгать!",
-  ],
+const PET_CLICK_REPLY: Record<Exclude<PetType, "none">, string> = {
+  cat: "Мур-р ❤️",
+  fox: "Фыр-фыр ✨",
+  bot: "Бип-буп ⚡",
+  slime: "Буль-буль ✨",
 };
 
 const PET_PARTICLES: Record<Exclude<PetType, "none">, string[]> = {
@@ -117,21 +87,18 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
 
   const connected = useRoomStore((s) => s.connected);
   const roomMode = useRoomStore((s) => s.roomMode);
-  const selfPeerId = useRoomStore((s) => s.selfPeerId);
   const mediaPlaying = useRoomStore((s) => s.media.is_playing);
   const currentMediaId = useRoomStore((s) => s.media.current?.id ?? null);
   const currentMediaTitle = useRoomStore((s) => s.media.current?.title ?? "");
-  const chatMessages = useRoomStore((s) => s.chat);
 
-  const [pos, setPos] = useState<{ x: number; y: number }>(() =>
-    getInitialPetPos()
-  );
+  const [posX, setPosX] = useState<number>(() => getInitialPetX());
   const [facing, setFacing] = useState<"left" | "right">("left");
   const [behavior, setBehavior] = useState<PetBehavior>("idle");
   const [dragging, setDragging] = useState(false);
   const [excited, setExcited] = useState(false);
   const [quip, setQuip] = useState<string | null>(null);
   const [dmAlert, setDmAlert] = useState<{
+    type: "dm" | "call";
     title: string;
     text: string;
     fromUsername?: string;
@@ -141,14 +108,12 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
   const [careOpen, setCareOpen] = useState(false);
   const [stats, setStats] = useState<PetStats>(() => loadPetStats());
 
-  const posRef = useRef(pos);
-  posRef.current = pos;
+  const posXRef = useRef(posX);
+  posXRef.current = posX;
 
   const dragRef = useRef<{
     startClientX: number;
-    startClientY: number;
     startX: number;
-    startY: number;
     moved: boolean;
   } | null>(null);
   const quipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -160,7 +125,6 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
 
   const prevPlayingRef = useRef<boolean | null>(null);
   const prevMediaIdRef = useRef<string | null>(null);
-  const prevChatLenRef = useRef<number>(chatMessages.length);
 
   const stopWalking = useCallback(() => {
     if (walkRafRef.current !== null) {
@@ -173,10 +137,10 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
     savePetStats(stats);
   }, [stats]);
 
-  // Clamp coordinates strictly inside viewport on window resize
+  // Clamp horizontal position strictly inside viewport on window resize
   useEffect(() => {
     const onResize = () => {
-      setPos((prev) => clampPetPos(prev.x, prev.y));
+      setPosX((prev) => clampPetX(prev));
     };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
@@ -222,7 +186,7 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
     };
   }, [stopWalking]);
 
-  // Autonomous walking & playful idle behaviors every 4-7 seconds
+  // Calm, smooth autonomous walking strictly along the bottom strip (no random bubbles)
   useEffect(() => {
     if (hidden || dragging || careOpen || petType === "none") {
       stopWalking();
@@ -234,46 +198,40 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
 
     const scheduleNext = () => {
       if (!active) return;
-      const delayMs = 4000 + Math.floor(Math.random() * 3000);
+      const delayMs = 5500 + Math.floor(Math.random() * 4000);
       timeoutId = setTimeout(() => {
         if (!active) return;
         const roll = Math.random();
 
-        if (roll < 0.62) {
-          // Walk along the lower portion of the screen
-          const minX = 60;
-          const maxX = Math.max(100, window.innerWidth - 150);
-          const currentX = posRef.current.x;
+        if (roll < 0.6) {
+          const minX = 36;
+          const maxX = Math.max(80, window.innerWidth - 110);
+          const currentX = posXRef.current;
           let targetX = minX + Math.random() * (maxX - minX);
-          if (Math.abs(targetX - currentX) < 70) {
+          if (Math.abs(targetX - currentX) < 64) {
             targetX =
               currentX > (minX + maxX) / 2
-                ? Math.max(minX, currentX - 160)
-                : Math.min(maxX, currentX + 160);
+                ? Math.max(minX, currentX - 140)
+                : Math.min(maxX, currentX + 140);
           }
-          const targetY = clampPetPos(
-            targetX,
-            Math.max(80, window.innerHeight - 135)
-          ).y;
 
           setFacing(targetX >= currentX ? "right" : "left");
           setBehavior("walking");
 
           let lastTs = performance.now();
-          const speedPxPerSec = 92;
+          const speedPxPerSec = 56;
 
           const stepWalk = (now: number) => {
             if (!active) return;
             const dt = Math.min(0.05, Math.max(0.004, (now - lastTs) / 1000));
             lastTs = now;
 
-            const cur = posRef.current;
-            const dx = targetX - cur.x;
-            const dy = targetY - cur.y;
-            const dist = Math.hypot(dx, dy);
+            const curX = posXRef.current;
+            const dx = targetX - curX;
+            const dist = Math.abs(dx);
 
-            if (dist <= 3) {
-              setPos(clampPetPos(targetX, targetY));
+            if (dist <= 2) {
+              setPosX(clampPetX(targetX));
               walkRafRef.current = null;
               setBehavior("idle");
               scheduleNext();
@@ -281,25 +239,18 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
             }
 
             const move = Math.min(dist, speedPxPerSec * dt);
-            const nextX = cur.x + (dx / dist) * move;
-            const nextY = cur.y + (dy / dist) * move;
-            setPos(clampPetPos(nextX, nextY));
+            const nextX = curX + Math.sign(dx) * move;
+            setPosX(clampPetX(nextX));
             walkRafRef.current = requestAnimationFrame(stepWalk);
           };
 
           stopWalking();
           walkRafRef.current = requestAnimationFrame(stepWalk);
-        } else if (roll < 0.78) {
+        } else if (roll < 0.82) {
           setBehavior("sitting");
           scheduleNext();
-        } else if (roll < 0.9) {
-          setBehavior("sleeping");
-          spawnParticles(["💤", "✨"]);
-          scheduleNext();
         } else {
-          setBehavior("idle");
-          pulseExcited();
-          spawnParticles(PET_PARTICLES[petType]);
+          setBehavior("sleeping");
           scheduleNext();
         }
       }, delayMs);
@@ -312,7 +263,7 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
       if (timeoutId) clearTimeout(timeoutId);
       stopWalking();
     };
-  }, [hidden, dragging, careOpen, petType, stopWalking, pulseExcited, spawnParticles]);
+  }, [hidden, dragging, careOpen, petType, stopWalking]);
 
   // Close care menu on outside click
   useEffect(() => {
@@ -329,7 +280,7 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
     return () => window.removeEventListener("mousedown", onDown);
   }, [careOpen]);
 
-  // Listen to global velvetsync:pet-event bus
+  // Listen to global velvetsync:pet-event bus — ONLY real DM and incoming call events
   useEffect(() => {
     if (petType === "none") return;
     const onPetEvent = (e: Event) => {
@@ -337,39 +288,29 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
       const detail = custom.detail;
       if (!detail || !detail.text) return;
 
-      const isSocialNotif =
-        detail.type === "dm" ||
-        detail.type === "call" ||
-        detail.type === "invite" ||
-        detail.type === "friend_request";
-
-      if (isSocialNotif && !petNotifications) return;
+      if (detail.type !== "dm" && detail.type !== "call") return;
+      if (!petNotifications) return;
 
       pulseExcited();
-      if (isSocialNotif) {
-        playUiSound("message");
-        setHasUnreadBadge(true);
-        setDmAlert({
-          title: detail.title || detail.fromUsername || "Друг",
-          text: detail.text,
-          fromUsername: detail.fromUsername,
-        });
-        spawnParticles(
-          detail.type === "call" ? ["📞", "✨", "🔔"] : ["💬", "✨", "❤️"]
-        );
-        if (dmTimerRef.current) clearTimeout(dmTimerRef.current);
-        dmTimerRef.current = setTimeout(() => setDmAlert(null), 6500);
-      } else {
-        showQuip(detail.text, 3200);
-        spawnParticles(PET_PARTICLES[petType]);
-      }
+      setHasUnreadBadge(true);
+      setDmAlert({
+        type: detail.type,
+        title: detail.title || detail.fromUsername || "Друг",
+        text: detail.text,
+        fromUsername: detail.fromUsername,
+      });
+      spawnParticles(
+        detail.type === "call" ? ["📞", "✨", "🔔"] : ["💬", "✨", "❤️"]
+      );
+      if (dmTimerRef.current) clearTimeout(dmTimerRef.current);
+      dmTimerRef.current = setTimeout(() => setDmAlert(null), 6000);
     };
 
     window.addEventListener("velvetsync:pet-event", onPetEvent);
     return () => window.removeEventListener("velvetsync:pet-event", onPetEvent);
-  }, [petType, petNotifications, pulseExcited, showQuip, spawnParticles]);
+  }, [petType, petNotifications, pulseExcited, spawnParticles]);
 
-  // React to Room media play/pause
+  // React to Room media play/pause (3s short bubble)
   useEffect(() => {
     if (!connected || petType === "none") {
       prevPlayingRef.current = null;
@@ -383,24 +324,14 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
       prevPlayingRef.current = mediaPlaying;
       pulseExcited();
       if (mediaPlaying) {
-        showQuip("🍿 Погнали смотреть!", 2800);
-        spawnParticles(["🍿", "✨", "🎬"]);
+        showQuip("▶ Воспроизведение", 3000);
       } else {
-        showQuip("⏸️ Пауза — пора за чайком!", 2800);
-        spawnParticles(["☕", "✨", "⏸️"]);
+        showQuip("⏸ Пауза", 3000);
       }
     }
-  }, [
-    connected,
-    petType,
-    mediaPlaying,
-    currentMediaId,
-    pulseExcited,
-    showQuip,
-    spawnParticles,
-  ]);
+  }, [connected, petType, mediaPlaying, currentMediaId, pulseExcited, showQuip]);
 
-  // React to Room track / media change
+  // React to Room track / media change (3s short bubble)
   useEffect(() => {
     if (!connected || petType === "none") {
       prevMediaIdRef.current = null;
@@ -412,19 +343,14 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
     }
     if (prevMediaIdRef.current && prevMediaIdRef.current !== currentMediaId) {
       pulseExcited();
+      const shortTitle =
+        currentMediaTitle.length > 26
+          ? `${currentMediaTitle.slice(0, 26)}…`
+          : currentMediaTitle;
       if (roomMode === "music") {
-        showQuip("🎵 Отличный трек!", 3000);
-        spawnParticles(["🎵", "✨", "🎧"]);
+        showQuip(shortTitle ? `🎵 ${shortTitle}` : "🎵 Новый трек", 3000);
       } else {
-        const shortTitle =
-          currentMediaTitle.length > 26
-            ? `${currentMediaTitle.slice(0, 26)}…`
-            : currentMediaTitle;
-        showQuip(
-          shortTitle ? `🎬 Включаем: ${shortTitle}` : "🎬 Новое видео!",
-          3000
-        );
-        spawnParticles(["🎬", "🍿", "✨"]);
+        showQuip(shortTitle ? `🎬 ${shortTitle}` : "🎬 Новое видео", 3000);
       }
     }
     prevMediaIdRef.current = currentMediaId;
@@ -436,34 +362,13 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
     roomMode,
     pulseExcited,
     showQuip,
-    spawnParticles,
   ]);
-
-  // React to Room chat messages
-  useEffect(() => {
-    if (!connected || petType === "none") {
-      prevChatLenRef.current = chatMessages.length;
-      return;
-    }
-    if (chatMessages.length > prevChatLenRef.current) {
-      const latest = chatMessages[chatMessages.length - 1];
-      if (latest && !latest.system && latest.sender_id !== selfPeerId) {
-        pulseExcited();
-        const preview =
-          latest.text.length > 30
-            ? `${latest.text.slice(0, 30)}…`
-            : latest.text;
-        showQuip(`💬 ${latest.sender_nickname}: ${preview}`, 3000);
-      }
-    }
-    prevChatLenRef.current = chatMessages.length;
-  }, [connected, petType, chatMessages, selfPeerId, pulseExcited, showQuip]);
 
   if (hidden || petType === "none") return null;
 
   const xpForNextLevel = stats.level * 50;
   const xpPct = Math.min(100, Math.round((stats.xp / xpForNextLevel) * 100));
-  const alignBubbleRight = pos.x > window.innerWidth - 280;
+  const alignBubbleRight = posX > window.innerWidth - 260;
 
   const applyCareAction = (kind: "feed" | "pet" | "play") => {
     playUiSound("reaction");
@@ -508,22 +413,22 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
     playUiSound("reaction");
     pulseExcited();
     setHasUnreadBadge(false);
-
-    const list = PET_QUIPS[petType];
-    const nextQuip = list[Math.floor(Math.random() * list.length)];
-    showQuip(nextQuip, 2600);
+    showQuip(PET_CLICK_REPLY[petType], 2200);
     spawnParticles(PET_PARTICLES[petType]);
   };
 
   const handleOpenDmFromAlert = () => {
     const targetUsername = dmAlert?.fromUsername;
+    const alertType = dmAlert?.type;
     setDmAlert(null);
     setHasUnreadBadge(false);
-    window.dispatchEvent(
-      new CustomEvent("velvetsync:open-dm", {
-        detail: { username: targetUsername || "" },
-      })
-    );
+    if (alertType === "dm") {
+      window.dispatchEvent(
+        new CustomEvent("velvetsync:open-dm", {
+          detail: { username: targetUsername || "" },
+        })
+      );
+    }
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -534,9 +439,7 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
     setDragging(true);
     dragRef.current = {
       startClientX: e.clientX,
-      startClientY: e.clientY,
-      startX: pos.x,
-      startY: pos.y,
+      startX: posX,
       moved: false,
     };
   };
@@ -544,14 +447,13 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragging || !dragRef.current) return;
     const dx = e.clientX - dragRef.current.startClientX;
-    const dy = e.clientY - dragRef.current.startClientY;
-    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+    if (Math.abs(dx) > 4) {
       dragRef.current.moved = true;
     }
     if (Math.abs(dx) > 2) {
       setFacing(dx >= 0 ? "right" : "left");
     }
-    setPos(clampPetPos(dragRef.current.startX + dx, dragRef.current.startY + dy));
+    setPosX(clampPetX(dragRef.current.startX + dx));
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -584,21 +486,27 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
   return (
     <div
       className="fixed z-30 select-none touch-none"
-      style={{ left: pos.x, top: pos.y }}
+      style={{ left: posX, bottom: 10 }}
       ref={careMenuRef}
     >
-      {/* Clickable DM Notification Bubble */}
+      {/* Clickable DM / Call Notification Bubble */}
       {dmAlert && (
         <button
           type="button"
           onClick={handleOpenDmFromAlert}
           className={`absolute bottom-full ${
             alignBubbleRight ? "right-0" : "left-0"
-          } mb-2 max-w-[260px] text-left rounded-2xl px-3.5 py-2 text-xs text-white glass-panel glow-border shadow-2xl animate-fade-slide-up hover:scale-[1.02] transition-transform cursor-pointer`}
-          title="Нажмите, чтобы открыть чат с другом"
+          } mb-2 max-w-[240px] text-left rounded-2xl px-3 py-1.5 text-xs text-white glass-panel glow-border shadow-2xl animate-fade-slide-up hover:scale-[1.02] transition-transform cursor-pointer`}
+          title={
+            dmAlert.type === "dm"
+              ? "Нажмите, чтобы открыть чат с другом"
+              : "Входящий звонок"
+          }
         >
           <div className="flex items-center gap-1.5 font-semibold accent-text truncate">
-            <span>💬 {dmAlert.title}</span>
+            <span>
+              {dmAlert.type === "call" ? "📞" : "💬"} {dmAlert.title}
+            </span>
           </div>
           <div className="text-[11px] text-zinc-200 truncate mt-0.5">
             {dmAlert.text}
@@ -710,8 +618,8 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
               triggerReaction();
             }
           }}
-          title="ЛКМ — погладить · ПКМ — уход за питомцем · Можно перетаскивать"
-          className={`group relative w-14 h-14 flex items-center justify-center rounded-2xl transition-transform duration-150 ${
+          title="ЛКМ — погладить · ПКМ — уход · Можно двигать вдоль нижней панели"
+          className={`group relative w-11 h-11 flex items-center justify-center rounded-2xl transition-transform duration-150 ${
             dragging
               ? "cursor-grabbing scale-105"
               : "cursor-grab hover:scale-110"
@@ -719,17 +627,17 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
         >
           {/* Red unread notification badge */}
           {hasUnreadBadge && (
-            <span className="absolute -top-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-[#FF4D4D] ring-2 ring-[#0B0D12] animate-bounce z-10" />
+            <span className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-[#FF4D4D] ring-2 ring-[#0B0D12] animate-bounce z-10" />
           )}
 
           {/* Soft ambient ground shadow */}
           <div
-            className="pointer-events-none absolute bottom-0.5 left-1/2 -translate-x-1/2 w-9 h-2 rounded-full blur-[3px] opacity-60"
+            className="pointer-events-none absolute bottom-0.5 left-1/2 -translate-x-1/2 w-7 h-1.5 rounded-full blur-[3px] opacity-60"
             style={{ background: "var(--accent-glow)" }}
           />
 
           <div
-            className="w-14 h-14 flex items-center justify-center transition-transform duration-200"
+            className="w-11 h-11 flex items-center justify-center transition-transform duration-200"
             style={{
               transform: facing === "right" ? "scaleX(-1)" : "scaleX(1)",
             }}
@@ -737,7 +645,7 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
             {petType === "cat" && (
               <svg
                 viewBox="0 0 64 64"
-                className="w-14 h-14 drop-shadow-[0_6px_12px_rgba(0,0,0,0.65)]"
+                className="w-11 h-11 drop-shadow-[0_6px_12px_rgba(0,0,0,0.65)]"
               >
                 <path
                   d="M46 44 C56 42, 59 30, 53 24"
@@ -786,7 +694,7 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
             {petType === "fox" && (
               <svg
                 viewBox="0 0 64 64"
-                className="w-14 h-14 drop-shadow-[0_6px_12px_rgba(0,0,0,0.65)]"
+                className="w-11 h-11 drop-shadow-[0_6px_12px_rgba(0,0,0,0.65)]"
               >
                 <path
                   d="M44 45 C58 45, 62 30, 52 24 C46 21, 44 32, 43 40"
@@ -828,7 +736,7 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
             {petType === "bot" && (
               <svg
                 viewBox="0 0 64 64"
-                className="w-14 h-14 drop-shadow-[0_6px_14px_rgba(0,0,0,0.7)]"
+                className="w-11 h-11 drop-shadow-[0_6px_14px_rgba(0,0,0,0.7)]"
               >
                 <line x1="32" y1="14" x2="32" y2="7" stroke="#94A3B8" strokeWidth="2.2" strokeLinecap="round" />
                 <circle cx="32" cy="6" r="3" fill="var(--accent-1)" />
@@ -862,7 +770,7 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
             {petType === "slime" && (
               <svg
                 viewBox="0 0 64 64"
-                className="w-14 h-14 drop-shadow-[0_6px_14px_rgba(0,0,0,0.65)]"
+                className="w-11 h-11 drop-shadow-[0_6px_14px_rgba(0,0,0,0.65)]"
               >
                 <path
                   d="M11 46 C11 26, 20 16, 32 16 C44 16, 53 26, 53 46 C53 54, 44 56, 32 56 C20 56, 11 54, 11 46 Z"
@@ -906,7 +814,7 @@ export const DesktopPet: React.FC<DesktopPetProps> = ({ hidden = false }) => {
         <button
           type="button"
           onClick={() => setCareOpen((v) => !v)}
-          className="w-6 h-6 rounded-full glass-panel flex items-center justify-center text-[11px] hover:scale-110 transition-transform mb-1"
+          className="w-5 h-5 rounded-full glass-panel flex items-center justify-center text-[10px] hover:scale-110 transition-transform mb-0.5"
           title={`Уход за питомцем (Ур. ${stats.level})`}
         >
           🐾

@@ -529,6 +529,7 @@ struct AppState {
     leaderboard: Arc<RwLock<HashMap<String, Vec<LeaderboardEntry>>>>,
     ad_banner: Arc<RwLock<AdBanner>>,
     incoming_calls: Arc<RwLock<HashMap<String, Vec<IncomingCall>>>>,
+    user_sockets: Arc<RwLock<HashMap<String, Vec<mpsc::UnboundedSender<String>>>>>,
     http_client: reqwest::Client,
     playlist_client: reqwest::Client,
     audio_client: reqwest::Client,
@@ -669,6 +670,7 @@ pub async fn start_embedded_server(port: u16) -> Result<EmbeddedServerHandle, St
         leaderboard: Arc::new(RwLock::new(load_leaderboard())),
         ad_banner: Arc::new(RwLock::new(load_ad_banner())),
         incoming_calls: Arc::new(RwLock::new(HashMap::new())),
+        user_sockets: Arc::new(RwLock::new(HashMap::new())),
         http_client,
         playlist_client,
         audio_client,
@@ -678,6 +680,7 @@ pub async fn start_embedded_server(port: u16) -> Result<EmbeddedServerHandle, St
     let app = Router::new()
         .route("/health", get(health_handler))
         .route("/ws", get(ws_handler))
+        .route("/ws/user", get(user_ws_handler))
         .route("/proxy", get(proxy_handler))
         .route("/api/auth/register", post(register_handler))
         .route("/api/auth/login", post(login_handler))
@@ -759,6 +762,131 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+#[derive(Debug, Deserialize)]
+struct UserWsQuery {
+    token: Option<String>,
+}
+
+async fn push_user_event(state: &AppState, username_key: &str, payload: serde_json::Value) {
+    let key = username_key.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let Ok(text) = serde_json::to_string(&payload) else {
+        return;
+    };
+    let mut sockets = state.user_sockets.write().await;
+    if let Some(senders) = sockets.get_mut(&key) {
+        senders.retain(|tx| tx.send(text.clone()).is_ok());
+        if senders.is_empty() {
+            sockets.remove(&key);
+        }
+    }
+}
+
+async fn user_ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<UserWsQuery>,
+) -> Response {
+    let Some(token) = resolve_token_from_query_or_header(query.token.as_deref(), &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let (user_key, username) = {
+        let auth = state.auth.read().await;
+        let Some(key) = resolve_authenticated_user(&auth, &token)
+            .or_else(|| verify_signed_token(&token))
+        else {
+            return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
+        };
+        let key_lower = key.to_ascii_lowercase();
+        let display_username = auth
+            .users
+            .get(&key_lower)
+            .map(|stored| stored.user.username.clone())
+            .unwrap_or_else(|| key_lower.clone());
+        (key_lower, display_username)
+    };
+
+    ws.max_message_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .on_upgrade(move |socket| handle_user_socket(socket, state, user_key, username))
+}
+
+async fn handle_user_socket(
+    socket: WebSocket,
+    state: AppState,
+    user_key: String,
+    username: String,
+) {
+    let (mut ws_sender, mut ws_receiver) = socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+
+    {
+        let mut sockets = state.user_sockets.write().await;
+        sockets
+            .entry(user_key.clone())
+            .or_default()
+            .push(tx.clone());
+    }
+
+    let _ = tx.send(
+        serde_json::json!({
+            "type": "connected",
+            "username": username,
+        })
+        .to_string(),
+    );
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(text) = rx.recv().await {
+            if ws_sender.send(Message::Text(text)).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(frame_result) = ws_receiver.next().await {
+        let frame = match frame_result {
+            Ok(f) => f,
+            Err(err) => {
+                debug!("User WebSocket read error for {user_key}: {err}");
+                break;
+            }
+        };
+
+        match frame {
+            Message::Text(text) => {
+                let trimmed = text.trim();
+                if trimmed == "ping" {
+                    let _ = tx.send("pong".to_string());
+                } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    if v.get("type").and_then(|t| t.as_str()) == Some("ping") {
+                        let _ = tx.send(serde_json::json!({ "type": "pong" }).to_string());
+                    }
+                }
+            }
+            Message::Close(_) => break,
+            Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => {}
+        }
+    }
+
+    {
+        let mut sockets = state.user_sockets.write().await;
+        if let Some(senders) = sockets.get_mut(&user_key) {
+            senders.retain(|s| !s.same_channel(&tx) && !s.is_closed());
+            if senders.is_empty() {
+                sockets.remove(&user_key);
+            }
+        }
+    }
+
+    drop(tx);
+    let _ = writer_task.await;
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState) {
@@ -2680,7 +2808,7 @@ async fn call_signal_handler(
                 return json_error(StatusCode::BAD_REQUEST, "Нельзя позвонить самому себе");
             }
 
-            let entry = calls.entry(target_key).or_default();
+            let entry = calls.entry(target_key.clone()).or_default();
             entry.retain(|c| !c.from_username.eq_ignore_ascii_case(&from_username));
             let call = IncomingCall {
                 id: Uuid::new_v4().to_string(),
@@ -2691,6 +2819,17 @@ async fn call_signal_handler(
                 created_at: now,
             };
             entry.push(call.clone());
+            drop(calls);
+
+            push_user_event(
+                &state,
+                &target_key,
+                serde_json::json!({
+                    "type": "incoming_call",
+                    "call": call,
+                }),
+            )
+            .await;
 
             (
                 StatusCode::OK,
@@ -2699,12 +2838,20 @@ async fn call_signal_handler(
                 .into_response()
         }
         "accept" | "decline" => {
+            let mut ended_call_id: Option<String> = None;
             if let Some(list) = calls.get_mut(&current_key) {
                 list.retain(|c| {
                     let match_user =
                         !target_key.is_empty() && c.from_username.eq_ignore_ascii_case(&target_key);
                     let match_room = !clean_room_id.is_empty() && c.room_id == clean_room_id;
-                    !(match_user || match_room)
+                    if match_user || match_room {
+                        if ended_call_id.is_none() {
+                            ended_call_id = Some(c.id.clone());
+                        }
+                        false
+                    } else {
+                        true
+                    }
                 });
                 if list.is_empty() {
                     calls.remove(&current_key);
@@ -2715,12 +2862,31 @@ async fn call_signal_handler(
                     list.retain(|c| {
                         let match_user = c.from_username.eq_ignore_ascii_case(&current_key);
                         let match_room = !clean_room_id.is_empty() && c.room_id == clean_room_id;
-                        !(match_user || match_room)
+                        if match_user || match_room {
+                            if ended_call_id.is_none() {
+                                ended_call_id = Some(c.id.clone());
+                            }
+                            false
+                        } else {
+                            true
+                        }
                     });
                     if list.is_empty() {
                         calls.remove(&target_key);
                     }
                 }
+            }
+            drop(calls);
+
+            let event = serde_json::json!({
+                "type": "call_ended",
+                "call_id": ended_call_id.unwrap_or_default(),
+                "room_id": clean_room_id,
+                "action": action,
+            });
+            push_user_event(&state, &current_key, event.clone()).await;
+            if !target_key.is_empty() && target_key != current_key {
+                push_user_event(&state, &target_key, event).await;
             }
 
             (
@@ -3306,6 +3472,8 @@ async fn friend_request_handler(
         auth.friend_requests.remove(pos);
         add_mutual_friendship(&mut auth.friends, &current_key, &target_key);
         auth.persist_social();
+        drop(auth);
+        push_user_event(&state, &target_key, serde_json::json!({ "type": "friend_update" })).await;
         return (StatusCode::OK, Json(serde_json::json!({ "status": "accepted" }))).into_response();
     }
 
@@ -3326,6 +3494,8 @@ async fn friend_request_handler(
         });
         auth.persist_social();
     }
+    drop(auth);
+    push_user_event(&state, &target_key, serde_json::json!({ "type": "friend_update" })).await;
 
     (StatusCode::OK, Json(serde_json::json!({ "status": "sent" }))).into_response()
 }
@@ -3363,6 +3533,8 @@ async fn friend_accept_handler(
     let from_key = req.from_username.to_ascii_lowercase();
     add_mutual_friendship(&mut auth.friends, &current_key, &from_key);
     auth.persist_social();
+    drop(auth);
+    push_user_event(&state, &from_key, serde_json::json!({ "type": "friend_update" })).await;
 
     (StatusCode::OK, Json(serde_json::json!({ "status": "accepted" }))).into_response()
 }
@@ -3417,6 +3589,8 @@ async fn friend_remove_handler(
         list.retain(|u| u != &current_key);
     }
     auth.persist_social();
+    drop(auth);
+    push_user_event(&state, &target_key, serde_json::json!({ "type": "friend_update" })).await;
 
     (StatusCode::OK, Json(serde_json::json!({ "status": "removed" }))).into_response()
 }
@@ -3497,6 +3671,8 @@ async fn send_dm_handler(
         return json_error(StatusCode::NOT_FOUND, "Пользователь не найден");
     };
 
+    let from_display_name = current_user.display_name.clone();
+    let from_avatar_color = current_user.avatar_color.clone();
     let item = DirectMessageItem {
         id: Uuid::new_v4().to_string(),
         from_username: current_user.username,
@@ -3514,6 +3690,18 @@ async fn send_dm_handler(
         queue.pop_front();
     }
     auth.persist_social();
+    drop(auth);
+
+    let event = serde_json::json!({
+        "type": "dm_received",
+        "message": item,
+        "from_display_name": from_display_name,
+        "from_avatar_color": from_avatar_color,
+    });
+    push_user_event(&state, &target_key, event.clone()).await;
+    if target_key != current_key {
+        push_user_event(&state, &current_key, event).await;
+    }
 
     (StatusCode::OK, Json(item)).into_response()
 }
@@ -3553,6 +3741,18 @@ async fn delete_dm_handler(
 
     queue.remove(pos);
     auth.persist_social();
+    drop(auth);
+
+    let event = serde_json::json!({
+        "type": "dm_deleted",
+        "from_username": current_key,
+        "to_username": target_key,
+        "message_id": trimmed_id,
+    });
+    push_user_event(&state, &target_key, event.clone()).await;
+    if target_key != current_key {
+        push_user_event(&state, &current_key, event).await;
+    }
 
     (StatusCode::OK, Json(serde_json::json!({ "deleted": true }))).into_response()
 }

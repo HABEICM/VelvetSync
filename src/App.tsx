@@ -25,6 +25,12 @@ import {
 import { useRoomStore } from "./store/roomStore";
 import { useSettingsStore } from "./store/settingsStore";
 import { useRoomSocket } from "./hooks/useRoomSocket";
+import {
+  useUserSocket,
+  type WsCallEndedDetail,
+  type WsDmReceivedDetail,
+  type WsIncomingCallDetail,
+} from "./hooks/useUserSocket";
 import { useWebRTC } from "./hooks/useWebRTC";
 import {
   closeCinemaWebview,
@@ -71,6 +77,7 @@ interface NotificationsResponse {
 interface DmNotificationBanner {
   id: string;
   fromUsername: string;
+  fromDisplayName?: string;
   text: string;
   timestampMs: number;
 }
@@ -385,7 +392,108 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("velvetsync:open-dm", onOpenDm);
   }, [connected]);
 
-  // Global background poller for notifications (recent DMs + incoming calls) every 2.5s
+  // Persistent realtime User WebSocket (/ws/user) for instant DMs, deletions, and calls
+  const targetUserWs = serverUrl || lastServerUrl || DEFAULT_CLOUD_SERVER_URL;
+  useUserSocket(session?.token, targetUserWs);
+
+  useEffect(() => {
+    if (!session?.token) return;
+
+    const onWsDmReceived = (e: Event) => {
+      const currentSess = sessionRef.current;
+      if (!currentSess?.token) return;
+      const detail = (e as CustomEvent<WsDmReceivedDetail>).detail;
+      const msg = detail?.message;
+      if (!msg?.id || seenDmIdsRef.current.has(msg.id)) return;
+      seenDmIdsRef.current.add(msg.id);
+
+      const isFromSelf =
+        msg.from_username.toLowerCase() ===
+        currentSess.user.username.toLowerCase();
+      if (isFromSelf) return;
+
+      playDiscordDmSound();
+
+      if (roomOverlayRef.current !== "friends") {
+        setUnreadDmCount((c) => c + 1);
+      }
+
+      const displayName = detail.from_display_name || msg.from_username;
+      const banner: DmNotificationBanner = {
+        id: msg.id,
+        fromUsername: msg.from_username,
+        fromDisplayName: displayName,
+        text: msg.text || "Новое сообщение",
+        timestampMs: msg.timestamp_ms || Date.now(),
+      };
+      setDmBanners((prev) => [...prev.slice(-2), banner]);
+      setTimeout(() => {
+        setDmBanners((prev) => prev.filter((b) => b.id !== banner.id));
+      }, 7500);
+
+      window.dispatchEvent(
+        new CustomEvent("velvetsync:pet-event", {
+          detail: {
+            type: "dm",
+            title: displayName,
+            text: msg.text || "Новое сообщение",
+            fromUsername: msg.from_username,
+          },
+        })
+      );
+    };
+
+    const onWsIncomingCall = (e: Event) => {
+      const detail = (e as CustomEvent<WsIncomingCallDetail>).detail;
+      const call = detail?.call;
+      if (!call?.id || dismissedCallIdsRef.current.has(call.id)) return;
+
+      setIncomingCall((prev) => (prev?.id === call.id ? prev : call));
+      if (!seenCallIdsRef.current.has(call.id)) {
+        seenCallIdsRef.current.add(call.id);
+        window.dispatchEvent(
+          new CustomEvent("velvetsync:pet-event", {
+            detail: {
+              type: "call",
+              title: call.from_display_name || call.from_username,
+              text: "📞 Входящий звонок VelvetSync!",
+              fromUsername: call.from_username,
+            },
+          })
+        );
+      }
+    };
+
+    const onWsCallEnded = (e: Event) => {
+      const detail = (e as CustomEvent<WsCallEndedDetail>).detail;
+      const callId = detail?.call_id;
+      const endedRoomId = detail?.room_id;
+      if (callId) {
+        dismissedCallIdsRef.current.add(callId);
+      }
+      setIncomingCall((prev) => {
+        if (!prev) return null;
+        if (
+          (callId && prev.id === callId) ||
+          (endedRoomId && prev.room_id === endedRoomId)
+        ) {
+          return null;
+        }
+        return prev;
+      });
+    };
+
+    window.addEventListener("velvetsync:ws-dm-received", onWsDmReceived);
+    window.addEventListener("velvetsync:ws-incoming-call", onWsIncomingCall);
+    window.addEventListener("velvetsync:ws-call-ended", onWsCallEnded);
+    return () => {
+      window.removeEventListener("velvetsync:ws-dm-received", onWsDmReceived);
+      window.removeEventListener("velvetsync:ws-incoming-call", onWsIncomingCall);
+      window.removeEventListener("velvetsync:ws-call-ended", onWsCallEnded);
+    };
+  }, [session?.token]);
+
+  // Lightweight fallback poller for notifications (recent DMs + incoming calls) every 15s (survives server restarts)
   useEffect(() => {
     if (!session?.token) {
       seenDmIdsRef.current.clear();
@@ -530,7 +638,7 @@ export const App: React.FC = () => {
     };
 
     void pollNotifications();
-    const timer = setInterval(() => void pollNotifications(), 2500);
+    const timer = setInterval(() => void pollNotifications(), 15000);
     return () => {
       active = false;
       clearInterval(timer);
@@ -898,7 +1006,7 @@ export const App: React.FC = () => {
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0 flex-1">
                 <div className="text-xs font-bold text-white truncate">
-                  💬 {banner.fromUsername}
+                  💬 {banner.fromDisplayName || banner.fromUsername}
                 </div>
                 <p className="text-xs text-zinc-200 leading-snug mt-0.5 line-clamp-2 break-words">
                   {banner.text}

@@ -690,6 +690,8 @@ mod win {
         const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
         const COINIT_MULTITHREADED: u32 = 0x0;
         const WAIT_OBJECT_0: u32 = 0;
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 
         const VT_BLOB: u16 = 65;
         const AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK: u32 = 1;
@@ -950,9 +952,26 @@ mod win {
             fn CoUninitialize();
         }
 
+        #[repr(C)]
+        struct PROCESSENTRY32W {
+            dw_size: u32,
+            cnt_usage: u32,
+            th32_process_id: u32,
+            th32_default_heap_id: usize,
+            th32_module_id: u32,
+            cnt_threads: u32,
+            th32_parent_process_id: u32,
+            pc_pri_class_base: i32,
+            dw_flags: u32,
+            sz_exe_file: [u16; 260],
+        }
+
         #[link(name = "kernel32")]
         extern "system" {
             fn GetCurrentProcessId() -> u32;
+            fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> HANDLE;
+            fn Process32FirstW(h_snapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+            fn Process32NextW(h_snapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
             fn CreateEventW(
                 lp_event_attributes: *mut c_void,
                 b_manual_reset: BOOL,
@@ -964,6 +983,53 @@ mod win {
             fn CloseHandle(h_object: HANDLE) -> BOOL;
             fn LoadLibraryW(lp_lib_file_name: *const u16) -> HMODULE;
             fn GetProcAddress(h_module: HMODULE, lp_proc_name: *const u8) -> *const c_void;
+        }
+
+        pub fn find_own_webview2_pid() -> Option<u32> {
+            unsafe {
+                let current_pid = GetCurrentProcessId();
+                let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+                    return None;
+                }
+
+                let mut entry = PROCESSENTRY32W {
+                    dw_size: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                    cnt_usage: 0,
+                    th32_process_id: 0,
+                    th32_default_heap_id: 0,
+                    th32_module_id: 0,
+                    cnt_threads: 0,
+                    th32_parent_process_id: 0,
+                    pc_pri_class_base: 0,
+                    dw_flags: 0,
+                    sz_exe_file: [0u16; 260],
+                };
+
+                let mut found: Option<u32> = None;
+                if Process32FirstW(snapshot, &mut entry) != 0 {
+                    loop {
+                        if entry.th32_parent_process_id == current_pid {
+                            let nul_pos = entry
+                                .sz_exe_file
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(entry.sz_exe_file.len());
+                            let exe_name = String::from_utf16_lossy(&entry.sz_exe_file[..nul_pos]);
+                            if exe_name.eq_ignore_ascii_case("msedgewebview2.exe") {
+                                found = Some(entry.th32_process_id);
+                                break;
+                            }
+                        }
+                        if Process32NextW(snapshot, &mut entry) == 0 {
+                            break;
+                        }
+                    }
+                }
+
+                CloseHandle(snapshot);
+                found
+            }
         }
 
         unsafe fn com_release(ptr: *mut c_void) {
@@ -1008,11 +1074,15 @@ mod win {
                 }
 
                 let current_pid = GetCurrentProcessId();
+                let own_webview_pid = find_own_webview2_pid();
                 let (target_pid, mode) = match target_window_pid {
-                    Some(pid) if pid != 0 && pid != current_pid => {
+                    Some(pid) if pid != 0 && pid != current_pid && Some(pid) != own_webview_pid => {
                         (pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)
                     }
-                    _ => (current_pid, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE),
+                    _ => (
+                        own_webview_pid.unwrap_or(current_pid),
+                        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                    ),
                 };
 
                 let result = run_com_loopback(activate_fn, target_pid, mode, app, running);
