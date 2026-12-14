@@ -39,6 +39,7 @@ import {
   Sparkles,
   Star,
   Trash2,
+  User,
   Users,
   Volume2,
   Wand2,
@@ -585,6 +586,9 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const { connect } = useRoomSocket();
 
   const [activeTab, setActiveTab] = useState<NavTab>("home");
+  const [settingsSubTab, setSettingsSubTab] = useState<
+    "profile" | "audio" | "appearance"
+  >("profile");
   const [loungeCode, setLoungeCode] = useState(() => generateRoomCode("lounge"));
   const [cinemaCode, setCinemaCode] = useState(() => generateRoomCode("video"));
   const [musicCode, setMusicCode] = useState(() => generateRoomCode("music"));
@@ -1359,7 +1363,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
     { id: "game", label: "Мини-игры", icon: <Gamepad2 className="w-4 h-4" /> },
     {
       id: "settings",
-      label: "Профиль и Сервер",
+      label: "Настройки",
       icon: <Settings className="w-4 h-4" />,
     },
   ];
@@ -1587,27 +1591,27 @@ export const MainMenu: React.FC<MainMenuProps> = ({
         {activeTab === "home" && (
           <div
             key="home"
-            className="space-y-6 animate-fade-slide-up max-w-5xl mx-auto"
+            className="flex flex-col gap-5 animate-fade-slide-up max-w-5xl mx-auto"
           >
             {/* Hero Greeting */}
-            <div className="relative overflow-hidden rounded-3xl p-6 sm:p-7 glass-card liquid-sheen">
+            <div className="relative overflow-hidden rounded-3xl px-6 py-5 glass-card liquid-sheen">
               <div className="relative z-10 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium accent-pill mb-2.5">
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium accent-pill mb-2">
                     <Sparkles className="w-3 h-3" />
-                    <span>VelvetSync v1.4.1 · VK Cloud Edition</span>
+                    <span>VelvetSync v1.5.0</span>
                   </div>
                   <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight flex items-center gap-2.5 flex-wrap">
                     <span>Привет, {session.user.display_name}!</span>
                     {isPrivileged && (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-400/18 border border-amber-400/45 text-amber-300 shadow-sm">
-                        👑 ADMIN
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-400/18 border border-amber-400/40 text-amber-300">
+                        <Crown className="w-3 h-3" />
+                        <span>ADMIN</span>
                       </span>
                     )}
                   </h1>
                   <p className="text-xs sm:text-sm text-zinc-400 mt-1">
-                    Запустите общую комнату в стиле Discord, кинозал, музыку или
-                    позовите друзей в 1 клик.
+                    Кино, музыка, голос и Full HD экран с друзьями в одном месте.
                   </p>
                 </div>
 
@@ -1616,10 +1620,10 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     <button
                       type="button"
                       onClick={() => setAdminOpen(true)}
-                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-bold bg-gradient-to-r from-amber-400 to-orange-500 text-black shadow-lg shadow-amber-500/25 hover:brightness-110 active:scale-[0.97] transition-all"
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-2xl text-xs font-bold bg-gradient-to-r from-amber-400 to-orange-500 text-black shadow-lg shadow-amber-500/25 hover:brightness-110 active:scale-[0.97] transition-all"
                     >
                       <Crown className="w-4 h-4" />
-                      <span>👑 Админ-панель</span>
+                      <span>Админ-панель</span>
                     </button>
                   )}
 
@@ -1751,7 +1755,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               </div>
             )}
 
-            {/* Prominent All-in-One Discord-style Room Card */}
+            {/* Prominent All-in-One Room Card */}
             <button
               type="button"
               disabled={connecting || serverBusy}
@@ -1762,25 +1766,18 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   createIsPublic
                 )
               }
-              className="w-full group glass-card-interactive glow-border rounded-3xl p-6 text-left relative overflow-hidden flex flex-col sm:flex-row sm:items-center justify-between gap-5"
+              className="w-full group glass-card-interactive glow-border rounded-3xl p-5 sm:p-6 text-left relative overflow-hidden flex flex-col sm:flex-row sm:items-center justify-between gap-5"
             >
-              <div className="flex items-start sm:items-center gap-4 relative z-10">
-                <div className="w-14 h-14 rounded-2xl velvet-gradient flex items-center justify-center shadow-lg shrink-0">
-                  <Layers className="w-7 h-7" />
+              <div className="flex items-center gap-4 relative z-10">
+                <div className="w-13 h-13 rounded-2xl velvet-gradient flex items-center justify-center shadow-lg shrink-0">
+                  <Layers className="w-6 h-6" />
                 </div>
                 <div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-lg font-bold text-white">
-                      Общая комната (Всё в одном)
-                    </span>
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider accent-pill">
-                      NEW · Discord-режим
-                    </span>
+                  <div className="text-lg font-bold text-white">
+                    Общая комната
                   </div>
-                  <p className="text-xs sm:text-sm text-zinc-300 mt-1 max-w-2xl leading-relaxed">
-                    Как в Discord: голос, демонстрация экрана, музыкальный
-                    плейлист и видео в одной комнате — музыка продолжает играть
-                    фоном во время просмотра экрана!
+                  <p className="text-xs sm:text-sm text-zinc-400 mt-0.5">
+                    Голос, Full HD экран, кино и фоновая музыка в одном пространстве
                   </p>
                 </div>
               </div>
@@ -1795,7 +1792,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             </button>
 
             {/* 3 Interactive Action Cards */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
               {/* Create Cinema */}
               <button
                 type="button"
@@ -1807,28 +1804,23 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     createIsPublic
                   )
                 }
-                className="group glass-card-interactive rounded-3xl p-5 text-left flex flex-col justify-between min-h-[168px] relative overflow-hidden"
+                className="group glass-card-interactive rounded-3xl p-5 text-left flex flex-col justify-between min-h-[152px] relative overflow-hidden"
               >
                 <div
                   className="absolute inset-0 bg-cover bg-center opacity-20 group-hover:opacity-30 group-hover:scale-105 transition-all duration-500"
                   style={{ backgroundImage: `url(${cinemaBgUrl})` }}
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-[#14161B] via-[#14161B]/75 to-transparent" />
-                <div className="relative z-10 flex items-center justify-between">
-                  <div className="w-11 h-11 rounded-2xl velvet-gradient flex items-center justify-center shadow-md">
-                    <Film className="w-5 h-5" />
-                  </div>
-                  <span className="px-2 py-0.5 rounded-lg text-[10px] font-medium bg-black/50 border border-white/10 text-zinc-300">
-                    {createIsPublic ? "🌐 Открытая" : "🔒 Закрытая"}
-                  </span>
+                <div className="relative z-10 w-10 h-10 rounded-2xl velvet-gradient flex items-center justify-center shadow-md">
+                  <Film className="w-5 h-5" />
                 </div>
-                <div className="relative z-10 mt-6">
+                <div className="relative z-10 mt-5">
                   <div className="text-base font-bold text-white flex items-center justify-between">
-                    <span>Создать Кинозал</span>
+                    <span>Кинозал</span>
                     <ArrowRight className="w-4 h-4 accent-text group-hover:translate-x-1 transition-transform" />
                   </div>
-                  <p className="text-xs text-zinc-400 mt-1">
-                    YouTube API Sync, VK, Zona, LordFilm, HLS и экран
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Фильмы, YouTube и Full HD стрим
                   </p>
                 </div>
               </button>
@@ -1844,28 +1836,23 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     createIsPublic
                   )
                 }
-                className="group glass-card-interactive rounded-3xl p-5 text-left flex flex-col justify-between min-h-[168px] relative overflow-hidden"
+                className="group glass-card-interactive rounded-3xl p-5 text-left flex flex-col justify-between min-h-[152px] relative overflow-hidden"
               >
                 <div
                   className="absolute inset-0 bg-cover bg-center opacity-20 group-hover:opacity-30 group-hover:scale-105 transition-all duration-500"
                   style={{ backgroundImage: `url(${musicBgUrl})` }}
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-[#14161B] via-[#14161B]/75 to-transparent" />
-                <div className="relative z-10 flex items-center justify-between">
-                  <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#F5A623] to-[#FF6B4A] flex items-center justify-center shadow-md text-white">
-                    <Music className="w-5 h-5" />
-                  </div>
-                  <span className="px-2 py-0.5 rounded-lg text-[10px] font-medium bg-black/50 border border-white/10 text-zinc-300">
-                    {createIsPublic ? "🌐 Открытая" : "🔒 Закрытая"}
-                  </span>
+                <div className="relative z-10 w-10 h-10 rounded-2xl bg-gradient-to-br from-[#F5A623] to-[#FF6B4A] flex items-center justify-center shadow-md text-white">
+                  <Music className="w-5 h-5" />
                 </div>
-                <div className="relative z-10 mt-6">
+                <div className="relative z-10 mt-5">
                   <div className="text-base font-bold text-white flex items-center justify-between">
-                    <span>Музыкальная комната</span>
+                    <span>Музыка</span>
                     <ArrowRight className="w-4 h-4 text-[#F5A623] group-hover:translate-x-1 transition-transform" />
                   </div>
-                  <p className="text-xs text-zinc-400 mt-1">
-                    Spotify, VK, YouTube, Яндекс и поиск песен по названию
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Общие плейлисты и поиск треков
                   </p>
                 </div>
               </button>
@@ -1874,20 +1861,20 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               <button
                 type="button"
                 onClick={() => setJoinOpen((v) => !v)}
-                className={`group glass-card-interactive rounded-3xl p-5 text-left flex flex-col justify-between min-h-[168px] relative overflow-hidden ${
+                className={`group glass-card-interactive rounded-3xl p-5 text-left flex flex-col justify-between min-h-[152px] relative overflow-hidden ${
                   joinOpen ? "glow-border" : ""
                 }`}
               >
-                <div className="relative z-10 w-11 h-11 rounded-2xl bg-white/[0.07] border border-white/10 flex items-center justify-center text-zinc-200 group-hover:text-white transition-colors">
+                <div className="relative z-10 w-10 h-10 rounded-2xl bg-white/[0.07] border border-white/10 flex items-center justify-center text-zinc-200 group-hover:text-white transition-colors">
                   <KeyRound className="w-5 h-5" />
                 </div>
-                <div className="relative z-10 mt-6">
+                <div className="relative z-10 mt-5">
                   <div className="text-base font-bold text-white flex items-center justify-between">
                     <span>Войти по коду</span>
                     <ArrowRight className="w-4 h-4 text-zinc-400 group-hover:translate-x-1 transition-transform" />
                   </div>
-                  <p className="text-xs text-zinc-400 mt-1">
-                    Подключиться к закрытой комнате друга по коду
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Подключиться к комнате друга
                   </p>
                 </div>
               </button>
@@ -2450,21 +2437,61 @@ export const MainMenu: React.FC<MainMenuProps> = ({
           </div>
         )}
 
-        {/* TAB 7: PROFILE & SERVER */}
+        {/* TAB 7: SETTINGS (3 clean sub-tabs: Profile / Audio / Appearance) */}
         {activeTab === "settings" && (
           <div
             key="settings"
             className="space-y-6 animate-fade-slide-up max-w-4xl mx-auto"
           >
-            <div>
-              <h2 className="text-xl font-bold text-white">Профиль и Сервер</h2>
-              <p className="text-xs text-zinc-400 mt-0.5">
-                Фото профиля, статус, оформление приложения, оценки фильмов и
-                настройки сервера
-              </p>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h2 className="text-xl font-bold text-white">Настройки</h2>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Профиль, звук и оформление VelvetSync
+                </p>
+              </div>
+
+              {/* 3-Tab Segmented Switcher */}
+              <div className="inline-flex items-center p-1 rounded-2xl bg-[#0B0D12]/80 border border-white/[0.08] gap-1 self-start sm:self-auto">
+                {(
+                  [
+                    {
+                      id: "profile",
+                      label: "Профиль",
+                      icon: <User className="w-3.5 h-3.5" />,
+                    },
+                    {
+                      id: "audio",
+                      label: "Звук",
+                      icon: <Headphones className="w-3.5 h-3.5" />,
+                    },
+                    {
+                      id: "appearance",
+                      label: "Внешний вид",
+                      icon: <Palette className="w-3.5 h-3.5" />,
+                    },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setSettingsSubTab(tab.id)}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all ${
+                      settingsSubTab === tab.id
+                        ? "accent-pill-active"
+                        : "text-zinc-400 hover:text-white"
+                    }`}
+                  >
+                    {tab.icon}
+                    <span>{tab.label}</span>
+                  </button>
+                ))}
+              </div>
             </div>
 
-            {/* User Profile & Photo Upload Card */}
+            {settingsSubTab === "profile" && (
+              <div className="space-y-5 animate-fade-in">
+                {/* User Profile & Photo Upload Card */}
             <div className="glass-card rounded-3xl p-5 space-y-5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="flex items-center gap-4">
@@ -2711,6 +2738,66 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               </div>
             </div>
 
+            {/* Personal Movie Ratings Card */}
+            <div className="glass-card rounded-3xl p-5 space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-[#F5A623]/15 border border-[#F5A623]/30 text-[#F5A623] flex items-center justify-center shrink-0">
+                    <Star className="w-4 h-4 fill-[#F5A623]" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-white">
+                      Мои оценки фильмов
+                    </h3>
+                    <p className="text-[11px] text-zinc-400">
+                      История фильмов и видео, которые вы оценили в комнатах
+                    </p>
+                  </div>
+                </div>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono bg-white/5 text-zinc-400">
+                  {personalRatings.length}
+                </span>
+              </div>
+
+              {personalRatings.length === 0 ? (
+                <div className="rounded-2xl p-5 bg-[#0F1219] border border-white/[0.06] text-center text-xs text-zinc-500">
+                  Вы ещё не оценивали фильмы. Нажмите «⭐ Оценить» в плеере во
+                  время просмотра!
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-64 overflow-y-auto pr-1">
+                  {personalRatings.map((r) => (
+                    <div
+                      key={r.id}
+                      className="rounded-2xl p-3 bg-[#0F1219] border border-white/[0.07] flex flex-col justify-between gap-1.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="text-xs font-semibold text-white line-clamp-2">
+                          {r.title}
+                        </div>
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#F5A623]/15 border border-[#F5A623]/30 text-[11px] font-mono font-bold text-[#F5A623] shrink-0">
+                          <Star className="w-3 h-3 fill-[#F5A623]" />
+                          {r.score}/10
+                        </span>
+                      </div>
+                      {r.comment && (
+                        <p className="text-[11px] text-zinc-400 leading-snug">
+                          «{r.comment}»
+                        </p>
+                      )}
+                      <div className="text-[10px] text-zinc-500 font-mono">
+                        {new Date(r.ratedAt).toLocaleDateString("ru-RU")}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+              </div>
+            )}
+
+            {settingsSubTab === "audio" && (
+              <div className="space-y-5 animate-fade-in">
             {/* Audio Settings: Mic & Speaker Self-Test Card */}
             <div className="glass-card rounded-3xl p-5 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -3025,7 +3112,11 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 </div>
               </div>
             </div>
+              </div>
+            )}
 
+            {settingsSubTab === "appearance" && (
+              <div className="space-y-5 animate-fade-in">
             {/* Liquid Glass & Interface Customization Card */}
             <div className="glass-card rounded-3xl p-5 space-y-5">
               <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -3456,62 +3547,6 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               </div>
             </div>
 
-            {/* Personal Movie Ratings Card */}
-            <div className="glass-card rounded-3xl p-5 space-y-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-9 h-9 rounded-xl bg-[#F5A623]/15 border border-[#F5A623]/30 text-[#F5A623] flex items-center justify-center shrink-0">
-                    <Star className="w-4 h-4 fill-[#F5A623]" />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-bold text-white">
-                      Мои оценки фильмов
-                    </h3>
-                    <p className="text-[11px] text-zinc-400">
-                      История фильмов и видео, которые вы оценили в комнатах
-                    </p>
-                  </div>
-                </div>
-                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono bg-white/5 text-zinc-400">
-                  {personalRatings.length}
-                </span>
-              </div>
-
-              {personalRatings.length === 0 ? (
-                <div className="rounded-2xl p-5 bg-[#0F1219] border border-white/[0.06] text-center text-xs text-zinc-500">
-                  Вы ещё не оценивали фильмы. Нажмите «⭐ Оценить» в плеере во
-                  время просмотра!
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-64 overflow-y-auto pr-1">
-                  {personalRatings.map((r) => (
-                    <div
-                      key={r.id}
-                      className="rounded-2xl p-3 bg-[#0F1219] border border-white/[0.07] flex flex-col justify-between gap-1.5"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="text-xs font-semibold text-white line-clamp-2">
-                          {r.title}
-                        </div>
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#F5A623]/15 border border-[#F5A623]/30 text-[11px] font-mono font-bold text-[#F5A623] shrink-0">
-                          <Star className="w-3 h-3 fill-[#F5A623]" />
-                          {r.score}/10
-                        </span>
-                      </div>
-                      {r.comment && (
-                        <p className="text-[11px] text-zinc-400 leading-snug">
-                          «{r.comment}»
-                        </p>
-                      )}
-                      <div className="text-[10px] text-zinc-500 font-mono">
-                        {new Date(r.ratedAt).toLocaleDateString("ru-RU")}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
             {/* Local Rust Server vs Cloud Hosting Card */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {/* Local Embedded Rust Server */}
@@ -3670,7 +3705,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   <div className="text-sm font-semibold text-white flex items-center gap-2">
                     <span>Обновления приложения</span>
                     <span className="px-2 py-0.5 rounded-lg text-[11px] font-mono bg-[#0F1219] border border-white/[0.08] text-zinc-300">
-                      v{updateInfo?.current_version || "1.2.0"}
+                      v{updateInfo?.current_version || "1.5.0"}
                     </span>
                   </div>
                   <div className="text-xs text-zinc-400 mt-0.5">
@@ -3778,8 +3813,10 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             </div>
             {/* Footer Version */}
             <div className="text-center text-[11px] text-zinc-500 pt-2 pb-4">
-              VelvetSync v1.4.1 · VK Cloud Edition
+              VelvetSync v1.5.0 · VK Cloud Edition
             </div>
+              </div>
+            )}
           </div>
         )}
       </main>

@@ -902,16 +902,20 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     setInvitingBusy(true);
     const callRoomId = makeRoomCode("CALL");
     try {
-      void fetch(`${origin}/api/call/signal`, {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({
-          token: session.token,
-          to_username: selectedFriend.username,
-          action: "ring",
-          room_id: callRoomId,
-        }),
-      }).catch(() => {});
+      try {
+        await fetch(`${origin}/api/call/signal`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            token: session.token,
+            to_username: selectedFriend.username,
+            action: "ring",
+            room_id: callRoomId,
+          }),
+        });
+      } catch {
+        // Proceed even if ring signal fails transiently
+      }
 
       await sendDmPayload(selectedFriend.username, {
         text: "📞 Зову тебя на звонок!",

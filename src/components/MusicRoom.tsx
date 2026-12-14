@@ -142,8 +142,34 @@ function buildProxyUrl(serverWsUrl: string, targetUrl: string): string {
   }
 }
 
+function isAudioTrackForLounge(item: MediaItem | null | undefined): boolean {
+  if (!item) return false;
+  const url = (item.url || "").toLowerCase();
+  const orig = (item.original_url || "").toLowerCase();
+  if (url.includes("/api/audio-stream") || url.startsWith("lazy:")) {
+    return true;
+  }
+  if (
+    orig.includes("spotify") ||
+    orig.includes("music.yandex") ||
+    orig.includes("vk.com/music") ||
+    orig.includes("vk.ru/music") ||
+    orig.includes("soundcloud.com")
+  ) {
+    return true;
+  }
+  if (item.source_type === "embed" || item.source_type === "hls") {
+    return false;
+  }
+  if (/\.(mp3|m4a|ogg|opus|wav|flac|aac)(\?|$)/i.test(url)) {
+    return true;
+  }
+  return false;
+}
+
 export const MusicRoom: React.FC = () => {
   const media = useRoomStore((s) => s.media);
+  const roomMode = useRoomStore((s) => s.roomMode);
   const reactions = useRoomStore((s) => s.reactions);
   const serverUrl = useRoomStore((s) => s.serverUrl);
   const clockOffsetMs = useRoomStore((s) => s.clockOffsetMs);
@@ -235,6 +261,8 @@ export const MusicRoom: React.FC = () => {
   const item = media.current;
   const queue = media.queue;
   const queueIndex = media.queue_index;
+  const skipPlaybackInLounge =
+    roomMode === "lounge" && Boolean(item) && !isAudioTrackForLounge(item);
 
   const tryPlayAudio = (audio: HTMLAudioElement) => {
     audio
@@ -273,7 +301,7 @@ export const MusicRoom: React.FC = () => {
   // Route IP-bound / platform URLs directly through VK Cloud streamer (with SSD cache) so ALL participants hear music fast
   useEffect(() => {
     setAudioBlocked(false);
-    if (!item?.url) {
+    if (!item?.url || skipPlaybackInLounge) {
       setResolvedDirectUrl("");
       setResolvingStream(false);
       return;
@@ -308,7 +336,15 @@ export const MusicRoom: React.FC = () => {
 
     setResolvedDirectUrl(item.url);
     setResolvingStream(false);
-  }, [item?.id, item?.url, item?.title, item?.artist, item?.original_url, serverUrl]);
+  }, [
+    item?.id,
+    item?.url,
+    item?.title,
+    item?.artist,
+    item?.original_url,
+    serverUrl,
+    skipPlaybackInLounge,
+  ]);
 
   const effectiveUrl = useMemo(() => {
     if (!resolvedDirectUrl || !item) return "";
@@ -322,15 +358,18 @@ export const MusicRoom: React.FC = () => {
   // Load audio source (supports direct chunked MP3 + HLS) with 9-second cloud-fallback watchdog
   useEffect(() => {
     const audio = audioRef.current;
-    if (!audio || !effectiveUrl || !item) {
+    if (!audio || !effectiveUrl || !item || skipPlaybackInLounge) {
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
-      if (audio && !effectiveUrl) {
+      if (audio && (!effectiveUrl || skipPlaybackInLounge)) {
         lastLoadedSrcRef.current = "";
         audio.pause();
-        audio.removeAttribute("src");
+        if (audio.getAttribute("src")) {
+          audio.removeAttribute("src");
+          audio.load();
+        }
       }
       setBufferingTrack(false);
       return;
@@ -474,7 +513,7 @@ export const MusicRoom: React.FC = () => {
         hlsRef.current = null;
       }
     };
-  }, [effectiveUrl, item?.id, item?.source_type, serverUrl]);
+  }, [effectiveUrl, item?.id, item?.source_type, serverUrl, skipPlaybackInLounge]);
 
   // Apply volume, deafen, and speaker sinkId
   useEffect(() => {
@@ -492,7 +531,7 @@ export const MusicRoom: React.FC = () => {
   // Sync playback state on server sync events
   useEffect(() => {
     const audio = audioRef.current;
-    if (!audio || !item || !effectiveUrl) return;
+    if (!audio || !item || !effectiveUrl || skipPlaybackInLounge) return;
 
     suppressSyncUntilRef.current = Date.now() + 350;
     const expected = computeExpectedPosition(media, clockOffsetMs);
@@ -516,7 +555,7 @@ export const MusicRoom: React.FC = () => {
     } else if (!media.is_playing && !audio.paused) {
       audio.pause();
     }
-  }, [lastSyncEventId, media, clockOffsetMs, item, effectiveUrl]);
+  }, [lastSyncEventId, media, clockOffsetMs, item, effectiveUrl, skipPlaybackInLounge]);
 
   // Real-time HTML5 Canvas Audio Visualizer (Warm Coral -> Amber gradient)
   useEffect(() => {

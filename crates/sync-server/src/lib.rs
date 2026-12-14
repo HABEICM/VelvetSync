@@ -1046,7 +1046,7 @@ async fn handle_client_message(
 
             let peer_info = PeerInfo {
                 peer_id: peer_id.to_string(),
-                nickname: clean_nick,
+                nickname: clean_nick.clone(),
                 avatar_color,
                 avatar_url: clean_avatar_url,
                 status_text: clean_status_text,
@@ -1105,7 +1105,51 @@ async fn handle_client_message(
             });
 
             room.broadcast(&ServerMessage::PeerJoined { peer: peer_info }, Some(peer_id));
-            *current_room_id = Some(clean_room);
+            *current_room_id = Some(clean_room.clone());
+            drop(rooms);
+
+            if clean_room.to_ascii_uppercase().starts_with("CALL-") {
+                let mut target_keys: Vec<String> = Vec::new();
+                let nick_lower = clean_nick.to_ascii_lowercase();
+                if !nick_lower.is_empty() {
+                    target_keys.push(nick_lower);
+                }
+                {
+                    let auth = state.auth.read().await;
+                    for (key, stored) in &auth.users {
+                        if stored.user.username.eq_ignore_ascii_case(&clean_nick)
+                            || stored.user.display_name.eq_ignore_ascii_case(&clean_nick)
+                        {
+                            if !target_keys.iter().any(|k| k == key) {
+                                target_keys.push(key.clone());
+                            }
+                        }
+                    }
+                }
+
+                if !target_keys.is_empty() {
+                    {
+                        let mut calls = state.incoming_calls.write().await;
+                        for key in &target_keys {
+                            if let Some(list) = calls.get_mut(key) {
+                                list.retain(|c| !c.room_id.eq_ignore_ascii_case(&clean_room));
+                                if list.is_empty() {
+                                    calls.remove(key);
+                                }
+                            }
+                        }
+                    }
+
+                    let event = serde_json::json!({
+                        "type": "call_ended",
+                        "room_id": clean_room,
+                        "action": "joined",
+                    });
+                    for key in &target_keys {
+                        push_user_event(state, key, event.clone()).await;
+                    }
+                }
+            }
         }
         ClientMessage::CloseRoom => {
             let Some(room_id) = current_room_id.clone() else {
@@ -2896,7 +2940,8 @@ async fn call_signal_handler(
         return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
     };
 
-    let (current_key, from_username, from_display_name, from_avatar_color) = {
+    let raw_target = payload.to_username.trim();
+    let (current_key, from_username, from_display_name, from_avatar_color, target_key) = {
         let auth = state.auth.read().await;
         let Some(key) = resolve_authenticated_user(&auth, &token)
             .or_else(|| verify_signed_token(&token))
@@ -2904,19 +2949,33 @@ async fn call_signal_handler(
             return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
         };
         let key = key.to_ascii_lowercase();
-        if let Some(stored) = auth.users.get(&key) {
+        let (from_u, from_d, from_c) = if let Some(stored) = auth.users.get(&key) {
             (
-                key,
                 stored.user.username.clone(),
                 stored.user.display_name.clone(),
                 stored.user.avatar_color.clone(),
             )
         } else {
-            (key.clone(), key.clone(), key, "#f43f5e".to_string())
-        }
+            (key.clone(), key.clone(), "#f43f5e".to_string())
+        };
+
+        let target_lower = raw_target.to_ascii_lowercase();
+        let resolved_target = if target_lower.is_empty() {
+            String::new()
+        } else if auth.users.contains_key(&target_lower) {
+            target_lower
+        } else if let Some((k, _)) = auth.users.iter().find(|(_, stored)| {
+            stored.user.username.eq_ignore_ascii_case(raw_target)
+                || stored.user.display_name.eq_ignore_ascii_case(raw_target)
+        }) {
+            k.clone()
+        } else {
+            target_lower
+        };
+
+        (key, from_u, from_d, from_c, resolved_target)
     };
 
-    let target_key = payload.to_username.trim().to_ascii_lowercase();
     let action = payload.action.trim().to_ascii_lowercase();
     let clean_room_id = payload.room_id.trim().to_string();
     let now = now_ms();
@@ -2973,7 +3032,7 @@ async fn call_signal_handler(
                 list.retain(|c| {
                     let match_user =
                         !target_key.is_empty() && c.from_username.eq_ignore_ascii_case(&target_key);
-                    let match_room = !clean_room_id.is_empty() && c.room_id == clean_room_id;
+                    let match_room = !clean_room_id.is_empty() && c.room_id.eq_ignore_ascii_case(&clean_room_id);
                     if match_user || match_room {
                         if ended_call_id.is_none() {
                             ended_call_id = Some(c.id.clone());
@@ -2991,7 +3050,7 @@ async fn call_signal_handler(
                 if let Some(list) = calls.get_mut(&target_key) {
                     list.retain(|c| {
                         let match_user = c.from_username.eq_ignore_ascii_case(&current_key);
-                        let match_room = !clean_room_id.is_empty() && c.room_id == clean_room_id;
+                        let match_room = !clean_room_id.is_empty() && c.room_id.eq_ignore_ascii_case(&clean_room_id);
                         if match_user || match_room {
                             if ended_call_id.is_none() {
                                 ended_call_id = Some(c.id.clone());
@@ -5259,5 +5318,137 @@ mod unit_tests {
         let parsed: DirectMessageItem =
             serde_json::from_str(legacy_json).expect("legacy DM JSON should deserialize");
         assert!(parsed.hidden_for.is_empty());
+    }
+
+    #[tokio::test]
+    async fn joining_call_room_clears_incoming_call_and_pushes_call_ended() {
+        let server = start_embedded_server(0)
+            .await
+            .expect("embedded server should start");
+        let base_url = format!("http://127.0.0.1:{}", server.port);
+        let client = reqwest::Client::new();
+
+        let suffix = &Uuid::new_v4().to_string()[..8];
+        let alice_u = format!("alice_{suffix}");
+        let bob_u = format!("bob_{suffix}");
+        let bob_display = format!("Bobby Star {suffix}");
+
+        let alice_auth: AuthResponse = client
+            .post(format!("{base_url}/api/auth/register"))
+            .json(&serde_json::json!({
+                "username": alice_u,
+                "password": "password123",
+                "display_name": "Alice Wonder"
+            }))
+            .send()
+            .await
+            .expect("register alice")
+            .json()
+            .await
+            .expect("parse alice auth");
+
+        let bob_auth: AuthResponse = client
+            .post(format!("{base_url}/api/auth/register"))
+            .json(&serde_json::json!({
+                "username": bob_u,
+                "password": "password123",
+                "display_name": bob_display
+            }))
+            .send()
+            .await
+            .expect("register bob")
+            .json()
+            .await
+            .expect("parse bob auth");
+
+        // Bob connects to /ws/user
+        let user_ws_url = format!(
+            "ws://127.0.0.1:{}/ws/user?token={}",
+            server.port, bob_auth.token
+        );
+        let (mut bob_user_ws, _) = tokio_tungstenite::connect_async(&user_ws_url)
+            .await
+            .expect("bob user ws should connect");
+        // Consume initial connected event
+        let connected_frame = bob_user_ws
+            .next()
+            .await
+            .expect("connected frame")
+            .expect("ws ok");
+        let connected_json: serde_json::Value =
+            serde_json::from_str(&connected_frame.to_text().unwrap()).unwrap();
+        assert_eq!(connected_json["type"], "connected");
+
+        // Alice rings Bob by his display_name (different from username!)
+        let ring_res = client
+            .post(format!("{base_url}/api/call/signal"))
+            .json(&serde_json::json!({
+                "token": alice_auth.token,
+                "to_username": bob_display,
+                "action": "ring",
+                "room_id": "CALL-9988"
+            }))
+            .send()
+            .await
+            .expect("ring request");
+        assert_eq!(ring_res.status(), StatusCode::OK);
+
+        // Bob immediately receives incoming_call over /ws/user
+        let ring_frame = bob_user_ws
+            .next()
+            .await
+            .expect("incoming_call frame")
+            .expect("ws ok");
+        let ring_json: serde_json::Value =
+            serde_json::from_str(&ring_frame.to_text().unwrap()).unwrap();
+        assert_eq!(ring_json["type"], "incoming_call");
+        assert_eq!(ring_json["call"]["room_id"], "CALL-9988");
+
+        // Bob joins CALL-9988 via room WebSocket using his display_name as nickname
+        let room_ws_url = format!("ws://127.0.0.1:{}/ws", server.port);
+        let (mut bob_room_ws, _) = tokio_tungstenite::connect_async(&room_ws_url)
+            .await
+            .expect("bob room ws should connect");
+        let join_msg = ClientMessage::JoinRoom {
+            room_id: "CALL-9988".to_string(),
+            nickname: bob_display.clone(),
+            avatar_color: "#f43f5e".to_string(),
+            avatar_url: None,
+            status_text: None,
+            mode: RoomMode::Lounge,
+            is_public: false,
+        };
+        bob_room_ws
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&join_msg).unwrap(),
+            ))
+            .await
+            .expect("send JoinRoom");
+
+        // Bob immediately receives call_ended(action: "joined") on /ws/user
+        let ended_frame = bob_user_ws
+            .next()
+            .await
+            .expect("call_ended frame")
+            .expect("ws ok");
+        let ended_json: serde_json::Value =
+            serde_json::from_str(&ended_frame.to_text().unwrap()).unwrap();
+        assert_eq!(ended_json["type"], "call_ended");
+        assert_eq!(ended_json["room_id"], "CALL-9988");
+        assert_eq!(ended_json["action"], "joined");
+
+        // And /api/notifications no longer has any active incoming calls for Bob
+        let notif_res = client
+            .get(format!("{base_url}/api/notifications"))
+            .header("Authorization", format!("Bearer {}", bob_auth.token))
+            .send()
+            .await
+            .expect("notifications request");
+        assert_eq!(notif_res.status(), StatusCode::OK);
+        let body: NotificationsResponse = notif_res.json().await.expect("parse notifications");
+        assert!(
+            body.incoming_calls.is_empty(),
+            "incoming_calls should be cleared after joining CALL-9988"
+        );
     }
 }

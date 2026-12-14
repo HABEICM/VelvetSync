@@ -40,39 +40,39 @@ const PRESETS: Array<{
   includeAudio: boolean;
 }> = [
   {
-    id: "ultra60",
-    emoji: "🚀",
-    title: "Ультра-плавный 60 FPS",
-    subtitle: "720p · 60fps · Анти-эхо",
-    width: 1280,
-    height: 720,
-    fps: 60,
-    maxBitrateKbps: 6500,
-    quality: 70,
+    id: "cinema60",
+    emoji: "🎬",
+    title: "Кино Full HD",
+    subtitle: "1080p · 30fps · Q86",
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    maxBitrateKbps: 8500,
+    quality: 86,
     includeAudio: true,
   },
   {
-    id: "cinema60",
-    emoji: "🎬",
-    title: "Кино HD",
-    subtitle: "1080p · 60fps · Анти-эхо",
+    id: "ultra60",
+    emoji: "🚀",
+    title: "Ультра 60 FPS",
+    subtitle: "1080p · 60fps · Q82",
     width: 1920,
     height: 1080,
     fps: 60,
-    maxBitrateKbps: 8500,
-    quality: 76,
+    maxBitrateKbps: 10000,
+    quality: 82,
     includeAudio: true,
   },
   {
     id: "text",
     emoji: "🖥️",
     title: "Чёткий текст",
-    subtitle: "1080p · 15fps",
+    subtitle: "1080p · 15fps · Q90",
     width: 1920,
     height: 1080,
     fps: 15,
     maxBitrateKbps: 6000,
-    quality: 84,
+    quality: 90,
     includeAudio: false,
   },
 ];
@@ -92,9 +92,9 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
   const [presetId, setPresetId] = useState<PresetId>("cinema60");
   const [width, setWidth] = useState(1920);
   const [height, setHeight] = useState(1080);
-  const [fps, setFps] = useState(60);
+  const [fps, setFps] = useState(30);
   const [maxBitrateKbps, setMaxBitrateKbps] = useState(8500);
-  const [quality, setQuality] = useState(76);
+  const [quality, setQuality] = useState(84);
   const [includeAudio, setIncludeAudio] = useState(true);
   const [starting, setStarting] = useState(false);
 
@@ -198,7 +198,7 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
     }
   };
 
-  const qualityPct = `${Math.round(((quality - 55) / (85 - 55)) * 100)}%`;
+  const qualityPct = `${Math.round(((quality - 60) / (92 - 60)) * 100)}%`;
 
   return (
     <div
@@ -406,17 +406,17 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
               </div>
               <input
                 type="range"
-                min={55}
-                max={85}
+                min={60}
+                max={92}
                 value={quality}
                 onChange={(e) => setQuality(Number(e.target.value))}
                 style={{ "--slider-pct": qualityPct } as React.CSSProperties}
                 className="velvet-slider w-full"
               />
               <div className="flex items-center justify-between text-[10px] text-zinc-400">
-                <span>55% · Быстрее</span>
+                <span>60% · Быстрее</span>
                 <span>{width}×{height} · {fps} FPS</span>
-                <span>85% · Чётче</span>
+                <span>92% · Чётче</span>
               </div>
               <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/[0.07]">
                 <span className="text-[11px] font-medium text-zinc-300">

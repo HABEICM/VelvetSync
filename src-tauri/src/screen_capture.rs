@@ -440,14 +440,31 @@ mod win {
     ) -> (u32, u32) {
         let src_w_usize = src_w as usize;
         let src_h_usize = src_h as usize;
+        if src_w_usize == 0 || src_h_usize == 0 {
+            rgb.clear();
+            return (0, 0);
+        }
 
-        if src_w <= max_width {
-            let needed = src_w_usize * src_h_usize * 3;
+        let dst_w = if src_w <= max_width {
+            src_w
+        } else {
+            max_width.max(1)
+        };
+        let dst_h = if dst_w == src_w {
+            src_h
+        } else {
+            ((src_h as u64 * dst_w as u64) / src_w as u64).max(1) as u32
+        };
+
+        // Fast path: 1:1 resolution — copy BGRA -> RGB directly without interpolation math
+        if src_w == dst_w && src_h == dst_h {
+            let pixel_count = src_w_usize * src_h_usize;
+            let needed = pixel_count * 3;
             rgb.clear();
             if rgb.capacity() < needed {
                 rgb.reserve(needed - rgb.capacity());
             }
-            for px in bgra.chunks_exact(4) {
+            for px in bgra.chunks_exact(4).take(pixel_count) {
                 rgb.push(px[2]); // R
                 rgb.push(px[1]); // G
                 rgb.push(px[0]); // B
@@ -455,63 +472,91 @@ mod win {
             return (src_w, src_h);
         }
 
-        let dst_w = max_width.max(1);
-        let dst_h = ((src_h as u64 * dst_w as u64) / src_w as u64).max(1) as u32;
         let dst_w_usize = dst_w as usize;
         let dst_h_usize = dst_h as usize;
-
         let needed = dst_w_usize * dst_h_usize * 3;
         if rgb.len() != needed {
             rgb.resize(needed, 0);
         }
-        let x_ratio = (src_w as f32) / (dst_w as f32);
-        let y_ratio = (src_h as f32) / (dst_h as f32);
 
+        // Fast fixed-point (8-bit fractional, 16-bit combined weight) 2x2 bilinear interpolation.
+        // Precompute horizontal sampling table once per frame to keep the inner loop branchless
+        // and free of divisions or floating-point arithmetic.
+        let src_w_i64 = src_w as i64;
+        let src_h_i64 = src_h as i64;
+        let dst_w_i64 = dst_w as i64;
+        let dst_h_i64 = dst_h as i64;
+        let max_x_fp = (src_w_i64 - 1) << 8;
+        let max_y_fp = (src_h_i64 - 1) << 8;
+        let x_den = 2 * dst_w_i64;
+        let y_den = 2 * dst_h_i64;
+
+        let mut x_table: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(dst_w_usize);
+        for dx in 0..dst_w_usize {
+            let mut sx_fp = (((2 * dx as i64 + 1) * src_w_i64) << 8) / x_den - 128;
+            if sx_fp < 0 {
+                sx_fp = 0;
+            } else if sx_fp > max_x_fp {
+                sx_fp = max_x_fp;
+            }
+            let sx0 = (sx_fp >> 8) as usize;
+            let sx1 = (sx0 + 1).min(src_w_usize - 1);
+            let wx = (sx_fp & 0xFF) as u32;
+            let inv_wx = 256 - wx;
+            x_table.push((sx0 * 4, sx1 * 4, wx, inv_wx));
+        }
+
+        let row_stride = src_w_usize * 4;
         for dy in 0..dst_h_usize {
-            let sy_f = (dy as f32 + 0.5) * y_ratio - 0.5;
-            let sy0 = (sy_f.floor().max(0.0) as usize).min(src_h_usize - 1);
+            let mut sy_fp = (((2 * dy as i64 + 1) * src_h_i64) << 8) / y_den - 128;
+            if sy_fp < 0 {
+                sy_fp = 0;
+            } else if sy_fp > max_y_fp {
+                sy_fp = max_y_fp;
+            }
+            let sy0 = (sy_fp >> 8) as usize;
             let sy1 = (sy0 + 1).min(src_h_usize - 1);
-            let wy = (sy_f - sy0 as f32).clamp(0.0, 1.0);
-            let inv_wy = 1.0 - wy;
+            let wy = (sy_fp & 0xFF) as u32;
+            let inv_wy = 256 - wy;
 
-            let row0 = sy0 * src_w_usize * 4;
-            let row1 = sy1 * src_w_usize * 4;
+            let row0 = sy0 * row_stride;
+            let row1 = sy1 * row_stride;
             let dst_row = dy * dst_w_usize * 3;
 
-            for dx in 0..dst_w_usize {
-                let sx_f = (dx as f32 + 0.5) * x_ratio - 0.5;
-                let sx0 = (sx_f.floor().max(0.0) as usize).min(src_w_usize - 1);
-                let sx1 = (sx0 + 1).min(src_w_usize - 1);
-                let wx = (sx_f - sx0 as f32).clamp(0.0, 1.0);
-                let inv_wx = 1.0 - wx;
-
-                let p00 = row0 + sx0 * 4;
-                let p10 = row0 + sx1 * 4;
-                let p01 = row1 + sx0 * 4;
-                let p11 = row1 + sx1 * 4;
+            for (dx, &(sx0_off, sx1_off, wx, inv_wx)) in x_table.iter().enumerate() {
+                let p00 = row0 + sx0_off;
+                let p10 = row0 + sx1_off;
+                let p01 = row1 + sx0_off;
+                let p11 = row1 + sx1_off;
 
                 let w00 = inv_wx * inv_wy;
                 let w10 = wx * inv_wy;
                 let w01 = inv_wx * wy;
                 let w11 = wx * wy;
 
-                let r = bgra[p00 + 2] as f32 * w00
-                    + bgra[p10 + 2] as f32 * w10
-                    + bgra[p01 + 2] as f32 * w01
-                    + bgra[p11 + 2] as f32 * w11;
-                let g = bgra[p00 + 1] as f32 * w00
-                    + bgra[p10 + 1] as f32 * w10
-                    + bgra[p01 + 1] as f32 * w01
-                    + bgra[p11 + 1] as f32 * w11;
-                let b = bgra[p00] as f32 * w00
-                    + bgra[p10] as f32 * w10
-                    + bgra[p01] as f32 * w01
-                    + bgra[p11] as f32 * w11;
+                let r = (bgra[p00 + 2] as u32 * w00
+                    + bgra[p10 + 2] as u32 * w10
+                    + bgra[p01 + 2] as u32 * w01
+                    + bgra[p11 + 2] as u32 * w11
+                    + 32_768)
+                    >> 16;
+                let g = (bgra[p00 + 1] as u32 * w00
+                    + bgra[p10 + 1] as u32 * w10
+                    + bgra[p01 + 1] as u32 * w01
+                    + bgra[p11 + 1] as u32 * w11
+                    + 32_768)
+                    >> 16;
+                let b = (bgra[p00] as u32 * w00
+                    + bgra[p10] as u32 * w10
+                    + bgra[p01] as u32 * w01
+                    + bgra[p11] as u32 * w11
+                    + 32_768)
+                    >> 16;
 
                 let di = dst_row + dx * 3;
-                rgb[di] = r.round().clamp(0.0, 255.0) as u8;
-                rgb[di + 1] = g.round().clamp(0.0, 255.0) as u8;
-                rgb[di + 2] = b.round().clamp(0.0, 255.0) as u8;
+                rgb[di] = r as u8;
+                rgb[di + 1] = g as u8;
+                rgb[di + 2] = b as u8;
             }
         }
 
@@ -1581,8 +1626,8 @@ mod win {
         include_audio: bool,
     ) -> Result<(), String> {
         let clamped_fps = fps.clamp(5, 60);
-        let clamped_quality = quality.clamp(40, 92);
-        let clamped_width = max_width.clamp(320, 3840);
+        let clamped_quality = quality.clamp(50, 92);
+        let clamped_width = max_width.clamp(320, 1920);
 
         enum Target {
             Monitor(usize),
@@ -1710,6 +1755,28 @@ mod win {
                 res.is_ok(),
                 "WASAPI Process Loopback activation + IAudioClient::Initialize must succeed (S_OK): {res:?}"
             );
+        }
+
+        #[test]
+        fn test_downscale_bgra_to_rgb_direct_copy_and_bilinear() {
+            // 2x2 BGRA image:
+            // (0,0)=R200,G100,B0   (1,0)=R0,G100,B200
+            // (0,1)=R0,G200,B100   (1,1)=R200,G0,B100
+            let bgra: Vec<u8> = vec![
+                0, 100, 200, 255,   200, 100, 0, 255,
+                100, 200, 0, 255,   100, 0, 200, 255,
+            ];
+            let mut rgb = Vec::new();
+
+            // 1:1 fast path (src_w <= max_width)
+            let (w1, h1) = downscale_bgra_to_rgb_into(&bgra, 2, 2, 2, &mut rgb);
+            assert_eq!((w1, h1), (2, 2));
+            assert_eq!(rgb, vec![200, 100, 0, 0, 100, 200, 0, 200, 100, 200, 0, 100]);
+
+            // 2x2 -> 1x1 integer bilinear average: R=100, G=100, B=100
+            let (w2, h2) = downscale_bgra_to_rgb_into(&bgra, 2, 2, 1, &mut rgb);
+            assert_eq!((w2, h2), (1, 1));
+            assert_eq!(rgb, vec![100, 100, 100]);
         }
     }
 }

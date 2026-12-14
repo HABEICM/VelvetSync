@@ -14,7 +14,6 @@ import {
   Music,
   PanelRightClose,
   PanelRightOpen,
-  Radio,
   Send,
   Trash2,
   Tv,
@@ -355,6 +354,36 @@ export const App: React.FC = () => {
     }
   }, [connected, roomId, webrtc.voiceActive, webrtc.startVoice]);
 
+  // Immediately dismiss & accept incoming call overlay once user enters the call room (or any CALL-* room)
+  useEffect(() => {
+    if (!connected || !roomId || !incomingCall) return;
+    const matchesRoom =
+      incomingCall.room_id.toLowerCase() === roomId.toLowerCase() ||
+      roomId.toUpperCase().startsWith("CALL-");
+    if (!matchesRoom) return;
+
+    dismissedCallIdsRef.current.add(incomingCall.id);
+    setIncomingCall(null);
+
+    const currentSess = sessionRef.current;
+    if (!currentSess?.token) return;
+    const targetWs = serverUrl || lastServerUrl || DEFAULT_CLOUD_SERVER_URL;
+    const origin = wsToHttpOrigin(targetWs);
+    void fetch(`${origin}/api/call/signal`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${currentSess.token}`,
+      },
+      body: JSON.stringify({
+        token: currentSess.token,
+        to_username: incomingCall.from_username,
+        action: "accept",
+        room_id: incomingCall.room_id,
+      }),
+    }).catch(() => {});
+  }, [connected, roomId, incomingCall, serverUrl, lastServerUrl]);
+
   // Reset unread DM counter when opening Friends/Chats overlay
   useEffect(() => {
     if (roomOverlay === "friends") {
@@ -449,6 +478,14 @@ export const App: React.FC = () => {
       const detail = (e as CustomEvent<WsIncomingCallDetail>).detail;
       const call = detail?.call;
       if (!call?.id || dismissedCallIdsRef.current.has(call.id)) return;
+      const roomState = useRoomStore.getState();
+      if (
+        roomState.connected &&
+        roomState.roomId.toLowerCase() === call.room_id.toLowerCase()
+      ) {
+        dismissedCallIdsRef.current.add(call.id);
+        return;
+      }
 
       setIncomingCall((prev) => (prev?.id === call.id ? prev : call));
       if (!seenCallIdsRef.current.has(call.id)) {
@@ -627,9 +664,18 @@ export const App: React.FC = () => {
         const calls = Array.isArray(data.incoming_calls)
           ? data.incoming_calls
           : [];
+        const roomState = useRoomStore.getState();
         const activeCall =
-          calls.find((c) => c && c.id && !dismissedCallIdsRef.current.has(c.id)) ??
-          null;
+          calls.find(
+            (c) =>
+              c &&
+              c.id &&
+              !dismissedCallIdsRef.current.has(c.id) &&
+              !(
+                roomState.connected &&
+                roomState.roomId.toLowerCase() === (c.room_id || "").toLowerCase()
+              )
+          ) ?? null;
 
         if (activeCall) {
           setIncomingCall((prev) =>
@@ -1208,13 +1254,6 @@ export const App: React.FC = () => {
   }
 
   // 3. Active Room View
-  let serverHost = serverUrl;
-  try {
-    serverHost = new URL(serverUrl.replace(/^ws/i, "http")).host;
-  } catch {
-    // keep raw
-  }
-
   const canDeleteRoom =
     (selfPeerId !== null && selfPeerId === hostPeerId) || peers.length <= 1;
 
@@ -1328,27 +1367,24 @@ export const App: React.FC = () => {
       >
       {/* Top Header Bar */}
       <header
-        className={`relative z-30 shrink-0 glass-panel flex items-center justify-between gap-3 transition-all duration-200 ${
-          theaterMode ? "rounded-xl px-3 py-1.5" : "rounded-2xl px-4 py-2.5"
+        className={`relative z-30 shrink-0 glass-panel flex items-center justify-between gap-2 transition-all duration-200 ${
+          theaterMode ? "rounded-xl px-3 py-1.5" : "rounded-2xl px-3.5 py-2"
         }`}
       >
-        <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
-          <div className="w-8 h-8 rounded-xl overflow-hidden bg-[#1A1D26] border border-white/10 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-7 h-7 rounded-xl overflow-hidden bg-[#1A1D26] border border-white/10 shrink-0">
             <img
               src={logoUrl}
               alt="VelvetSync"
               className="w-full h-full object-cover"
             />
           </div>
-          <span className="font-bold text-sm tracking-tight text-white hidden sm:inline">
-            Velvet<span className="accent-solid-text">Sync</span>
-          </span>
 
           {/* Room Code Pill */}
           <button
             type="button"
             onClick={handleCopyCode}
-            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-mono font-semibold text-white transition-colors"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-mono font-semibold text-white transition-colors"
             title="Нажмите, чтобы скопировать код комнаты"
           >
             <span>{roomId}</span>
@@ -1359,53 +1395,48 @@ export const App: React.FC = () => {
             )}
           </button>
 
-          {/* Privacy Pill */}
+          {/* Subtle Privacy Indicator */}
           <span
-            className={`hidden md:inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-medium border ${
+            className={`hidden md:inline-flex items-center justify-center w-7 h-7 rounded-xl border ${
               isPublic
-                ? "bg-[#22C55E]/12 border-[#22C55E]/30 text-[#22C55E]"
-                : "bg-[#F5A623]/12 border-[#F5A623]/30 text-[#F5A623]"
+                ? "bg-[#22C55E]/10 border-[#22C55E]/25 text-[#22C55E]"
+                : "bg-[#F5A623]/10 border-[#F5A623]/25 text-[#F5A623]"
             }`}
+            title={isPublic ? "Открытая комната" : "Закрытая комната (только по коду)"}
           >
             {isPublic ? (
-              <>
-                <Globe className="w-3 h-3" />
-                <span>Открытая</span>
-              </>
+              <Globe className="w-3.5 h-3.5" />
             ) : (
-              <>
-                <Lock className="w-3 h-3" />
-                <span>Закрытая</span>
-              </>
+              <Lock className="w-3.5 h-3.5" />
             )}
           </span>
 
           {/* All-in-One Lounge Scene Switcher OR Mode Badge */}
           {isLounge ? (
-            <div className="inline-flex items-center p-0.5 rounded-xl bg-[#0B0D12]/90 border border-white/[0.09] gap-0.5">
+            <div className="inline-flex items-center p-0.5 rounded-xl bg-[#0B0D12]/85 border border-white/[0.08] gap-0.5">
               <button
                 type="button"
                 onClick={() => setLoungeScene("video")}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold transition-all ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all ${
                   loungeScene === "video"
                     ? "accent-pill-active"
                     : "text-zinc-400 hover:text-zinc-200"
                 }`}
               >
                 <Film className="w-3.5 h-3.5" />
-                <span>🎬 Видео и Экран</span>
+                <span>Видео и Экран</span>
               </button>
               <button
                 type="button"
                 onClick={() => setLoungeScene("music")}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold transition-all ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all ${
                   loungeScene === "music"
                     ? "accent-pill-active"
                     : "text-zinc-400 hover:text-zinc-200"
                 }`}
               >
                 <Music className="w-3.5 h-3.5" />
-                <span>🎵 Музыка</span>
+                <span>Музыка</span>
               </button>
             </div>
           ) : (
@@ -1424,23 +1455,23 @@ export const App: React.FC = () => {
               ) : (
                 <>
                   <Music className="w-3.5 h-3.5" />
-                  <span>Музыкальная комната</span>
+                  <span>Музыка</span>
                 </>
               )}
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           {/* Compact Home & Chats Overlay Buttons (keep room alive!) */}
           <button
             type="button"
             onClick={() => setRoomOverlay("menu")}
-            className="glass-btn px-2.5 py-1.5 text-xs rounded-xl"
-            title="Открыть главный экран без выхода из комнаты"
+            className="glass-btn p-2 rounded-xl"
+            title="Главная (без выхода из комнаты)"
+            aria-label="Главная"
           >
-            <Home className="w-3.5 h-3.5 accent-text" />
-            <span className="hidden lg:inline">🏠 Главная</span>
+            <Home className="w-4 h-4 text-zinc-200" />
           </button>
 
           <button
@@ -1449,13 +1480,13 @@ export const App: React.FC = () => {
               setRoomOverlay("friends");
               setUnreadDmCount(0);
             }}
-            className="glass-btn px-2.5 py-1.5 text-xs rounded-xl relative"
-            title="Открыть личные чаты и друзей без выхода из комнаты"
+            className="glass-btn p-2 rounded-xl relative"
+            title="Личные чаты и друзья"
+            aria-label="Чаты"
           >
-            <MessageCircle className="w-3.5 h-3.5 accent-text" />
-            <span className="hidden lg:inline">💬 Чаты</span>
+            <MessageCircle className="w-4 h-4 text-zinc-200" />
             {unreadDmCount > 0 && (
-              <span className="ml-0.5 inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-[#FF3B30] text-white text-[10px] font-bold leading-none shadow-[0_0_10px_rgba(255,59,48,0.65)] animate-pulse">
+              <span className="absolute -top-1 -right-1 inline-flex items-center justify-center min-w-[16px] h-[16px] px-1 rounded-full bg-[#FF3B30] text-white text-[9px] font-bold leading-none shadow-[0_0_8px_rgba(255,59,48,0.65)]">
                 {unreadDmCount > 99 ? "99+" : unreadDmCount}
               </span>
             )}
@@ -1466,15 +1497,15 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={handleToggleInvitePopover}
-              className={`glass-btn px-3 py-1.5 text-xs rounded-xl ${
+              className={`glass-btn px-2.5 py-1.5 text-xs rounded-xl ${
                 inviteOpen
                   ? "accent-pill-active"
-                  : "border-white/15 hover:border-[var(--accent-border)] text-zinc-100"
+                  : "border-white/12 hover:border-[var(--accent-border)] text-zinc-100"
               }`}
-              title="Позвать друга в комнату через личный чат"
+              title="Позвать друга в комнату"
             >
               <UserPlus className="w-3.5 h-3.5 accent-text" />
-              <span className="hidden sm:inline">Позвать друга</span>
+              <span className="hidden lg:inline">Позвать</span>
             </button>
 
             {inviteOpen && (
@@ -1590,11 +1621,11 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setMiniGameOpen(true)}
-            className="glass-btn px-3 py-1.5 text-xs rounded-xl border-[#F5A623]/30 hover:border-[#F5A623]/60 text-amber-200"
-            title="Сыграть в мини-игры, пока ждёте друзей"
+            className="glass-btn px-2.5 py-1.5 text-xs rounded-xl border-[#F5A623]/25 hover:border-[#F5A623]/55 text-amber-200"
+            title="Мини-игры"
           >
             <Gamepad2 className="w-3.5 h-3.5 text-[#F5A623]" />
-            <span className="hidden sm:inline">🎮 Играть</span>
+            <span className="hidden lg:inline">Играть</span>
           </button>
 
           {/* Delete Room Button (Host or solo) */}
@@ -1602,46 +1633,35 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={handleDeleteRoom}
-              className="glass-btn px-3 py-1.5 text-xs rounded-xl text-red-300 border-[#FF4D4D]/30 hover:bg-[#FF4D4D]/20 hover:text-white"
+              className="glass-btn p-2 rounded-xl text-red-300 border-[#FF4D4D]/25 hover:bg-[#FF4D4D]/20 hover:text-white"
               title="Закрыть и удалить комнату для всех"
+              aria-label="Удалить комнату"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              <span className="hidden md:inline">Удалить комнату</span>
             </button>
           )}
-
-          {/* Server Status Pill */}
-          <div
-            className="hidden xl:flex items-center gap-2 px-3 py-1 rounded-xl bg-[#0F1219] border border-white/[0.08] text-[11px] text-zinc-300"
-            title={serverUrl}
-          >
-            <Radio className="w-3.5 h-3.5 text-[#22C55E]" />
-            <span className="font-mono">
-              {localServerInfo?.running
-                ? `Локальный :${localServerInfo.port}`
-                : serverHost}
-            </span>
-          </div>
 
           {/* Theater Mode Toggle (Shift+T) */}
           <button
             type="button"
             onClick={() => setTheaterMode((v) => !v)}
-            className={`glass-btn px-3 py-1.5 text-xs rounded-xl transition-all ${
+            className={`glass-btn p-2 rounded-xl transition-all ${
               theaterMode
                 ? "accent-pill-active"
-                : "border-white/15 hover:border-[var(--accent-border)] text-zinc-200"
+                : "border-white/12 hover:border-[var(--accent-border)] text-zinc-200"
             }`}
-            title="Режим кинотеатра — скрыть боковую панель и расширить экран (Shift+T)"
+            title={
+              theaterMode
+                ? "Обычный вид (Shift+T)"
+                : "Режим кинотеатра (Shift+T)"
+            }
+            aria-label="Режим кинотеатра"
           >
             {theaterMode ? (
-              <Minimize2 className="w-3.5 h-3.5" />
+              <Minimize2 className="w-4 h-4" />
             ) : (
-              <Tv className="w-3.5 h-3.5 accent-text" />
+              <Tv className="w-4 h-4 accent-text" />
             )}
-            <span className="hidden sm:inline">
-              {theaterMode ? "Обычный вид" : "Кинотеатр"}
-            </span>
           </button>
 
           {/* Toggle Sidebar */}

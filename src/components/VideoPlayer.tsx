@@ -204,11 +204,29 @@ function formatTime(sec: number): string {
 function isMusicServiceUrl(url: string): boolean {
   const lower = url.toLowerCase();
   return (
-    lower.includes("open.spotify.com") ||
+    lower.includes("spotify.com") ||
     lower.includes("music.yandex") ||
     lower.includes("vk.com/music") ||
     lower.includes("vk.ru/music") ||
     lower.includes("soundcloud.com")
+  );
+}
+
+function isAudioOnlyMedia(
+  item: { url?: string; original_url?: string } | null | undefined
+): boolean {
+  if (!item) return false;
+  const url = (item.url || "").toLowerCase();
+  const orig = (item.original_url || "").toLowerCase();
+  if (url.includes("/api/audio-stream") || url.startsWith("lazy:")) {
+    return true;
+  }
+  return (
+    orig.includes("spotify") ||
+    orig.includes("music.yandex") ||
+    orig.includes("vk.com/music") ||
+    orig.includes("vk.ru/music") ||
+    orig.includes("soundcloud.com")
   );
 }
 
@@ -659,8 +677,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const activeSourceType =
     activeQuality?.source_type || item?.source_type || "direct";
 
+  const isAudioOnly = isAudioOnlyMedia(item);
+
   const youtubeVideoId = useMemo(() => {
-    if (!item) return null;
+    if (!item || isAudioOnly) return null;
     const fromPlay = extractYoutubeVideoId(rawPlayUrl);
     if (fromPlay) return fromPlay;
     if (
@@ -671,11 +691,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       return extractYoutubeVideoId(item.original_url);
     }
     return null;
-  }, [item, rawPlayUrl, activeSourceType]);
+  }, [item, isAudioOnly, rawPlayUrl, activeSourceType]);
 
   const isYoutubeEmbed = Boolean(youtubeVideoId);
   const isNonYoutubeEmbed =
-    Boolean(item) && activeSourceType === "embed" && !isYoutubeEmbed;
+    Boolean(item) && !isAudioOnly && activeSourceType === "embed" && !isYoutubeEmbed;
 
   const inlineCinemaUrl =
     manualInlineUrl ||
@@ -686,10 +706,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const showInlineCinema = Boolean(inlineCinemaUrl) && !activeScreen;
 
   const effectiveUrl = useMemo(() => {
-    if (!rawPlayUrl || !item) return "";
+    if (!rawPlayUrl || !item || isAudioOnly) return "";
     if (isYoutubeEmbed || activeSourceType === "embed") return rawPlayUrl;
     return item.needs_proxy ? buildProxyUrl(serverUrl, rawPlayUrl) : rawPlayUrl;
-  }, [rawPlayUrl, item, isYoutubeEmbed, activeSourceType, serverUrl]);
+  }, [rawPlayUrl, item, isAudioOnly, isYoutubeEmbed, activeSourceType, serverUrl]);
 
   // Mount YouTube IFrame Player API when a YouTube video is active
   useEffect(() => {
@@ -932,6 +952,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (
       !video ||
       !effectiveUrl ||
+      isAudioOnly ||
       isYoutubeEmbed ||
       showInlineCinema ||
       activeScreen
@@ -939,6 +960,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
+      }
+      if (video && (isAudioOnly || !effectiveUrl)) {
+        video.pause();
+        if (video.getAttribute("src")) {
+          video.removeAttribute("src");
+          video.load();
+        }
       }
       return;
     }
@@ -1007,6 +1035,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   }, [
     effectiveUrl,
     activeSourceType,
+    isAudioOnly,
     isYoutubeEmbed,
     showInlineCinema,
     activeScreen,
@@ -1028,6 +1057,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   // React to remote sync events (YouTube IFrame API + HTML5 <video> + inline cinema webview)
   useEffect(() => {
+    if (isAudioOnly) {
+      const video = videoRef.current;
+      if (video && !video.paused) {
+        video.pause();
+      }
+      return;
+    }
+
     const expected = computeExpectedPosition(media, clockOffsetMs);
 
     if (showInlineCinema && !hasOpenModal) {
@@ -1096,6 +1133,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     media,
     clockOffsetMs,
     item,
+    isAudioOnly,
     isYoutubeEmbed,
     showInlineCinema,
     hasOpenModal,
@@ -1107,6 +1145,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (
       !media.is_playing ||
       !item ||
+      isAudioOnly ||
       showInlineCinema ||
       activeScreen
     ) {
@@ -1348,14 +1387,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       if (target) {
         await webrtc.startScreenShare({
-          width: 1280,
-          height: 720,
+          width: 1920,
+          height: 1080,
           fps: 30,
-          maxBitrateKbps: 4000,
+          maxBitrateKbps: 8500,
           includeAudio: true,
           sourceId: target.id,
           sourceType: target.source_type,
-          quality: 64,
+          quality: 84,
         });
         return;
       }
