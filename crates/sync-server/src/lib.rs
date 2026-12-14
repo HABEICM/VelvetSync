@@ -3410,8 +3410,19 @@ async fn friends_overview_handler(State(state): State<AppState>, headers: Header
             .collect()
     };
 
+    let active_ws_users: HashSet<String> = {
+        let sockets = state.user_sockets.read().await;
+        sockets
+            .iter()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect()
+    };
+
     let auth = state.auth.read().await;
-    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
+    let Some(current_key) =
+        resolve_authenticated_user(&auth, &token).or_else(|| verify_signed_token(&token))
+    else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
@@ -3426,7 +3437,8 @@ async fn friends_overview_handler(State(state): State<AppState>, headers: Header
             if let Some(stored) = auth.users.get(friend_key) {
                 let key = stored.user.username.to_ascii_lowercase();
                 let display_low = stored.user.display_name.to_ascii_lowercase();
-                let online = active_session_keys.contains(key.as_str())
+                let online = active_ws_users.contains(&key)
+                    || active_session_keys.contains(key.as_str())
                     || active_room_nicks.contains(&key)
                     || active_room_nicks.contains(&display_low);
                 FriendSummary {
@@ -3438,13 +3450,15 @@ async fn friends_overview_handler(State(state): State<AppState>, headers: Header
                     online,
                 }
             } else {
+                let online = active_ws_users.contains(friend_key)
+                    || active_room_nicks.contains(friend_key);
                 FriendSummary {
                     username: friend_key.clone(),
                     display_name: friend_key.clone(),
                     avatar_color: "#FF4D4D".to_string(),
                     avatar_url: None,
                     status_text: None,
-                    online: false,
+                    online,
                 }
             }
         })
@@ -3501,7 +3515,9 @@ async fn friend_request_handler(
     }
 
     let mut auth = state.auth.write().await;
-    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
+    let Some(current_key) =
+        resolve_authenticated_user(&auth, &token).or_else(|| verify_signed_token(&token))
+    else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
@@ -3571,7 +3587,9 @@ async fn friend_accept_handler(
     };
 
     let mut auth = state.auth.write().await;
-    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
+    let Some(current_key) =
+        resolve_authenticated_user(&auth, &token).or_else(|| verify_signed_token(&token))
+    else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
@@ -3610,7 +3628,9 @@ async fn friend_decline_handler(
     };
 
     let mut auth = state.auth.write().await;
-    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
+    let Some(current_key) =
+        resolve_authenticated_user(&auth, &token).or_else(|| verify_signed_token(&token))
+    else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
@@ -3639,7 +3659,9 @@ async fn friend_remove_handler(
 
     let target_key = payload.username.trim().to_ascii_lowercase();
     let mut auth = state.auth.write().await;
-    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
+    let Some(current_key) =
+        resolve_authenticated_user(&auth, &token).or_else(|| verify_signed_token(&token))
+    else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
@@ -3667,21 +3689,13 @@ async fn get_dm_handler(
 
     let target_key = username.trim().to_ascii_lowercase();
     let auth = state.auth.read().await;
-    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
+    let Some(current_key) =
+        resolve_authenticated_user(&auth, &token).or_else(|| verify_signed_token(&token))
+    else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
     let pair = dm_pair_key(&current_key, &target_key);
-    let is_friend = auth
-        .friends
-        .get(&current_key)
-        .is_some_and(|list| list.iter().any(|u| u == &target_key));
-    if !auth.users.contains_key(&target_key)
-        && !is_friend
-        && !auth.direct_messages.contains_key(&pair)
-    {
-        return json_error(StatusCode::NOT_FOUND, "Пользователь не найден");
-    }
 
     let messages: Vec<DirectMessageItem> = auth
         .direct_messages
@@ -3729,24 +3743,36 @@ async fn send_dm_handler(
     }
 
     let target_key = username.trim().to_ascii_lowercase();
+    if target_key.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Укажите получателя");
+    }
     let mut auth = state.auth.write().await;
-    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
+    let Some(current_key) =
+        resolve_authenticated_user(&auth, &token).or_else(|| verify_signed_token(&token))
+    else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
-    let Some(current_user) = auth.users.get(&current_key).map(|s| s.user.clone()) else {
-        return json_error(StatusCode::UNAUTHORIZED, "Пользователь не найден");
-    };
-    let Some(target_user) = auth.users.get(&target_key).map(|s| s.user.clone()) else {
-        return json_error(StatusCode::NOT_FOUND, "Пользователь не найден");
-    };
+    let (from_username, from_display_name, from_avatar_color) =
+        if let Some(stored) = auth.users.get(&current_key) {
+            (
+                stored.user.username.clone(),
+                stored.user.display_name.clone(),
+                stored.user.avatar_color.clone(),
+            )
+        } else {
+            (current_key.clone(), current_key.clone(), "#f43f5e".to_string())
+        };
+    let to_username = auth
+        .users
+        .get(&target_key)
+        .map(|s| s.user.username.clone())
+        .unwrap_or_else(|| username.trim().to_string());
 
-    let from_display_name = current_user.display_name.clone();
-    let from_avatar_color = current_user.avatar_color.clone();
     let item = DirectMessageItem {
         id: Uuid::new_v4().to_string(),
-        from_username: current_user.username,
-        to_username: target_user.username,
+        from_username,
+        to_username,
         text: clean_text,
         room_invite_code: clean_invite_code,
         room_invite_mode: payload.room_invite_mode,
@@ -3809,7 +3835,9 @@ async fn delete_dm_handler(
     }
 
     let mut auth = state.auth.write().await;
-    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
+    let Some(current_key) =
+        resolve_authenticated_user(&auth, &token).or_else(|| verify_signed_token(&token))
+    else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 
@@ -3886,7 +3914,9 @@ async fn social_sync_handler(
     };
 
     let mut auth = state.auth.write().await;
-    let Some(current_key) = resolve_authenticated_user(&auth, &token) else {
+    let Some(current_key) =
+        resolve_authenticated_user(&auth, &token).or_else(|| verify_signed_token(&token))
+    else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
 

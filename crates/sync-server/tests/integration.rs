@@ -1314,7 +1314,8 @@ async fn social_sync_restores_friends_and_dms_after_cold_restart() {
         .send()
         .await
         .expect("stranger dm");
-    assert_eq!(stranger_dm.status().as_u16(), 404);
+    assert_eq!(stranger_dm.status().as_u16(), 200);
+    assert_eq!(stranger_dm.text().await.unwrap().trim(), "[]");
 
     server.shutdown();
 }
