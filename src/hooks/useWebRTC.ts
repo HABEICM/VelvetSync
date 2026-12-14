@@ -2271,17 +2271,18 @@ export function useWebRTC(): UseWebRTCReturn {
           const isCloudRelay =
             !currentServerUrl.includes("127.0.0.1") &&
             !currentServerUrl.includes("localhost");
+          const isVkCloud = currentServerUrl.includes("89-208-199-117.sslip.io");
           const effectiveMaxWidth = isCloudRelay
             ? Math.min(options.width, 1280)
             : options.width;
           const effectiveQuality = isCloudRelay
-            ? Math.min(options.quality ?? 64, 65)
+            ? Math.min(options.quality ?? (isVkCloud ? 70 : 64), isVkCloud ? 70 : 65)
             : (options.quality ?? 72);
           const effectiveFps = isCloudRelay
             ? Math.min(options.fps, 30)
             : options.fps;
-          const CLOUD_FRAME_INTERVAL_MS = 42;
-          const CLOUD_MAX_BUFFERED_BYTES = 48_000;
+          const CLOUD_FRAME_INTERVAL_MS = isVkCloud ? 33 : 42;
+          const CLOUD_MAX_BUFFERED_BYTES = isVkCloud ? 120_000 : 48_000;
           let lastCloudFrameSentAt = 0;
 
           unlistenFrame = await listen<NativeScreenFramePayload>(

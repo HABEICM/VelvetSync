@@ -109,7 +109,7 @@ export const useSettingsStore = create<SettingsState>()(
       selectedSpeakerId: "",
       soundEffectsEnabled: true,
       lastNickname: "",
-      lastServerUrl: "wss://velvetsync-server.onrender.com/ws",
+      lastServerUrl: "wss://89-208-199-117.sslip.io/ws",
       themePreset: "cinema-coral",
       personalRatings: [],
       pushToTalkEnabled: false,
@@ -329,6 +329,15 @@ export const useSettingsStore = create<SettingsState>()(
     }),
     {
       name: "velvetsync_settings_v2",
+      onRehydrateStorage: () => (state) => {
+        if (
+          state?.lastServerUrl &&
+          (state.lastServerUrl.includes("velvetsync-server.onrender.com") ||
+            state.lastServerUrl.includes("84-201-130-71.sslip.io"))
+        ) {
+          state.lastServerUrl = "wss://89-208-199-117.sslip.io/ws";
+        }
+      },
       partialize: (state) => ({
         peerVolumes: state.peerVolumes,
         peerMuted: state.peerMuted,

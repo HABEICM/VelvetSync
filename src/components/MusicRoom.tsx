@@ -33,7 +33,8 @@ import { wsToHttpOrigin } from "./AuthScreen";
 
 const musicBgUrl = new URL("../assets/music-bg.png", import.meta.url).href;
 const QUICK_REACTIONS = ["🔥", "😂", "❤️", "🍿", "👑", "👏"];
-const DEFAULT_CLOUD_SERVER_URL = "wss://velvetsync-server.onrender.com/ws";
+const DEFAULT_CLOUD_SERVER_URL = "wss://89-208-199-117.sslip.io/ws";
+const EU_MEDIA_ORIGIN = "https://velvetsync-server.onrender.com";
 
 type RepeatMode = "off" | "all" | "one";
 
@@ -65,12 +66,19 @@ function buildCloudAudioQuery(item: {
   return item.url || "";
 }
 
-function buildCloudAudioStreamUrl(serverUrl: string, q: string): string {
+function resolveMediaApiOrigin(serverUrl: string): string {
   const targetWs =
     serverUrl ||
     useSettingsStore.getState().lastServerUrl ||
     DEFAULT_CLOUD_SERVER_URL;
-  return `${wsToHttpOrigin(targetWs)}/api/audio-stream?q=${encodeURIComponent(q)}`;
+  if (targetWs.includes("89-208-199-117.sslip.io")) {
+    return EU_MEDIA_ORIGIN;
+  }
+  return wsToHttpOrigin(targetWs);
+}
+
+function buildCloudAudioStreamUrl(serverUrl: string, q: string): string {
+  return `${resolveMediaApiOrigin(serverUrl)}/api/audio-stream?q=${encodeURIComponent(q)}`;
 }
 
 function shouldForceCloudStream(url: string): boolean {
@@ -579,11 +587,7 @@ export const MusicRoom: React.FC = () => {
       // 2. If empty or failed and it's a Spotify/Yandex playlist link -> fetch cloud /api/playlist directly
       if (resolvedItems.length === 0 && isCloudPlaylistUrl(trimmed)) {
         try {
-          const targetWs =
-            serverUrl ||
-            useSettingsStore.getState().lastServerUrl ||
-            DEFAULT_CLOUD_SERVER_URL;
-          const playlistUrl = `${wsToHttpOrigin(targetWs)}/api/playlist?url=${encodeURIComponent(trimmed)}`;
+          const playlistUrl = `${resolveMediaApiOrigin(serverUrl)}/api/playlist?url=${encodeURIComponent(trimmed)}`;
           const resp = await fetch(playlistUrl);
           if (resp.ok) {
             const data = (await resp.json()) as { items?: MediaItem[] };

@@ -1560,7 +1560,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 <div>
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium accent-pill mb-2.5">
                     <Sparkles className="w-3 h-3" />
-                    <span>VelvetSync v1.3.0 · Liquid Glass Edition</span>
+                    <span>VelvetSync v1.3.1 · VK Cloud Edition</span>
                   </div>
                   <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight flex items-center gap-2.5 flex-wrap">
                     <span>Привет, {session.user.display_name}!</span>
@@ -3577,7 +3577,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   </div>
                   <div>
                     <div className="text-sm font-semibold text-white">
-                      Облачный сервер (Render / Koyeb)
+                      Облачный сервер (VK Cloud)
                     </div>
                     <div className="text-[11px] text-zinc-400">
                       Подключение без Radmin VPN из любой точки мира
@@ -3595,7 +3595,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                       type="text"
                       value={serverUrlDraft}
                       onChange={(e) => setServerUrlDraft(e.target.value)}
-                      placeholder="wss://velvetsync-server.onrender.com/ws"
+                      placeholder="wss://89-208-199-117.sslip.io/ws"
                       className="glass-input pl-9 py-2 text-xs font-mono"
                     />
                   </div>
@@ -3743,7 +3743,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             </div>
             {/* Footer Version */}
             <div className="text-center text-[11px] text-zinc-500 pt-2 pb-4">
-              VelvetSync v1.3.0 · Liquid Glass Edition
+              VelvetSync v1.3.1 · VK Cloud Edition
             </div>
           </div>
         )}

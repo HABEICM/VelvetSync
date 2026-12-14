@@ -82,7 +82,7 @@ interface DmNotificationBanner {
   timestampMs: number;
 }
 
-const DEFAULT_CLOUD_SERVER_URL = "wss://velvetsync-server.onrender.com/ws";
+const DEFAULT_CLOUD_SERVER_URL = "wss://89-208-199-117.sslip.io/ws";
 
 function playDiscordDmSound(): void {
   if (useSettingsStore.getState().deafened) return;

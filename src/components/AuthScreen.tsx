@@ -370,8 +370,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
       setServerInput(url);
       setLastServerUrl(url);
     } else {
-      if (isLocalServerUrl) {
-        setServerInput("wss://");
+      const cloudUrl = "wss://89-208-199-117.sslip.io/ws";
+      if (isLocalServerUrl || !serverInput.trim()) {
+        setServerInput(cloudUrl);
+        setLastServerUrl(cloudUrl);
       }
       setServerOpen(true);
     }
@@ -762,7 +764,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                   }`}
                 >
                   <Cloud className="w-3 h-3" />
-                  <span>Облако (Render/Koyeb)</span>
+                  <span>Облако (VK Cloud)</span>
                 </button>
               </div>
               <input
@@ -772,7 +774,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                   setServerInput(e.target.value);
                   setLastServerUrl(e.target.value);
                 }}
-                placeholder="wss://velvetsync.onrender.com/ws"
+                placeholder="wss://89-208-199-117.sslip.io/ws"
                 className="glass-input py-2 px-3 text-xs font-mono rounded-xl"
               />
             </div>

@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import type { IncomingCall, RoomMode } from "../types/protocol";
 
-const DEFAULT_CLOUD_SERVER_URL = "wss://velvetsync-server.onrender.com/ws";
+const DEFAULT_CLOUD_SERVER_URL = "wss://89-208-199-117.sslip.io/ws";
 const KEEPALIVE_INTERVAL_MS = 25_000;
 const INITIAL_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 8_000;
