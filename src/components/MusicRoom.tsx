@@ -66,19 +66,16 @@ function buildCloudAudioQuery(item: {
   return item.url || "";
 }
 
-function resolveMediaApiOrigin(serverUrl: string): string {
+function resolvePrimaryApiOrigin(serverUrl: string): string {
   const targetWs =
     serverUrl ||
     useSettingsStore.getState().lastServerUrl ||
     DEFAULT_CLOUD_SERVER_URL;
-  if (targetWs.includes("89-208-199-117.sslip.io")) {
-    return EU_MEDIA_ORIGIN;
-  }
   return wsToHttpOrigin(targetWs);
 }
 
 function buildCloudAudioStreamUrl(serverUrl: string, q: string): string {
-  return `${resolveMediaApiOrigin(serverUrl)}/api/audio-stream?q=${encodeURIComponent(q)}`;
+  return `${resolvePrimaryApiOrigin(serverUrl)}/api/audio-stream?q=${encodeURIComponent(q)}`;
 }
 
 function shouldForceCloudStream(url: string): boolean {
@@ -107,12 +104,21 @@ function isAudioSeekable(audio: HTMLAudioElement): boolean {
   );
 }
 
-function isCloudPlaylistUrl(input: string): boolean {
+function isSpotifyPlaylistUrl(input: string): boolean {
   const lower = input.toLowerCase();
   return (
     lower.includes("spotify.com/playlist") ||
-    lower.includes("spotify.com/album") ||
-    lower.includes("music.yandex")
+    lower.includes("spotify.com/album")
+  );
+}
+
+function isCloudPlaylistUrl(input: string): boolean {
+  const lower = input.toLowerCase();
+  return (
+    isSpotifyPlaylistUrl(lower) ||
+    lower.includes("music.yandex") ||
+    lower.includes("vk.com/music/playlist") ||
+    lower.includes("vk.ru/music/playlist")
   );
 }
 
@@ -180,6 +186,7 @@ export const MusicRoom: React.FC = () => {
   const [query, setQuery] = useState("");
   const [resolvingQuery, setResolvingQuery] = useState(false);
   const [resolvingStream, setResolvingStream] = useState(false);
+  const [bufferingTrack, setBufferingTrack] = useState(false);
   const [resolvedDirectUrl, setResolvedDirectUrl] = useState<string>("");
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const bookmarksRef = useRef<HTMLDivElement>(null);
@@ -263,7 +270,7 @@ export const MusicRoom: React.FC = () => {
     };
   }, [audioBlocked]);
 
-  // Route IP-bound / platform URLs directly through European cloud streamer so ALL participants hear music without VPN
+  // Route IP-bound / platform URLs directly through VK Cloud streamer (with SSD cache) so ALL participants hear music fast
   useEffect(() => {
     setAudioBlocked(false);
     if (!item?.url) {
@@ -325,6 +332,7 @@ export const MusicRoom: React.FC = () => {
         audio.pause();
         audio.removeAttribute("src");
       }
+      setBufferingTrack(false);
       return;
     }
 
@@ -360,6 +368,7 @@ export const MusicRoom: React.FC = () => {
       if (initialSynced) return;
       initialSynced = true;
       clearWatchdog();
+      setBufferingTrack(false);
 
       const state = useRoomStore.getState();
       const expected = computeExpectedPosition(state.media, state.clockOffsetMs);
@@ -423,11 +432,15 @@ export const MusicRoom: React.FC = () => {
       audio.addEventListener("canplay", onRetryReady);
     }, 9000);
 
-    const onReadyClear = () => clearWatchdog();
+    const onReadyClear = () => {
+      clearWatchdog();
+      setBufferingTrack(false);
+    };
     audio.addEventListener("canplay", onReadyClear);
     audio.addEventListener("loadeddata", onReadyClear);
     audio.addEventListener("playing", onReadyClear);
 
+    setBufferingTrack(true);
     if (isHlsStream && Hls.isSupported()) {
       lastLoadedSrcRef.current = effectiveUrl;
       const hls = new Hls({ enableWorker: true });
@@ -584,19 +597,32 @@ export const MusicRoom: React.FC = () => {
         // Fallback to cloud API below
       }
 
-      // 2. If empty or failed and it's a Spotify/Yandex playlist link -> fetch cloud /api/playlist directly
+      // 2. If empty or failed and it's a playlist link -> Spotify via EU_MEDIA_ORIGIN (15s timeout), others directly via VK Cloud
       if (resolvedItems.length === 0 && isCloudPlaylistUrl(trimmed)) {
         try {
-          const playlistUrl = `${resolveMediaApiOrigin(serverUrl)}/api/playlist?url=${encodeURIComponent(trimmed)}`;
-          const resp = await fetch(playlistUrl);
-          if (resp.ok) {
-            const data = (await resp.json()) as { items?: MediaItem[] };
-            if (Array.isArray(data?.items) && data.items.length > 0) {
-              resolvedItems = data.items;
+          const isSpotify = isSpotifyPlaylistUrl(trimmed);
+          const playlistOrigin = isSpotify
+            ? EU_MEDIA_ORIGIN
+            : resolvePrimaryApiOrigin(serverUrl);
+          const playlistUrl = `${playlistOrigin}/api/playlist?url=${encodeURIComponent(trimmed)}`;
+          const controller = new AbortController();
+          const timeoutId = setTimeout(
+            () => controller.abort(),
+            isSpotify ? 15_000 : 20_000
+          );
+          try {
+            const resp = await fetch(playlistUrl, { signal: controller.signal });
+            if (resp.ok) {
+              const data = (await resp.json()) as { items?: MediaItem[] };
+              if (Array.isArray(data?.items) && data.items.length > 0) {
+                resolvedItems = data.items;
+              }
             }
+          } finally {
+            clearTimeout(timeoutId);
           }
         } catch {
-          // Fall through to direct cloud audio-stream below
+          // Fall through to direct VK Cloud audio-stream below
         }
       }
 
@@ -876,12 +902,14 @@ export const MusicRoom: React.FC = () => {
         currentState.clockOffsetMs
       );
       lastLoadedSrcRef.current = nextUrl;
+      setBufferingTrack(true);
       audio.src = nextUrl;
       audio.load();
       let readyHandled = false;
       const onReady = () => {
         if (readyHandled) return;
         readyHandled = true;
+        setBufferingTrack(false);
         audio.removeEventListener("loadeddata", onReady);
         audio.removeEventListener("canplay", onReady);
         suppressSyncUntilRef.current = Date.now() + 400;
@@ -944,7 +972,22 @@ export const MusicRoom: React.FC = () => {
       {/* Hidden synced audio element */}
       <audio
         ref={audioRef}
-        onError={handleAudioError}
+        onError={() => {
+          setBufferingTrack(false);
+          handleAudioError();
+        }}
+        onWaiting={() => setBufferingTrack(true)}
+        onCanPlay={(e) => {
+          setBufferingTrack(false);
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) {
+            setDuration(d);
+          }
+        }}
+        onPlaying={() => {
+          setBufferingTrack(false);
+          setAudioBlocked(false);
+        }}
         onPlay={() => setAudioBlocked(false)}
         onTimeUpdate={(e) => {
           if (!isSeeking) setCurrentTime(e.currentTarget.currentTime);
@@ -1159,10 +1202,10 @@ export const MusicRoom: React.FC = () => {
                 )}
               </div>
 
-              {resolvingStream ? (
+              {resolvingStream || bufferingTrack ? (
                 <span className="absolute -bottom-2.5 left-1/2 -translate-x-1/2 whitespace-nowrap px-3 py-0.5 rounded-full glass-panel border border-[#FF4D4D]/45 text-[11px] text-[#FF8585] inline-flex items-center gap-1.5">
                   <Loader2 className="w-3 h-3 animate-spin" />
-                  <span>Загрузка аудиопотока...</span>
+                  <span>Загрузка трека...</span>
                 </span>
               ) : (
                 !media.is_playing &&

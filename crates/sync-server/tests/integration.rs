@@ -2255,3 +2255,279 @@ async fn user_ws_instant_dm_delete_and_call_delivery() {
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn dm_delete_scope_me_vs_all_and_typing_indicator() {
+    let mut server = start_embedded_server(0)
+        .await
+        .expect("start embedded server");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let http = reqwest::Client::new();
+
+    let suffix = &uuid::Uuid::new_v4().to_string()[..8];
+    let alice_name = format!("alice_dm_{suffix}");
+    let bob_name = format!("bob_dm_{suffix}");
+
+    let alice_auth: sync_server::AuthResponse = http
+        .post(format!("{base}/api/auth/register"))
+        .json(&serde_json::json!({
+            "username": alice_name,
+            "password": "password123",
+            "display_name": "Alice DM"
+        }))
+        .send()
+        .await
+        .expect("register alice")
+        .json()
+        .await
+        .expect("alice auth json");
+
+    let bob_auth: sync_server::AuthResponse = http
+        .post(format!("{base}/api/auth/register"))
+        .json(&serde_json::json!({
+            "username": bob_name,
+            "password": "password123",
+            "display_name": "Bob DM"
+        }))
+        .send()
+        .await
+        .expect("register bob")
+        .json()
+        .await
+        .expect("bob auth json");
+
+    let (mut ws_alice, _) = connect_async(format!(
+        "ws://127.0.0.1:{}/ws/user?token={}",
+        server.port, alice_auth.token
+    ))
+    .await
+    .expect("connect alice ws");
+    let (mut ws_bob, _) = connect_async(format!(
+        "ws://127.0.0.1:{}/ws/user?token={}",
+        server.port, bob_auth.token
+    ))
+    .await
+    .expect("connect bob ws");
+
+    let _ = recv_ws_json(&mut ws_alice).await; // connected
+    let _ = recv_ws_json(&mut ws_bob).await; // connected
+
+    // 1. Typing indicator over /ws/user
+    ws_alice
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "typing",
+                "to_username": bob_name.to_uppercase()
+            })
+            .to_string(),
+        ))
+        .await
+        .expect("send typing");
+
+    let bob_typing = recv_ws_json(&mut ws_bob).await;
+    assert_eq!(bob_typing["type"], "dm_typing");
+    assert_eq!(bob_typing["from_username"], alice_name.to_ascii_lowercase());
+
+    // 2. Alice sends a DM to Bob; Bob sends a DM to Alice
+    let msg_alice: sync_server::DirectMessageItem = http
+        .post(format!("{base}/api/dm/{bob_name}"))
+        .header("Authorization", format!("Bearer {}", alice_auth.token))
+        .json(&serde_json::json!({ "text": "От Алисы" }))
+        .send()
+        .await
+        .expect("alice send dm")
+        .json()
+        .await
+        .expect("alice dm json");
+    let _ = recv_ws_json(&mut ws_bob).await; // dm_received
+    let _ = recv_ws_json(&mut ws_alice).await; // dm_received
+
+    let msg_bob: sync_server::DirectMessageItem = http
+        .post(format!("{base}/api/dm/{alice_name}"))
+        .header("Authorization", format!("Bearer {}", bob_auth.token))
+        .json(&serde_json::json!({ "text": "От Боба" }))
+        .send()
+        .await
+        .expect("bob send dm")
+        .json()
+        .await
+        .expect("bob dm json");
+    let _ = recv_ws_json(&mut ws_alice).await; // dm_received
+    let _ = recv_ws_json(&mut ws_bob).await; // dm_received
+
+    // 3. Alice deletes Bob's message with scope=me (allowed for peer's message!)
+    let del_me_resp = http
+        .delete(format!("{base}/api/dm/{bob_name}/{}?scope=me", msg_bob.id))
+        .header("Authorization", format!("Bearer {}", alice_auth.token))
+        .send()
+        .await
+        .expect("delete dm scope=me");
+    assert_eq!(del_me_resp.status().as_u16(), 200);
+
+    let alice_del_me = recv_ws_json(&mut ws_alice).await;
+    assert_eq!(alice_del_me["type"], "dm_deleted");
+    assert_eq!(alice_del_me["message_id"], msg_bob.id);
+    assert_eq!(alice_del_me["scope"], "me");
+
+    // Confirm Bob did NOT receive dm_deleted for scope=me
+    ws_bob
+        .send(Message::Text("ping".to_string()))
+        .await
+        .expect("bob ping");
+    assert_eq!(recv_ws_text(&mut ws_bob).await, "pong");
+
+    // Alice no longer sees msg_bob in GET /api/dm or GET /api/notifications
+    let alice_dms: Vec<sync_server::DirectMessageItem> = http
+        .get(format!("{base}/api/dm/{bob_name}"))
+        .header("Authorization", format!("Bearer {}", alice_auth.token))
+        .send()
+        .await
+        .expect("alice get dm")
+        .json()
+        .await
+        .expect("alice dms json");
+    assert_eq!(alice_dms.len(), 1);
+    assert_eq!(alice_dms[0].id, msg_alice.id);
+
+    let alice_notif: sync_server::NotificationsResponse = http
+        .get(format!("{base}/api/notifications"))
+        .header("Authorization", format!("Bearer {}", alice_auth.token))
+        .send()
+        .await
+        .expect("alice notifications")
+        .json()
+        .await
+        .expect("alice notif json");
+    assert!(alice_notif.recent_dms.iter().all(|m| m.id != msg_bob.id));
+
+    // Bob STILL sees both messages
+    let bob_dms: Vec<sync_server::DirectMessageItem> = http
+        .get(format!("{base}/api/dm/{alice_name}"))
+        .header("Authorization", format!("Bearer {}", bob_auth.token))
+        .send()
+        .await
+        .expect("bob get dm")
+        .json()
+        .await
+        .expect("bob dms json");
+    assert_eq!(bob_dms.len(), 2);
+
+    // 4. Alice cannot delete Bob's message with scope=all -> 403
+    let forbidden_resp = http
+        .delete(format!("{base}/api/dm/{bob_name}/{}?scope=all", msg_bob.id))
+        .header("Authorization", format!("Bearer {}", alice_auth.token))
+        .send()
+        .await
+        .expect("forbidden delete scope=all");
+    assert_eq!(forbidden_resp.status().as_u16(), 403);
+
+    // 5. Alice deletes her own message with scope=all -> both receive dm_deleted(scope="all")
+    let del_all_resp = http
+        .delete(format!(
+            "{base}/api/dm/{bob_name}/{}?scope=all",
+            msg_alice.id
+        ))
+        .header("Authorization", format!("Bearer {}", alice_auth.token))
+        .send()
+        .await
+        .expect("delete dm scope=all");
+    assert_eq!(del_all_resp.status().as_u16(), 200);
+
+    let bob_del_all = recv_ws_json(&mut ws_bob).await;
+    assert_eq!(bob_del_all["type"], "dm_deleted");
+    assert_eq!(bob_del_all["message_id"], msg_alice.id);
+    assert_eq!(bob_del_all["scope"], "all");
+
+    let alice_del_all = recv_ws_json(&mut ws_alice).await;
+    assert_eq!(alice_del_all["type"], "dm_deleted");
+    assert_eq!(alice_del_all["message_id"], msg_alice.id);
+    assert_eq!(alice_del_all["scope"], "all");
+
+    // Bob now only sees his own message
+    let bob_dms_after: Vec<sync_server::DirectMessageItem> = http
+        .get(format!("{base}/api/dm/{alice_name}"))
+        .header("Authorization", format!("Bearer {}", bob_auth.token))
+        .send()
+        .await
+        .expect("bob get dm after")
+        .json()
+        .await
+        .expect("bob dms after json");
+    assert_eq!(bob_dms_after.len(), 1);
+    assert_eq!(bob_dms_after[0].id, msg_bob.id);
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn profile_lookup_by_display_name_and_online_flag() {
+    let mut server = start_embedded_server(0)
+        .await
+        .expect("start embedded server");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let http = reqwest::Client::new();
+
+    let suffix = &uuid::Uuid::new_v4().to_string()[..8];
+    let username = format!("prof_u_{suffix}");
+    let display_name = format!("Cinema Legend {suffix}");
+
+    let reg_resp: sync_server::AuthResponse = http
+        .post(format!("{base}/api/auth/register"))
+        .json(&serde_json::json!({
+            "username": username,
+            "password": "password123",
+            "display_name": display_name,
+            "avatar_color": "#06b6d4"
+        }))
+        .send()
+        .await
+        .expect("register profile user")
+        .json()
+        .await
+        .expect("register json");
+    assert_eq!(reg_resp.user.username, username);
+
+    // Lookup by exact username
+    let by_user: sync_server::UserProfileResponse = http
+        .get(format!("{base}/api/profile/{username}"))
+        .send()
+        .await
+        .expect("get profile by username")
+        .json()
+        .await
+        .expect("profile json");
+    assert_eq!(by_user.username, username);
+    assert_eq!(by_user.display_name, display_name);
+    assert!(by_user.online);
+
+    // Lookup by display_name (mixed case, URL-encoded spaces)
+    let encoded_display = display_name.replace(' ', "%20");
+    let by_display_resp = http
+        .get(format!("{base}/api/profile/{encoded_display}"))
+        .send()
+        .await
+        .expect("get profile by display_name");
+    assert_eq!(by_display_resp.status().as_u16(), 200);
+    let by_display: sync_server::UserProfileResponse = by_display_resp
+        .json()
+        .await
+        .expect("profile by display json");
+    assert_eq!(by_display.username, username);
+    assert!(by_display.online);
+
+    // Lookup by lowercase display_name
+    let encoded_lower = display_name.to_lowercase().replace(' ', "%20");
+    let by_lower_resp = http
+        .get(format!("{base}/api/profile/{encoded_lower}"))
+        .send()
+        .await
+        .expect("get profile by lowercase display_name");
+    assert_eq!(by_lower_resp.status().as_u16(), 200);
+    let by_lower: sync_server::UserProfileResponse = by_lower_resp
+        .json()
+        .await
+        .expect("profile by lower json");
+    assert_eq!(by_lower.username, username);
+
+    server.shutdown();
+}

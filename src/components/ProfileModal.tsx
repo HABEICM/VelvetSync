@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Award,
   Check,
@@ -48,11 +48,10 @@ const BADGE_LABELS: Record<string, { label: string; style: string }> = {
 };
 
 const GAME_LABELS: Record<string, string> = {
-  popcorn: "🍿 Попкорн-кэтчер",
-  snake: "🐍 Неоновая змейка",
-  reaction: "⚡ Реакция",
-  flappy: "🎬 Кино-птичка",
-  memory: "🃏 Память",
+  popcorn: "🍿 Popcorn Rush",
+  breaker: "🧱 Neon Breaker",
+  flappy: "🐦 Flappy Popcorn",
+  cosmic: "🚀 Cosmic Blaster",
 };
 
 export const ProfileModal: React.FC<ProfileModalProps> = ({
@@ -66,6 +65,9 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [addingFriend, setAddingFriend] = useState(false);
   const [friendRequested, setFriendRequested] = useState(false);
+
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
 
   useEffect(() => {
     const onOpenProfile = (e: Event) => {
@@ -93,23 +95,23 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
 
     let active = true;
     const loadProfile = async () => {
-      setLoading(true);
+      const currentSession = sessionRef.current;
       const clean = targetUsername.trim();
       const lower = clean.toLowerCase();
       const isSelf =
-        lower === session.user.username.toLowerCase() ||
-        lower === session.user.display_name.toLowerCase();
+        lower === currentSession.user.username.toLowerCase() ||
+        lower === currentSession.user.display_name.toLowerCase();
 
       const buildFallback = (): UserProfile => {
         if (isSelf) {
           const st = useSettingsStore.getState();
           return {
-            username: session.user.username,
-            display_name: session.user.display_name,
-            avatar_color: session.user.avatar_color || "#FF4D4D",
-            avatar_url: session.user.avatar_url ?? null,
+            username: currentSession.user.username,
+            display_name: currentSession.user.display_name,
+            avatar_color: currentSession.user.avatar_color || "#FF4D4D",
+            avatar_url: currentSession.user.avatar_url ?? null,
             bio: st.profileBio || "",
-            status_text: st.profileStatus || session.user.status_text || "",
+            status_text: st.profileStatus || currentSession.user.status_text || "",
             banner_color: st.profileBannerColor || "#f43f5e",
             favorite_movie: st.profileFavoriteMovie || "",
             badges: [],
@@ -118,9 +120,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         }
         const peer = useRoomStore
           .getState()
-          .peers.find(
-            (p) => p.nickname.toLowerCase() === lower
-          );
+          .peers.find((p) => p.nickname.toLowerCase() === lower);
         return {
           username: clean,
           display_name: peer?.nickname || clean,
@@ -135,6 +135,11 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         };
       };
 
+      // Immediately render fallback profile so modal opens instantaneously without blank flash
+      const fallbackProfile = buildFallback();
+      setProfile(fallbackProfile);
+      setLoading(true);
+
       try {
         const origin = wsToHttpOrigin(serverWsUrl);
         const res = await fetch(
@@ -142,29 +147,26 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         );
         if (res.ok && active) {
           const data = (await res.json()) as Partial<UserProfile>;
-          const fb = buildFallback();
           setProfile({
-            username: data.username || fb.username,
-            display_name: data.display_name || fb.display_name,
-            avatar_color: data.avatar_color || fb.avatar_color,
-            avatar_url: data.avatar_url ?? fb.avatar_url,
-            bio: data.bio ?? fb.bio,
-            status_text: data.status_text ?? fb.status_text,
-            banner_color: data.banner_color || fb.banner_color,
-            favorite_movie: data.favorite_movie ?? fb.favorite_movie,
-            badges: Array.isArray(data.badges) ? data.badges : fb.badges,
+            username: data.username || fallbackProfile.username,
+            display_name: data.display_name || fallbackProfile.display_name,
+            avatar_color: data.avatar_color || fallbackProfile.avatar_color,
+            avatar_url: data.avatar_url ?? fallbackProfile.avatar_url,
+            bio: data.bio ?? fallbackProfile.bio,
+            status_text: data.status_text ?? fallbackProfile.status_text,
+            banner_color: data.banner_color || fallbackProfile.banner_color,
+            favorite_movie: data.favorite_movie ?? fallbackProfile.favorite_movie,
+            badges: Array.isArray(data.badges)
+              ? data.badges
+              : fallbackProfile.badges,
             best_scores:
               data.best_scores && typeof data.best_scores === "object"
                 ? data.best_scores
-                : fb.best_scores,
+                : fallbackProfile.best_scores,
           });
-        } else if (active) {
-          setProfile(buildFallback());
         }
       } catch {
-        if (active) {
-          setProfile(buildFallback());
-        }
+        // Keep instant fallback profile on network error
       } finally {
         if (active) setLoading(false);
       }
@@ -175,7 +177,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       active = false;
       window.removeEventListener("keydown", onKey);
     };
-  }, [targetUsername, serverWsUrl, session]);
+  }, [targetUsername, serverWsUrl, session.user.username]);
 
   if (!targetUsername) return null;
 
@@ -237,21 +239,21 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/70 backdrop-blur-md animate-fade-in"
+      className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/70 backdrop-blur-md animate-fade-in"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setTargetUsername(null);
       }}
     >
-      <div className="relative glass-panel glow-border ui-rounded w-full max-w-md overflow-hidden shadow-2xl animate-modal-in">
+      <div className="relative glass-panel glow-border ui-rounded w-full max-w-md max-h-[88vh] overflow-y-auto shadow-2xl animate-modal-in">
         {/* Colored Gradient Banner */}
         <div
-          className="relative h-28 w-full overflow-hidden"
+          className="relative h-28 w-full overflow-hidden shrink-0"
           style={{
             background: `linear-gradient(135deg, ${bannerColor} 0%, ${bannerColor}99 50%, #0b0d12 100%)`,
           }}
         >
           <div
-            className="absolute inset-0 opacity-30"
+            className="absolute inset-0 opacity-30 pointer-events-none"
             style={{
               background:
                 "radial-gradient(circle at 25% 20%, rgba(255,255,255,0.45), transparent 60%)",
@@ -260,7 +262,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
           <button
             type="button"
             onClick={() => setTargetUsername(null)}
-            className="absolute top-3 right-3 p-2 rounded-full bg-black/45 hover:bg-black/70 text-white/90 hover:text-white backdrop-blur-md transition-colors"
+            className="absolute top-3 right-3 z-20 p-2 rounded-full bg-black/50 hover:bg-black/75 text-white/90 hover:text-white backdrop-blur-md border border-white/15 transition-colors"
             aria-label="Закрыть профиль"
           >
             <X className="w-4 h-4" />
@@ -269,29 +271,35 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
 
         {/* Body */}
         <div className="px-6 pb-6">
-          {/* Perfectly Circular Overlapping Avatar */}
-          <div className="-mt-12 mb-3 flex items-end justify-between gap-3">
-            <div
-              className="w-24 h-24 rounded-full overflow-hidden ring-4 ring-[#11141E] shadow-2xl flex items-center justify-center text-2xl font-extrabold text-white shrink-0"
-              style={{
-                backgroundColor: profile?.avatar_color || "#FF4D4D",
-              }}
-            >
-              {profile?.avatar_url ? (
-                <img
-                  src={profile.avatar_url}
-                  alt={profile.display_name}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                initials
-              )}
+          {/* Perfectly Circular Overlapping Avatar with Online Dot */}
+          <div className="relative z-10 -mt-12 mb-3 flex items-end justify-between gap-3">
+            <div className="relative shrink-0">
+              <div
+                className="w-24 h-24 rounded-full overflow-hidden ring-4 ring-[#11141E] shadow-2xl flex items-center justify-center text-2xl font-extrabold text-white"
+                style={{
+                  backgroundColor: profile?.avatar_color || "#FF4D4D",
+                }}
+              >
+                {profile?.avatar_url ? (
+                  <img
+                    src={profile.avatar_url}
+                    alt={profile.display_name}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  initials
+                )}
+              </div>
+              <span
+                className="absolute bottom-1 right-1 w-4 h-4 rounded-full bg-[#22C55E] ring-[3px] ring-[#11141E] shadow-md"
+                title="В сети"
+              />
             </div>
 
             {loading && (
               <div className="inline-flex items-center gap-1.5 text-xs text-zinc-400 pb-2">
                 <Loader2 className="w-3.5 h-3.5 animate-spin accent-text" />
-                <span>Загрузка...</span>
+                <span>Обновление...</span>
               </div>
             )}
           </div>
@@ -404,7 +412,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     className="velvet-btn py-2.5 px-3 text-xs"
                   >
                     <MessageCircle className="w-4 h-4" />
-                    <span>💬 Написать в ЛС</span>
+                    <span>💬 Написать</span>
                   </button>
                   <button
                     type="button"

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
+  Clock,
   Film,
   Loader2,
   MessageCircle,
@@ -14,9 +15,11 @@ import {
 } from "lucide-react";
 import { useRoomStore } from "../store/roomStore";
 import type { RoomMode } from "../types/protocol";
-import type {
-  WsDmDeletedDetail,
-  WsDmReceivedDetail,
+import {
+  sendTypingIndicator,
+  type WsDmDeletedDetail,
+  type WsDmReceivedDetail,
+  type WsDmTypingDetail,
 } from "../hooks/useUserSocket";
 import { wsToHttpOrigin, type AuthSession } from "./AuthScreen";
 
@@ -238,12 +241,15 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     null
   );
   const [dmReactions, setDmReactions] = useState<Record<string, string[]>>({});
-  const [sendingDm, setSendingDm] = useState(false);
   const [invitingBusy, setInvitingBusy] = useState(false);
+  const [deleteModalMsg, setDeleteModalMsg] = useState<DmMessage | null>(null);
+  const [isFriendTyping, setIsFriendTyping] = useState(false);
 
   const dmEndRef = useRef<HTMLDivElement>(null);
   const dmInputRef = useRef<HTMLInputElement>(null);
   const prevMsgCountRef = useRef(0);
+  const lastTypingSentRef = useRef(0);
+  const typingClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectedUsernameRef = useRef<string | null>(selectedUsername);
   selectedUsernameRef.current = selectedUsername;
   const messagesByFriendRef = useRef(messagesByFriend);
@@ -321,7 +327,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
         const seenIds = new Set<string>();
         for (const list of Object.values(cachedMsgsMap)) {
           for (const msg of list) {
-            if (msg && msg.id && !seenIds.has(msg.id)) {
+            if (msg && msg.id && !msg.id.startsWith("temp-") && !seenIds.has(msg.id)) {
               seenIds.add(msg.id);
               allCachedMessages.push(msg);
             }
@@ -365,7 +371,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     };
   }, [currentUsername, origin, session.token, fetchFriends]);
 
-  // Realtime User WebSocket listeners: instant DM receive, instant DM deletion, instant friend updates
+  // Realtime User WebSocket listeners: instant DM receive, instant DM deletion, typing indicator, friend updates
   useEffect(() => {
     const onWsDmReceived = (e: Event) => {
       const detail = (e as CustomEvent<WsDmReceivedDetail>).detail;
@@ -373,18 +379,44 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
       if (!msg?.id) return;
 
       const meLower = currentUsername.toLowerCase();
+      const fromLower = msg.from_username.toLowerCase();
       const friendKey =
-        msg.from_username.toLowerCase() === meLower
+        fromLower === meLower
           ? msg.to_username.toLowerCase()
-          : msg.from_username.toLowerCase();
+          : fromLower;
       if (!friendKey) return;
+
+      if (fromLower === selectedUsernameRef.current?.toLowerCase()) {
+        setIsFriendTyping(false);
+        if (typingClearTimerRef.current !== null) {
+          clearTimeout(typingClearTimerRef.current);
+          typingClearTimerRef.current = null;
+        }
+      }
+
+      const mergeConfirmed = (list: DmMessage[]): DmMessage[] => {
+        if (list.some((m) => m.id === msg.id)) return list;
+        if (fromLower === meLower) {
+          const tempIdx = list.findIndex(
+            (m) => m.id.startsWith("temp-") && m.text === msg.text
+          );
+          if (tempIdx >= 0) {
+            const copy = [...list];
+            copy[tempIdx] = msg;
+            return copy.sort(
+              (a, b) => (a.timestamp_ms || 0) - (b.timestamp_ms || 0)
+            );
+          }
+        }
+        return [...list, msg].sort(
+          (a, b) => (a.timestamp_ms || 0) - (b.timestamp_ms || 0)
+        );
+      };
 
       setMessagesByFriend((prev) => {
         const list = prev[friendKey] ?? [];
-        if (list.some((m) => m.id === msg.id)) return prev;
-        const nextList = [...list, msg].sort(
-          (a, b) => (a.timestamp_ms || 0) - (b.timestamp_ms || 0)
-        );
+        const nextList = mergeConfirmed(list);
+        if (nextList === list) return prev;
         const nextMap = { ...prev, [friendKey]: nextList };
         writeSocialCache(currentUsername, {
           friends: friendsRef.current,
@@ -395,12 +427,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
       });
 
       if (selectedUsernameRef.current?.toLowerCase() === friendKey) {
-        setMessages((prev) => {
-          if (prev.some((m) => m.id === msg.id)) return prev;
-          return [...prev, msg].sort(
-            (a, b) => (a.timestamp_ms || 0) - (b.timestamp_ms || 0)
-          );
-        });
+        setMessages((prev) => mergeConfirmed(prev));
       }
     };
 
@@ -416,14 +443,10 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
       );
 
       setMessagesByFriend((prev) => {
-        let changed = false;
         const nextMap: Record<string, DmMessage[]> = {};
         for (const [k, list] of Object.entries(prev)) {
-          const filtered = list.filter((m) => m.id !== messageId);
-          if (filtered.length !== list.length) changed = true;
-          nextMap[k] = filtered;
+          nextMap[k] = list.filter((m) => m.id !== messageId);
         }
-        if (!changed) return prev;
         writeSocialCache(currentUsername, {
           friends: friendsRef.current,
           messagesByFriend: nextMap,
@@ -431,6 +454,24 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
         });
         return nextMap;
       });
+
+      setDeleteModalMsg((prev) => (prev?.id === messageId ? null : prev));
+    };
+
+    const onWsDmTyping = (e: Event) => {
+      const detail = (e as CustomEvent<WsDmTypingDetail>).detail;
+      const fromUser = detail?.from_username?.trim().toLowerCase();
+      if (!fromUser) return;
+      if (fromUser !== selectedUsernameRef.current?.toLowerCase()) return;
+
+      setIsFriendTyping(true);
+      if (typingClearTimerRef.current !== null) {
+        clearTimeout(typingClearTimerRef.current);
+      }
+      typingClearTimerRef.current = setTimeout(() => {
+        typingClearTimerRef.current = null;
+        setIsFriendTyping(false);
+      }, 3500);
     };
 
     const onWsFriendUpdate = () => {
@@ -439,11 +480,17 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
 
     window.addEventListener("velvetsync:ws-dm-received", onWsDmReceived);
     window.addEventListener("velvetsync:ws-dm-deleted", onWsDmDeleted);
+    window.addEventListener("velvetsync:ws-dm-typing", onWsDmTyping);
     window.addEventListener("velvetsync:ws-friend-update", onWsFriendUpdate);
     return () => {
       window.removeEventListener("velvetsync:ws-dm-received", onWsDmReceived);
       window.removeEventListener("velvetsync:ws-dm-deleted", onWsDmDeleted);
+      window.removeEventListener("velvetsync:ws-dm-typing", onWsDmTyping);
       window.removeEventListener("velvetsync:ws-friend-update", onWsFriendUpdate);
+      if (typingClearTimerRef.current !== null) {
+        clearTimeout(typingClearTimerRef.current);
+        typingClearTimerRef.current = null;
+      }
     };
   }, [currentUsername, fetchFriends]);
 
@@ -495,22 +542,33 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
               );
             }
           }
-          // Server is the source of truth: replace local list so deleted messages never resurrect from cache
+          // Server is the source of truth: replace local list so deleted messages never resurrect from cache,
+          // while preserving any in-flight optimistic temp messages
           const sortedRemote = [...data]
             .filter((m) => m && m.id)
             .sort((a, b) => (a.timestamp_ms || 0) - (b.timestamp_ms || 0));
 
+          const keepPending = (list: DmMessage[]): DmMessage[] => {
+            const pending = list.filter((m) => m.id.startsWith("temp-"));
+            return pending.length > 0
+              ? [...sortedRemote, ...pending].sort(
+                  (a, b) => (a.timestamp_ms || 0) - (b.timestamp_ms || 0)
+                )
+              : sortedRemote;
+          };
+
           setMessagesByFriend((prev) => {
-            const nextMap = { ...prev, [key]: sortedRemote };
+            const nextList = keepPending(prev[key] ?? []);
+            const nextMap = { ...prev, [key]: nextList };
             writeSocialCache(currentUsername, {
               friends: friendsRef.current,
-              messagesByFriend: nextMap,
+              messagesByFriend: { ...prev, [key]: sortedRemote },
               updatedAt: Date.now(),
             });
             return nextMap;
           });
           if (selectedUsernameRef.current?.toLowerCase() === key) {
-            setMessages(sortedRemote);
+            setMessages((prev) => keepPending(prev));
           }
         }
       } catch {
@@ -524,6 +582,12 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
 
   // Hydrate cached DMs instantly on friend select, then lightweight fallback poll every 12s
   useEffect(() => {
+    setIsFriendTyping(false);
+    setDeleteModalMsg(null);
+    if (typingClearTimerRef.current !== null) {
+      clearTimeout(typingClearTimerRef.current);
+      typingClearTimerRef.current = null;
+    }
     if (!selectedUsername) {
       setMessages([]);
       prevMsgCountRef.current = 0;
@@ -645,13 +709,23 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (!deleteModalMsg) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDeleteModalMsg(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [deleteModalMsg]);
+
   const sendDmPayload = async (
     username: string,
     payload: {
       text: string;
       room_invite_code?: string;
       room_invite_mode?: RoomMode;
-    }
+    },
+    tempId?: string
   ): Promise<DmMessage | null> => {
     const res = await fetch(
       `${origin}/api/dm/${encodeURIComponent(username)}`,
@@ -665,21 +739,34 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     const created = (await res.json().catch(() => null)) as DmMessage | null;
     if (created && created.id) {
       const key = username.toLowerCase();
-      setMessages((prev) =>
-        prev.some((m) => m.id === created.id) ? prev : [...prev, created]
-      );
+      const reconcile = (list: DmMessage[]): DmMessage[] => {
+        const withoutTemp = tempId ? list.filter((m) => m.id !== tempId) : list;
+        if (withoutTemp.some((m) => m.id === created.id)) return withoutTemp;
+        return [...withoutTemp, created].sort(
+          (a, b) => (a.timestamp_ms || 0) - (b.timestamp_ms || 0)
+        );
+      };
+      if (selectedUsernameRef.current?.toLowerCase() === key) {
+        setMessages((prev) => reconcile(prev));
+      }
       setMessagesByFriend((prev) => {
-        const list = prev[key] ?? [];
-        if (list.some((m) => m.id === created.id)) return prev;
-        return { ...prev, [key]: [...list, created] };
+        const nextList = reconcile(prev[key] ?? []);
+        const nextMap = { ...prev, [key]: nextList };
+        writeSocialCache(currentUsername, {
+          friends: friendsRef.current,
+          messagesByFriend: nextMap,
+          updatedAt: Date.now(),
+        });
+        return nextMap;
       });
     }
     return created;
   };
 
-  const handleDeleteDm = async (msgId: string) => {
+  const handleDeleteDm = async (msgId: string, scope: "me" | "all" = "me") => {
     if (!selectedFriend) return;
     const key = selectedFriend.username.toLowerCase();
+    setDeleteModalMsg(null);
     setMessages((prev) => prev.filter((m) => m.id !== msgId));
     setMessagesByFriend((prev) => {
       const nextMap = {
@@ -693,11 +780,12 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
       });
       return nextMap;
     });
+    if (msgId.startsWith("temp-")) return;
     try {
       const res = await fetch(
         `${origin}/api/dm/${encodeURIComponent(
           selectedFriend.username
-        )}/${encodeURIComponent(msgId)}`,
+        )}/${encodeURIComponent(msgId)}?scope=${scope}`,
         {
           method: "DELETE",
           headers: {
@@ -737,25 +825,53 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     const text = draft.trim();
     if (!text) return;
 
+    const targetUsername = selectedFriend.username;
+    const key = targetUsername.toLowerCase();
     const payloadText = replyTo
       ? `> ${replyTo.author}: ${replyTo.text.replace(/\s+/g, " ").slice(0, 80)}\n${text}`
       : text;
 
-    setSendingDm(true);
+    const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const optimisticMsg: DmMessage = {
+      id: tempId,
+      from_username: currentUsername,
+      to_username: targetUsername,
+      text: payloadText,
+      timestamp_ms: Date.now(),
+    };
+
+    // Optimistic instant display (Telegram-style)
+    setDraft("");
+    setReplyTo(null);
+    setMessages((prev) => [...prev, optimisticMsg]);
+    setMessagesByFriend((prev) => ({
+      ...prev,
+      [key]: [...(prev[key] ?? []), optimisticMsg],
+    }));
+
+    const removeTemp = () => {
+      setMessages((prev) => prev.filter((m) => m.id !== tempId));
+      setMessagesByFriend((prev) => ({
+        ...prev,
+        [key]: (prev[key] ?? []).filter((m) => m.id !== tempId),
+      }));
+    };
+
     try {
-      const created = await sendDmPayload(selectedFriend.username, {
-        text: payloadText,
-      });
-      if (created) {
-        setDraft("");
-        setReplyTo(null);
-      } else {
+      const created = await sendDmPayload(
+        targetUsername,
+        { text: payloadText },
+        tempId
+      );
+      if (!created) {
+        removeTemp();
+        setDraft((prev) => (prev ? prev : text));
         pushToast("Не удалось отправить сообщение", "error");
       }
     } catch {
+      removeTemp();
+      setDraft((prev) => (prev ? prev : text));
       pushToast("Сервер недоступен", "error");
-    } finally {
-      setSendingDm(false);
     }
   };
 
@@ -1101,11 +1217,19 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                     <div className="text-sm font-bold text-white hover:underline truncate">
                       {selectedFriend.display_name}
                     </div>
-                    <div className="text-[11px] text-zinc-400 truncate">
-                      {selectedFriend.status_text ||
-                        (selectedFriend.online
-                          ? "Онлайн"
-                          : `@${selectedFriend.username}`)}
+                    <div className="text-[11px] truncate">
+                      {isFriendTyping ? (
+                        <span className="inline-flex items-center gap-1 text-emerald-400 font-medium animate-pulse">
+                          <span>печатает...</span>
+                        </span>
+                      ) : (
+                        <span className="text-zinc-400">
+                          {selectedFriend.status_text ||
+                            (selectedFriend.online
+                              ? "Онлайн"
+                              : `@${selectedFriend.username}`)}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </button>
@@ -1196,6 +1320,10 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                         )}
 
                         <div
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setDeleteModalMsg(msg);
+                          }}
                           className={`relative max-w-[82%] rounded-2xl px-3.5 py-2 border space-y-1.5 ${
                             isMine
                               ? isGrouped
@@ -1259,17 +1387,15 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                                 📋
                               </button>
                             )}
-                            {isMine && (
-                              <button
-                                type="button"
-                                onClick={() => void handleDeleteDm(msg.id)}
-                                className="px-1 py-0.5 rounded-md text-[11px] text-zinc-300 hover:text-red-300 hover:bg-white/10"
-                                title="Удалить сообщение"
-                                aria-label="Удалить сообщение"
-                              >
-                                🗑️
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => setDeleteModalMsg(msg)}
+                              className="px-1 py-0.5 rounded-md text-[11px] text-zinc-300 hover:text-red-300 hover:bg-white/10"
+                              title="Удалить сообщение"
+                              aria-label="Удалить сообщение"
+                            >
+                              🗑️
+                            </button>
                           </div>
 
                           {msg.text &&
@@ -1365,8 +1491,14 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                                 </button>
                               ))}
                             </div>
-                            <span className="text-[10px] text-zinc-400 font-mono shrink-0">
-                              {formatClock(msg.timestamp_ms)}
+                            <span className="inline-flex items-center gap-1 text-[10px] text-zinc-400 font-mono shrink-0">
+                              <span>{formatClock(msg.timestamp_ms)}</span>
+                              {msg.id.startsWith("temp-") && (
+                                <Clock
+                                  className="w-3 h-3 text-zinc-400 animate-pulse"
+                                  aria-label="Отправка..."
+                                />
+                              )}
                             </span>
                           </div>
                         </div>
@@ -1419,22 +1551,29 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                     ref={dmInputRef}
                     type="text"
                     value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      setDraft(nextVal);
+                      if (
+                        selectedFriend &&
+                        nextVal.trim().length > 0 &&
+                        Date.now() - lastTypingSentRef.current >= 2000
+                      ) {
+                        lastTypingSentRef.current = Date.now();
+                        sendTypingIndicator(selectedFriend.username);
+                      }
+                    }}
                     placeholder={`Написать ${selectedFriend.display_name}...`}
                     maxLength={800}
                     className="glass-input py-2 px-3.5 text-xs rounded-2xl flex-1"
                   />
                   <button
                     type="submit"
-                    disabled={sendingDm || !draft.trim()}
+                    disabled={!draft.trim()}
                     className="velvet-btn p-2.5 rounded-2xl shrink-0"
                     aria-label="Отправить сообщение"
                   >
-                    {sendingDm ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Send className="w-4 h-4" />
-                    )}
+                    <Send className="w-4 h-4" />
                   </button>
                 </form>
               </div>
@@ -1442,6 +1581,79 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* Telegram-style Liquid Glass Delete Confirmation Modal */}
+      {deleteModalMsg && selectedFriend && (
+        <div
+          className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/65 backdrop-blur-md animate-fade-in"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setDeleteModalMsg(null);
+          }}
+        >
+          <div className="glass-panel glow-border rounded-3xl w-full max-w-sm p-5 shadow-2xl animate-modal-in space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-2xl bg-[#FF4D4D]/15 border border-[#FF4D4D]/35 flex items-center justify-center text-[#FF6B6B] shrink-0">
+                  <Trash2 className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-white">
+                    Удалить сообщение?
+                  </h3>
+                  <p className="text-[11px] text-zinc-400">
+                    Выберите способ удаления
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteModalMsg(null)}
+                className="p-1.5 rounded-xl text-zinc-400 hover:text-white hover:bg-white/10 transition-colors"
+                aria-label="Закрыть"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {deleteModalMsg.text && (
+              <div className="px-3 py-2 rounded-2xl bg-black/35 border border-white/[0.08] text-xs text-zinc-300 line-clamp-2 break-words">
+                {parseReplyMessage(deleteModalMsg.text)?.body ||
+                  deleteModalMsg.text}
+              </div>
+            )}
+
+            <div className="flex flex-col gap-2">
+              {deleteModalMsg.from_username.toLowerCase() ===
+                currentUsername.toLowerCase() && (
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteDm(deleteModalMsg.id, "all")}
+                  className="w-full py-2.5 px-4 rounded-2xl text-xs font-semibold bg-[#FF4D4D]/20 hover:bg-[#FF4D4D]/30 border border-[#FF4D4D]/50 text-[#FF8585] hover:text-white transition-all flex items-center justify-center gap-2"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Удалить у всех</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleDeleteDm(deleteModalMsg.id, "me")}
+                className="w-full py-2.5 px-4 rounded-2xl text-xs font-semibold glass-btn justify-center"
+              >
+                <span>Удалить только у себя</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setDeleteModalMsg(null)}
+                className="w-full py-2 px-4 rounded-2xl text-xs font-medium text-zinc-400 hover:text-white hover:bg-white/[0.06] transition-colors"
+              >
+                Отмена
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

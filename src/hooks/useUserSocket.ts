@@ -28,6 +28,29 @@ export interface WsDmDeletedDetail {
   message_id: string;
 }
 
+export interface WsDmTypingDetail {
+  from_username: string;
+}
+
+let activeUserWs: WebSocket | null = null;
+
+export function sendTypingIndicator(toUsername: string): void {
+  const clean = toUsername.trim();
+  if (!clean || !activeUserWs || activeUserWs.readyState !== WebSocket.OPEN) {
+    return;
+  }
+  try {
+    activeUserWs.send(
+      JSON.stringify({
+        type: "typing",
+        to_username: clean,
+      })
+    );
+  } catch {
+    // Ignore transient send errors
+  }
+}
+
 export interface WsIncomingCallDetail {
   call: IncomingCall;
 }
@@ -121,6 +144,7 @@ export function useUserSocket(
           socket.close();
           return;
         }
+        activeUserWs = socket;
         backoffMs = INITIAL_BACKOFF_MS;
         if (keepaliveTimer !== null) clearInterval(keepaliveTimer);
         keepaliveTimer = setInterval(() => {
@@ -212,6 +236,17 @@ export function useUserSocket(
               },
             })
           );
+        } else if (
+          eventType === "dm_typing" &&
+          typeof payload.from_username === "string"
+        ) {
+          window.dispatchEvent(
+            new CustomEvent<WsDmTypingDetail>("velvetsync:ws-dm-typing", {
+              detail: {
+                from_username: payload.from_username,
+              },
+            })
+          );
         } else if (eventType === "friend_update") {
           window.dispatchEvent(
             new CustomEvent<WsFriendUpdateDetail>(
@@ -236,6 +271,9 @@ export function useUserSocket(
         if (ws === socket) {
           ws = null;
         }
+        if (activeUserWs === socket) {
+          activeUserWs = null;
+        }
         if (!disposed) {
           scheduleReconnect();
         }
@@ -256,6 +294,9 @@ export function useUserSocket(
           ws.close();
         } catch {
           // Ignore close errors
+        }
+        if (activeUserWs === ws) {
+          activeUserWs = null;
         }
         ws = null;
       }

@@ -57,6 +57,10 @@ const PASSWORD_HASH_ROUNDS: usize = 10_000;
 const DEFAULT_AUTH_SECRET: &str = "velvetsync-stable-session-key-v1";
 const AUDIO_CACHE_TTL_MS: u64 = 30 * 60 * 1000;
 const MAX_AUDIO_CACHE_ENTRIES: usize = 512;
+const AUDIO_DISK_CACHE_DIR: &str = "audio_cache";
+const AUDIO_DISK_CACHE_MIN_SERVE_BYTES: u64 = 16 * 1024;
+const AUDIO_DISK_CACHE_MIN_COMMIT_BYTES: u64 = 32 * 1024;
+const AUDIO_DISK_CACHE_MAX_FILES: usize = 80;
 const MAX_SOUNDBOARD_ID_CHARS: usize = 32;
 const DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
@@ -127,6 +131,8 @@ pub struct UserProfileResponse {
     pub favorite_movie: String,
     pub badges: Vec<String>,
     pub best_scores: HashMap<String, u64>,
+    #[serde(default)]
+    pub online: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -212,6 +218,8 @@ pub struct DirectMessageItem {
     pub room_invite_code: Option<String>,
     pub room_invite_mode: Option<RoomMode>,
     pub timestamp_ms: u64,
+    #[serde(default)]
+    pub hidden_for: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -865,8 +873,27 @@ async fn handle_user_socket(
                 if trimmed == "ping" {
                     let _ = tx.send("pong".to_string());
                 } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    if v.get("type").and_then(|t| t.as_str()) == Some("ping") {
-                        let _ = tx.send(serde_json::json!({ "type": "pong" }).to_string());
+                    match v.get("type").and_then(|t| t.as_str()) {
+                        Some("ping") => {
+                            let _ = tx.send(serde_json::json!({ "type": "pong" }).to_string());
+                        }
+                        Some("typing") => {
+                            if let Some(to_raw) = v.get("to_username").and_then(|u| u.as_str()) {
+                                let to_key = to_raw.trim().to_ascii_lowercase();
+                                if !to_key.is_empty() && to_key != user_key {
+                                    push_user_event(
+                                        &state,
+                                        &to_key,
+                                        serde_json::json!({
+                                            "type": "dm_typing",
+                                            "from_username": user_key,
+                                        }),
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2567,6 +2594,7 @@ async fn update_profile_handler(
 fn build_user_profile_response(
     stored: &StoredUser,
     leaderboard: &HashMap<String, Vec<LeaderboardEntry>>,
+    online: bool,
 ) -> UserProfileResponse {
     let mut best_scores: HashMap<String, u64> = HashMap::new();
     for (game, entries) in leaderboard {
@@ -2618,6 +2646,7 @@ fn build_user_profile_response(
         favorite_movie: stored.favorite_movie.clone(),
         badges,
         best_scores,
+        online,
     }
 }
 
@@ -2625,21 +2654,52 @@ async fn get_profile_handler(
     State(state): State<AppState>,
     Path(username): Path<String>,
 ) -> Response {
-    let key = username.trim().to_ascii_lowercase();
+    let key = username.trim().to_lowercase();
     if key.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "Укажите логин пользователя");
     }
 
-    let stored = {
+    let (stored, has_session) = {
         let auth = state.auth.read().await;
-        auth.users.get(&key).cloned()
+        let found = auth.users.get(&key).cloned().or_else(|| {
+            auth.users
+                .values()
+                .find(|u| u.user.display_name.trim().to_lowercase() == key)
+                .cloned()
+        });
+        let has_session = found.as_ref().is_some_and(|s| {
+            let uname_low = s.user.username.to_ascii_lowercase();
+            auth.sessions
+                .values()
+                .any(|u| u.eq_ignore_ascii_case(&uname_low))
+        });
+        (found, has_session)
     };
     let Some(stored) = stored else {
         return json_error(StatusCode::NOT_FOUND, "Пользователь не найден");
     };
 
+    let user_key_lower = stored.user.username.to_ascii_lowercase();
+    let display_lower = stored.user.display_name.trim().to_lowercase();
+    let has_socket = {
+        let sockets = state.user_sockets.read().await;
+        sockets.get(&user_key_lower).is_some_and(|v| !v.is_empty())
+    };
+    let in_room = if has_socket || has_session {
+        false
+    } else {
+        let rooms = state.rooms.read().await;
+        rooms.values().any(|room| {
+            room.peers.values().any(|p| {
+                let nick_low = p.info.nickname.trim().to_lowercase();
+                nick_low == user_key_lower || nick_low == display_lower
+            })
+        })
+    };
+    let online = has_socket || has_session || in_room;
+
     let lb = state.leaderboard.read().await;
-    let profile = build_user_profile_response(&stored, &lb);
+    let profile = build_user_profile_response(&stored, &lb, online);
     (StatusCode::OK, Json(profile)).into_response()
 }
 
@@ -2753,7 +2813,7 @@ async fn save_profile_handler(
     };
 
     let lb = state.leaderboard.read().await;
-    let profile = build_user_profile_response(&updated_stored, &lb);
+    let profile = build_user_profile_response(&updated_stored, &lb, true);
     (StatusCode::OK, Json(profile)).into_response()
 }
 
@@ -2927,6 +2987,7 @@ async fn notifications_handler(
             .flat_map(|q| q.iter())
             .filter(|m| {
                 m.to_username.eq_ignore_ascii_case(&key)
+                    && !m.hidden_for.iter().any(|u| u.eq_ignore_ascii_case(&key))
                     && now.saturating_sub(m.timestamp_ms) <= RECENT_DM_WINDOW_MS
             })
             .map(|m| {
@@ -3625,7 +3686,16 @@ async fn get_dm_handler(
     let messages: Vec<DirectMessageItem> = auth
         .direct_messages
         .get(&pair)
-        .map(|q| q.iter().cloned().collect())
+        .map(|q| {
+            q.iter()
+                .filter(|m| {
+                    !m.hidden_for
+                        .iter()
+                        .any(|u| u.eq_ignore_ascii_case(&current_key))
+                })
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default();
 
     (StatusCode::OK, Json(messages)).into_response()
@@ -3681,6 +3751,7 @@ async fn send_dm_handler(
         room_invite_code: clean_invite_code,
         room_invite_mode: payload.room_invite_mode,
         timestamp_ms: now_ms(),
+        hidden_for: Vec::new(),
     };
 
     let pair = dm_pair_key(&current_key, &target_key);
@@ -3706,13 +3777,29 @@ async fn send_dm_handler(
     (StatusCode::OK, Json(item)).into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct DeleteDmQuery {
+    scope: Option<String>,
+}
+
 async fn delete_dm_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((username, message_id)): Path<(String, String)>,
+    Query(query): Query<DeleteDmQuery>,
 ) -> Response {
     let Some(token) = extract_bearer_token(&headers) else {
         return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
+    };
+
+    let scope = match query
+        .scope
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("me") => "me",
+        _ => "all",
     };
 
     let target_key = username.trim().to_ascii_lowercase();
@@ -3735,6 +3822,33 @@ async fn delete_dm_handler(
         return json_error(StatusCode::NOT_FOUND, "Сообщение не найдено");
     };
 
+    if scope == "me" {
+        if !queue[pos]
+            .hidden_for
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(&current_key))
+        {
+            queue[pos].hidden_for.push(current_key.clone());
+        }
+        auth.persist_social();
+        drop(auth);
+
+        let event = serde_json::json!({
+            "type": "dm_deleted",
+            "from_username": current_key,
+            "to_username": target_key,
+            "message_id": trimmed_id,
+            "scope": "me",
+        });
+        push_user_event(&state, &current_key, event).await;
+
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "deleted": true, "scope": "me" })),
+        )
+            .into_response();
+    }
+
     if !queue[pos].from_username.eq_ignore_ascii_case(&current_key) {
         return json_error(StatusCode::FORBIDDEN, "Можно удалять только свои сообщения");
     }
@@ -3748,13 +3862,18 @@ async fn delete_dm_handler(
         "from_username": current_key,
         "to_username": target_key,
         "message_id": trimmed_id,
+        "scope": "all",
     });
     push_user_event(&state, &target_key, event.clone()).await;
     if target_key != current_key {
         push_user_event(&state, &current_key, event).await;
     }
 
-    (StatusCode::OK, Json(serde_json::json!({ "deleted": true }))).into_response()
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "deleted": true, "scope": "all" })),
+    )
+        .into_response()
 }
 
 async fn social_sync_handler(
@@ -3898,6 +4017,180 @@ async fn resolve_upstream_audio_url(target: &str) -> Result<String, String> {
     run_yt_dlp_get_url(target, &[]).await
 }
 
+fn parse_byte_range(range_header: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let trimmed = range_header.trim();
+    let spec = trimmed
+        .strip_prefix("bytes=")
+        .or_else(|| trimmed.strip_prefix("BYTES="))?;
+    let first_range = spec.split(',').next()?.trim();
+    let (start_str, end_str) = first_range.split_once('-')?;
+
+    if start_str.is_empty() {
+        let suffix: u64 = end_str.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+
+    let start: u64 = start_str.trim().parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_str.trim().is_empty() {
+        total_len - 1
+    } else {
+        let parsed_end: u64 = end_str.trim().parse().ok()?;
+        parsed_end.min(total_len - 1)
+    };
+    if start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+async fn prune_audio_cache_dir(cache_dir: PathBuf, max_files: usize) {
+    let Ok(mut entries) = tokio::fs::read_dir(&cache_dir).await else {
+        return;
+    };
+    let mut mp3_files: Vec<(PathBuf, SystemTime)> = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let is_mp3 = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp3"));
+        if !is_mp3 {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata().await {
+            if meta.is_file() {
+                let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                mp3_files.push((path, modified));
+            }
+        }
+    }
+    if mp3_files.len() <= max_files {
+        return;
+    }
+    mp3_files.sort_by_key(|(_, modified)| *modified);
+    let to_remove = mp3_files.len() - max_files;
+    for (path, _) in mp3_files.into_iter().take(to_remove) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
+async fn serve_cached_audio_file(path: &PathBuf, req_headers: &HeaderMap) -> Option<Response> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if !meta.is_file() || meta.len() <= AUDIO_DISK_CACHE_MIN_SERVE_BYTES {
+        return None;
+    }
+    let total_len = meta.len();
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    if let Some(range_val) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        let Some((start, end)) = parse_byte_range(range_val, total_len) else {
+            return Some(
+                Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
+                    .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response()),
+            );
+        };
+
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return None;
+        }
+        let chunk_len = end - start + 1;
+        let reader = file.take(chunk_len);
+        let stream = futures_util::stream::try_unfold(reader, |mut r| async move {
+            let mut buf = vec![0u8; 32 * 1024];
+            match r.read(&mut buf).await {
+                Ok(0) => Ok(None),
+                Ok(n) => {
+                    buf.truncate(n);
+                    Ok(Some((buf, r)))
+                }
+                Err(e) => Err(e),
+            }
+        });
+
+        return Some(
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, "audio/mpeg")
+                .header(header::CONTENT_LENGTH, chunk_len.to_string())
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total_len}"),
+                )
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
+                .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+                .body(Body::from_stream(stream))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        );
+    }
+
+    let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+        let mut buf = vec![0u8; 32 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => Ok(None),
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(Some((buf, f)))
+            }
+            Err(e) => Err(e),
+        }
+    });
+
+    Some(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "audio/mpeg")
+            .header(header::CONTENT_LENGTH, total_len.to_string())
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
+            .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    )
+}
+
 async fn audio_stream_handler(
     State(state): State<AppState>,
     Query(params): Query<AudioStreamQuery>,
@@ -3906,6 +4199,15 @@ async fn audio_stream_handler(
     let Some(target) = normalize_audio_stream_target(&params.q) else {
         return json_error(StatusCode::BAD_REQUEST, "Параметр q обязателен (до 512 символов)");
     };
+
+    let cache_hash = sha256_hex(&target.to_ascii_lowercase());
+    let cache_dir = PathBuf::from(AUDIO_DISK_CACHE_DIR);
+    let _ = tokio::fs::create_dir_all(&cache_dir).await;
+    let cached_file_path = cache_dir.join(format!("{cache_hash}.mp3"));
+
+    if let Some(cached_resp) = serve_cached_audio_file(&cached_file_path, &req_headers).await {
+        return cached_resp;
+    }
 
     let now = now_ms();
     let cached_url = {
@@ -3949,6 +4251,7 @@ async fn audio_stream_handler(
     }
 
     // If upstream is an HLS .m3u8 stream (e.g. SoundCloud hls_aac_160k), remux/transcode live to MP3 via ffmpeg
+    // while simultaneously writing to SSD cache for instant future playback & seeking.
     if parsed_url.path().to_ascii_lowercase().contains(".m3u8")
         || upstream_url.to_ascii_lowercase().contains(".m3u8")
     {
@@ -3965,7 +4268,7 @@ async fn audio_stream_handler(
             .arg("-c:a")
             .arg("libmp3lame")
             .arg("-b:a")
-            .arg("160k")
+            .arg("128k")
             .arg("-f")
             .arg("mp3")
             .arg("pipe:1")
@@ -3976,19 +4279,55 @@ async fn audio_stream_handler(
         match ff.spawn() {
             Ok(mut child) => {
                 if let Some(stdout) = child.stdout.take() {
-                    use tokio::io::AsyncReadExt;
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let tmp_path = cache_dir
+                        .join(format!("{cache_hash}.{}.mp3.tmp", Uuid::new_v4().simple()));
+                    let tmp_file = tokio::fs::File::create(&tmp_path).await.ok();
+                    let tmp_guard = tmp_file.as_ref().map(|_| TempFileGuard::new(tmp_path.clone()));
+                    let final_path = cached_file_path.clone();
+                    let dir_for_prune = cache_dir.clone();
+
                     let reader_stream = futures_util::stream::try_unfold(
-                        (stdout, child),
-                        |(mut out, mut proc_child)| async move {
+                        (stdout, child, tmp_file, tmp_guard, tmp_path, final_path, dir_for_prune, 0u64),
+                        |(mut out, mut proc_child, mut tf, mut guard, tpath, fpath, cdir, mut written)| async move {
                             let mut buf = vec![0u8; 16 * 1024];
                             match out.read(&mut buf).await {
                                 Ok(0) => {
-                                    let _ = proc_child.wait().await;
+                                    if let Some(mut file) = tf.take() {
+                                        let _ = file.flush().await;
+                                        drop(file);
+                                    }
+                                    let exit_ok = proc_child
+                                        .wait()
+                                        .await
+                                        .map(|s| s.success())
+                                        .unwrap_or(false);
+                                    if exit_ok && written > AUDIO_DISK_CACHE_MIN_COMMIT_BYTES {
+                                        if tokio::fs::rename(&tpath, &fpath).await.is_ok() {
+                                            if let Some(ref mut g) = guard {
+                                                g.disarm();
+                                            }
+                                            tokio::spawn(prune_audio_cache_dir(
+                                                cdir,
+                                                AUDIO_DISK_CACHE_MAX_FILES,
+                                            ));
+                                        }
+                                    }
                                     Ok(None)
                                 }
                                 Ok(n) => {
                                     buf.truncate(n);
-                                    Ok(Some((buf, (out, proc_child))))
+                                    if let Some(ref mut file) = tf {
+                                        if file.write_all(&buf).await.is_ok() {
+                                            written = written.saturating_add(n as u64);
+                                        } else {
+                                            tf = None;
+                                        }
+                                    }
+                                    Ok(Some((
+                                        buf,
+                                        (out, proc_child, tf, guard, tpath, fpath, cdir, written),
+                                    )))
                                 }
                                 Err(e) => {
                                     let _ = proc_child.kill().await;
@@ -4014,6 +4353,7 @@ async fn audio_stream_handler(
         }
     }
 
+    let has_range = req_headers.contains_key(header::RANGE);
     let mut upstream_req = state.audio_client.get(parsed_url);
     if let Some(range) = req_headers.get(header::RANGE) {
         upstream_req = upstream_req.header(header::RANGE, range);
@@ -4036,6 +4376,12 @@ async fn audio_stream_handler(
         cache.remove(&target);
     }
 
+    let is_mp3_content = upstream_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("audio/mpeg"));
+
     let mut builder = Response::builder()
         .status(status)
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
@@ -4053,6 +4399,64 @@ async fn audio_stream_handler(
         if let Some(val) = upstream_resp.headers().get(&header_name) {
             builder = builder.header(header_name, val);
         }
+    }
+
+    if status == StatusCode::OK && !has_range && is_mp3_content {
+        use tokio::io::AsyncWriteExt;
+        let tmp_path = cache_dir.join(format!("{cache_hash}.{}.mp3.tmp", Uuid::new_v4().simple()));
+        let tmp_file = tokio::fs::File::create(&tmp_path).await.ok();
+        let tmp_guard = tmp_file.as_ref().map(|_| TempFileGuard::new(tmp_path.clone()));
+        let upstream_stream = upstream_resp.bytes_stream();
+        let tee_stream = futures_util::stream::try_unfold(
+            (
+                upstream_stream,
+                tmp_file,
+                tmp_guard,
+                tmp_path,
+                cached_file_path,
+                cache_dir,
+                0u64,
+            ),
+            |(mut st, mut tf, mut guard, tpath, fpath, cdir, mut written)| async move {
+                match st.next().await {
+                    Some(Ok(chunk)) => {
+                        if let Some(ref mut file) = tf {
+                            if file.write_all(&chunk).await.is_ok() {
+                                written = written.saturating_add(chunk.len() as u64);
+                            } else {
+                                tf = None;
+                            }
+                        }
+                        Ok(Some((
+                            chunk,
+                            (st, tf, guard, tpath, fpath, cdir, written),
+                        )))
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => {
+                        if let Some(mut file) = tf.take() {
+                            let _ = file.flush().await;
+                            drop(file);
+                        }
+                        if written > AUDIO_DISK_CACHE_MIN_COMMIT_BYTES {
+                            if tokio::fs::rename(&tpath, &fpath).await.is_ok() {
+                                if let Some(ref mut g) = guard {
+                                    g.disarm();
+                                }
+                                tokio::spawn(prune_audio_cache_dir(
+                                    cdir,
+                                    AUDIO_DISK_CACHE_MAX_FILES,
+                                ));
+                            }
+                        }
+                        Ok(None)
+                    }
+                }
+            },
+        );
+        return builder
+            .body(Body::from_stream(tee_stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
     let stream = upstream_resp.bytes_stream();
@@ -4682,5 +5086,35 @@ mod unit_tests {
         assert_eq!(body.incoming_calls[0].from_username, "yukoi");
         assert_eq!(body.incoming_calls[0].from_avatar_color, "#f43f5e");
         assert_eq!(body.incoming_calls[0].room_id, "CALL42");
+    }
+
+    #[test]
+    fn parses_http_byte_ranges_correctly() {
+        assert_eq!(parse_byte_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=500-", 1000), Some((500, 999)));
+        assert_eq!(parse_byte_range("bytes=500-9999", 1000), Some((500, 999)));
+        assert_eq!(parse_byte_range("bytes=-200", 1000), Some((800, 999)));
+        assert_eq!(parse_byte_range("bytes=-2000", 1000), Some((0, 999)));
+        assert_eq!(parse_byte_range("bytes=1000-1001", 1000), None);
+        assert_eq!(parse_byte_range("bytes=500-400", 1000), None);
+        assert_eq!(parse_byte_range("bytes=-0", 1000), None);
+        assert_eq!(parse_byte_range("items=0-10", 1000), None);
+        assert_eq!(parse_byte_range("bytes=0-0", 0), None);
+    }
+
+    #[test]
+    fn direct_message_deserializes_without_hidden_for() {
+        let legacy_json = r#"{
+            "id": "m1",
+            "from_username": "alice",
+            "to_username": "bob",
+            "text": "hello",
+            "room_invite_code": null,
+            "room_invite_mode": null,
+            "timestamp_ms": 1700000000000
+        }"#;
+        let parsed: DirectMessageItem =
+            serde_json::from_str(legacy_json).expect("legacy DM JSON should deserialize");
+        assert!(parsed.hidden_for.is_empty());
     }
 }

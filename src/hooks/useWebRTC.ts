@@ -82,8 +82,8 @@ interface RemoteVoicePipeline {
 
 interface RelayPeerAudio {
   inputNode: AudioNode;
+  workletNode: AudioWorkletNode | null;
   highpassNode: BiquadFilterNode | null;
-  presenceNode: BiquadFilterNode | null;
   compressorNode: DynamicsCompressorNode | null;
   gainNode: GainNode;
   studioMode: boolean;
@@ -148,6 +148,179 @@ function isIceConnected(pc: RTCPeerConnection): boolean {
   );
 }
 
+const VOICE_WORKLET_PROCESSOR_NAME = "velvetsync-voice-worklet";
+
+const VOICE_WORKLET_CODE = `
+class VelvetSyncVoiceWorklet extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.capacity = Math.max(24000, Math.ceil(sampleRate * 0.55));
+    this.ring = new Float32Array(this.capacity);
+    this.readIdx = 0;
+    this.writeIdx = 0;
+    this.available = 0;
+    this.primed = false;
+    this.targetBufferSamples = Math.round(sampleRate * 0.055);
+    this.fadeInTotal = Math.max(32, Math.round(sampleRate * 0.002));
+    this.fadeInRemaining = 0;
+    this.lastOutSample = 0;
+    this.underrunSamples = 0;
+    this.reprimeThreshold = Math.round(sampleRate * 0.02);
+
+    this.port.onmessage = (event) => {
+      const data = event.data;
+      if (!data) return;
+      if (data.type === "reset") {
+        this.readIdx = 0;
+        this.writeIdx = 0;
+        this.available = 0;
+        this.primed = false;
+        this.fadeInRemaining = 0;
+        this.lastOutSample = 0;
+        this.underrunSamples = 0;
+        return;
+      }
+      const samples = data.samples;
+      if (!samples || samples.length === 0) return;
+      const inRate =
+        typeof data.sampleRate === "number" && data.sampleRate > 0
+          ? data.sampleRate
+          : 32000;
+      this.pushResampled(samples, inRate);
+    };
+  }
+
+  pushSample(val) {
+    if (this.available >= this.capacity) {
+      this.readIdx = (this.readIdx + 1) % this.capacity;
+      this.available--;
+    }
+    this.ring[this.writeIdx] = val;
+    this.writeIdx = (this.writeIdx + 1) % this.capacity;
+    this.available++;
+  }
+
+  pushResampled(samples, inRate) {
+    const len = samples.length;
+    if (inRate === sampleRate) {
+      for (let i = 0; i < len; i++) {
+        this.pushSample(samples[i]);
+      }
+      return;
+    }
+
+    const ratio = inRate / sampleRate;
+    const outLen = Math.max(1, Math.round(len / ratio));
+    for (let i = 0; i < outLen; i++) {
+      const pos = i * ratio;
+      const idx0 = Math.floor(pos);
+      const c0 = idx0 < len ? idx0 : len - 1;
+      const c1 = c0 + 1 < len ? c0 + 1 : len - 1;
+      const frac = pos - idx0;
+      const s0 = samples[c0];
+      const s1 = samples[c1];
+      this.pushSample(s0 + (s1 - s0) * frac);
+    }
+  }
+
+  process(_inputs, outputs) {
+    const output = outputs[0];
+    if (!output || !output[0]) return true;
+    const channel = output[0];
+
+    if (!this.primed) {
+      if (this.available >= this.targetBufferSamples) {
+        this.primed = true;
+        this.fadeInRemaining = Math.min(this.fadeInTotal, this.available);
+        this.underrunSamples = 0;
+      } else {
+        for (let i = 0; i < channel.length; i++) {
+          this.lastOutSample *= 0.92;
+          if (Math.abs(this.lastOutSample) < 1e-5) this.lastOutSample = 0;
+          channel[i] = this.lastOutSample;
+        }
+        return true;
+      }
+    }
+
+    for (let i = 0; i < channel.length; i++) {
+      if (this.available > 0) {
+        let s = this.ring[this.readIdx];
+        this.readIdx = (this.readIdx + 1) % this.capacity;
+        this.available--;
+        if (this.fadeInRemaining > 0) {
+          const gain =
+            (this.fadeInTotal - this.fadeInRemaining) / this.fadeInTotal;
+          s *= gain;
+          this.fadeInRemaining--;
+        }
+        this.lastOutSample = s;
+        channel[i] = s;
+        this.underrunSamples = 0;
+      } else {
+        this.lastOutSample *= 0.92;
+        if (Math.abs(this.lastOutSample) < 1e-5) this.lastOutSample = 0;
+        channel[i] = this.lastOutSample;
+        this.underrunSamples++;
+      }
+    }
+
+    if (this.available === 0 && this.underrunSamples >= this.reprimeThreshold) {
+      this.primed = false;
+      this.underrunSamples = 0;
+    }
+
+    return true;
+  }
+}
+registerProcessor("${VOICE_WORKLET_PROCESSOR_NAME}", VelvetSyncVoiceWorklet);
+`;
+
+const voiceWorkletStateMap = new WeakMap<
+  AudioContext,
+  "pending" | "ready" | "failed"
+>();
+
+function ensureVoiceWorkletLoaded(ctx: AudioContext): void {
+  const existing = voiceWorkletStateMap.get(ctx);
+  if (existing) return;
+
+  if (!ctx.audioWorklet || typeof AudioWorkletNode === "undefined") {
+    voiceWorkletStateMap.set(ctx, "failed");
+    return;
+  }
+
+  voiceWorkletStateMap.set(ctx, "pending");
+  let blobUrl = "";
+  try {
+    const blob = new Blob([VOICE_WORKLET_CODE], {
+      type: "application/javascript",
+    });
+    blobUrl = URL.createObjectURL(blob);
+  } catch {
+    voiceWorkletStateMap.set(ctx, "failed");
+    return;
+  }
+
+  ctx.audioWorklet
+    .addModule(blobUrl)
+    .then(() => {
+      voiceWorkletStateMap.set(ctx, "ready");
+    })
+    .catch(() => {
+      voiceWorkletStateMap.set(ctx, "failed");
+    })
+    .finally(() => {
+      if (blobUrl) {
+        try {
+          URL.revokeObjectURL(blobUrl);
+        } catch {
+          // Ignore revoke errors
+        }
+      }
+    });
+}
+
 function downsampleToInt16LE(
   input: Float32Array,
   inputSampleRate: number,
@@ -156,8 +329,9 @@ function downsampleToInt16LE(
   if (inputSampleRate <= targetSampleRate) {
     const out = new Int16Array(input.length);
     for (let i = 0; i < input.length; i++) {
-      const clamped = Math.max(-1, Math.min(1, input[i]));
-      out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+      // Soft analog tanh limiter eliminates harsh digital clipping even at 150-200% mic gain
+      const limited = Math.tanh(input[i] * 0.92);
+      out[i] = limited < 0 ? limited * 0x8000 : limited * 0x7fff;
     }
     return out;
   }
@@ -173,38 +347,24 @@ function downsampleToInt16LE(
     const idx1 = Math.min(input.length - 1, idx0 + 1);
     const frac = pos - idx0;
     const sample = input[idx0] * (1 - frac) + input[idx1] * frac;
-    const clamped = Math.max(-1, Math.min(1, sample));
-    out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+    const limited = Math.tanh(sample * 0.92);
+    out[i] = limited < 0 ? limited * 0x8000 : limited * 0x7fff;
   }
 
   return out;
 }
 
-function applyEdgeFade(
-  samples: Float32Array,
-  sampleRate: number,
-  fadeMs = 3
-): void {
-  const fadeSamples = Math.min(
-    Math.floor((sampleRate * fadeMs) / 1000),
-    Math.floor(samples.length / 2)
-  );
-  if (fadeSamples <= 0) return;
-  for (let i = 0; i < fadeSamples; i++) {
-    const factor = i / fadeSamples;
-    samples[i] *= factor;
-    samples[samples.length - 1 - i] *= factor;
-  }
-}
-
 function disconnectRelayPeerNodes(peerAudio: RelayPeerAudio): void {
   try {
-    peerAudio.highpassNode?.disconnect();
+    if (peerAudio.workletNode) {
+      peerAudio.workletNode.port.postMessage({ type: "reset" });
+      peerAudio.workletNode.disconnect();
+    }
   } catch {
     // Ignore
   }
   try {
-    peerAudio.presenceNode?.disconnect();
+    peerAudio.highpassNode?.disconnect();
   } catch {
     // Ignore
   }
@@ -229,45 +389,48 @@ function createRelayPeerAudio(
   gainNode.gain.value = targetGain;
   gainNode.connect(ctx.destination);
 
+  let inputNode: AudioNode = gainNode;
+  let highpassNode: BiquadFilterNode | null = null;
+  let compressorNode: DynamicsCompressorNode | null = null;
+
   if (studioMode) {
-    const highpassNode = ctx.createBiquadFilter();
+    highpassNode = ctx.createBiquadFilter();
     highpassNode.type = "highpass";
-    highpassNode.frequency.value = 85;
+    highpassNode.frequency.value = 80;
 
-    const presenceNode = ctx.createBiquadFilter();
-    presenceNode.type = "peaking";
-    presenceNode.frequency.value = 3400;
-    presenceNode.Q.value = 1.1;
-    presenceNode.gain.value = 2.0;
+    compressorNode = ctx.createDynamicsCompressor();
+    compressorNode.threshold.value = -14;
+    compressorNode.knee.value = 18;
+    compressorNode.ratio.value = 2.5;
+    compressorNode.attack.value = 0.008;
+    compressorNode.release.value = 0.15;
 
-    const compressorNode = ctx.createDynamicsCompressor();
-    compressorNode.threshold.value = -18;
-    compressorNode.ratio.value = 3;
-    compressorNode.attack.value = 0.005;
-    compressorNode.release.value = 0.12;
-
-    highpassNode.connect(presenceNode);
-    presenceNode.connect(compressorNode);
+    highpassNode.connect(compressorNode);
     compressorNode.connect(gainNode);
+    inputNode = highpassNode;
+  }
 
-    return {
-      inputNode: highpassNode,
-      highpassNode,
-      presenceNode,
-      compressorNode,
-      gainNode,
-      studioMode: true,
-      nextPlayTime: 0,
-    };
+  let workletNode: AudioWorkletNode | null = null;
+  if (voiceWorkletStateMap.get(ctx) === "ready") {
+    try {
+      workletNode = new AudioWorkletNode(ctx, VOICE_WORKLET_PROCESSOR_NAME, {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+      });
+      workletNode.connect(inputNode);
+    } catch {
+      workletNode = null;
+    }
   }
 
   return {
-    inputNode: gainNode,
-    highpassNode: null,
-    presenceNode: null,
-    compressorNode: null,
+    inputNode,
+    workletNode,
+    highpassNode,
+    compressorNode,
     gainNode,
-    studioMode: false,
+    studioMode,
     nextPlayTime: 0,
   };
 }
@@ -530,6 +693,7 @@ export function useWebRTC(): UseWebRTCReturn {
           .webkitAudioContext;
       const ctx = new AudioCtx() as SinkableAudioContext;
       audioCtxRef.current = ctx;
+      ensureVoiceWorkletLoaded(ctx);
 
       const sinkId = useSettingsStore.getState().selectedSpeakerId;
       if (sinkId && typeof ctx.setSinkId === "function") {
@@ -1416,6 +1580,7 @@ export function useWebRTC(): UseWebRTCReturn {
       if (ctx.state === "suspended") {
         ctx.resume().catch(() => {});
       }
+      ensureVoiceWorkletLoaded(ctx);
 
       const studioMode = useSettingsStore.getState().voiceStudioMode;
       let peerAudio = existingPeerAudio;
@@ -1436,6 +1601,19 @@ export function useWebRTC(): UseWebRTCReturn {
         relayPeersRef.current.set(msg.from_peer_id, peerAudio);
       } else {
         peerAudio.gainNode.gain.value = targetGain;
+        if (!peerAudio.workletNode && voiceWorkletStateMap.get(ctx) === "ready") {
+          try {
+            const wn = new AudioWorkletNode(ctx, VOICE_WORKLET_PROCESSOR_NAME, {
+              numberOfInputs: 0,
+              numberOfOutputs: 1,
+              outputChannelCount: [1],
+            });
+            wn.connect(peerAudio.inputNode);
+            peerAudio.workletNode = wn;
+          } catch {
+            // Keep BufferSource fallback
+          }
+        }
       }
 
       const sampleRate =
@@ -1446,24 +1624,32 @@ export function useWebRTC(): UseWebRTCReturn {
           : RELAY_SAMPLE_RATE;
 
       try {
-        // Short 3ms edge fade eliminates inter-chunk clicks/pops
-        applyEdgeFade(samples, sampleRate, 3);
-        const buffer = ctx.createBuffer(1, samples.length, sampleRate);
-        buffer.getChannelData(0).set(samples);
+        if (peerAudio.workletNode) {
+          peerAudio.workletNode.port.postMessage(
+            { samples, sampleRate },
+            [samples.buffer]
+          );
+        } else {
+          // Smooth fallback without applyEdgeFade and with jitter tolerance
+          const buffer = ctx.createBuffer(1, samples.length, sampleRate);
+          buffer.getChannelData(0).set(samples);
 
-        const now = ctx.currentTime;
-        // Smooth 85ms jitter buffer prevents choppy underruns on variable networks
-        if (peerAudio.nextPlayTime < now || peerAudio.nextPlayTime > now + 0.45) {
-          peerAudio.nextPlayTime = now + 0.085;
+          const now = ctx.currentTime;
+          if (
+            peerAudio.nextPlayTime < now - 0.02 ||
+            peerAudio.nextPlayTime > now + 0.45
+          ) {
+            peerAudio.nextPlayTime = now + 0.06;
+          }
+
+          const source = ctx.createBufferSource();
+          source.buffer = buffer;
+          source.connect(peerAudio.inputNode);
+          source.start(peerAudio.nextPlayTime);
+          peerAudio.nextPlayTime += buffer.duration;
         }
-
-        const source = ctx.createBufferSource();
-        source.buffer = buffer;
-        source.connect(peerAudio.inputNode);
-        source.start(peerAudio.nextPlayTime);
-        peerAudio.nextPlayTime += buffer.duration;
       } catch {
-        // Ignore transient AudioBuffer decode/schedule errors
+        // Ignore transient AudioWorklet / AudioBuffer errors
       }
     };
 
@@ -1555,16 +1741,15 @@ export function useWebRTC(): UseWebRTCReturn {
           : 48000;
 
       try {
-        applyEdgeFade(samples, sampleRate, 3);
         const buffer = ctx.createBuffer(1, samples.length, sampleRate);
         buffer.getChannelData(0).set(samples);
 
         const now = ctx.currentTime;
         if (
-          screenPeer.nextPlayTime < now ||
+          screenPeer.nextPlayTime < now - 0.02 ||
           screenPeer.nextPlayTime > now + 0.45
         ) {
-          screenPeer.nextPlayTime = now + 0.085;
+          screenPeer.nextPlayTime = now + 0.06;
         }
 
         const source = ctx.createBufferSource();
@@ -1645,12 +1830,15 @@ export function useWebRTC(): UseWebRTCReturn {
         if (settings.micMuted || settings.deafened) return;
 
         const input = event.inputBuffer.getChannelData(0);
+        // Apply soft analog tanh limiting on mic input so even 150-200% gain stays loud without crackling
+        const limitedInput = new Float32Array(input.length);
         let sumSq = 0;
         for (let i = 0; i < input.length; i++) {
-          const s = input[i];
+          const s = Math.tanh(input[i]);
+          limitedInput[i] = s;
           sumSq += s * s;
         }
-        const rms = Math.sqrt(sumSq / input.length);
+        const rms = Math.sqrt(sumSq / limitedInput.length);
         const now = Date.now();
         const gateRms = noiseGateToRms(settings.noiseGateThreshold);
 
@@ -1660,7 +1848,7 @@ export function useWebRTC(): UseWebRTCReturn {
           return;
         }
 
-        const int16 = downsampleToInt16LE(input, ctx.sampleRate, RELAY_SAMPLE_RATE);
+        const int16 = downsampleToInt16LE(limitedInput, ctx.sampleRate, RELAY_SAMPLE_RATE);
         if (int16.length === 0) return;
         const b64 = int16ToBase64LE(int16);
         roomSocket.sendVoiceAudio(b64, RELAY_SAMPLE_RATE);
