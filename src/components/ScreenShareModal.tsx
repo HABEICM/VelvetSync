@@ -23,7 +23,13 @@ interface ScreenShareModalProps {
   onStart: (options: ScreenShareOptions) => Promise<void> | void;
 }
 
-type PresetId = "ultra60" | "cinema60" | "text";
+type PresetId = "qhd2k" | "cinema60" | "ultra60" | "text";
+
+const RESOLUTIONS = [
+  { label: "720p", width: 1280, height: 720 },
+  { label: "1080p", width: 1920, height: 1080 },
+  { label: "2K QHD", width: 2560, height: 1440 },
+] as const;
 
 const FPS_OPTIONS = [15, 30, 60] as const;
 
@@ -39,6 +45,18 @@ const PRESETS: Array<{
   quality: number;
   includeAudio: boolean;
 }> = [
+  {
+    id: "qhd2k",
+    emoji: "✨",
+    title: "2K Ultra",
+    subtitle: "2560×1440 · 30fps · Q88",
+    width: 2560,
+    height: 1440,
+    fps: 30,
+    maxBitrateKbps: 12000,
+    quality: 88,
+    includeAudio: true,
+  },
   {
     id: "cinema60",
     emoji: "🎬",
@@ -323,15 +341,26 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
                         }`}
                       >
                         <div className="relative aspect-video bg-[#080A0F] overflow-hidden">
-                          {src.thumbnail_b64 ? (
+                          {src.thumbnail_b64 && src.thumbnail_b64.trim().length > 0 ? (
                             <img
                               src={`data:image/jpeg;base64,${src.thumbnail_b64}`}
                               alt={src.name}
                               className="w-full h-full object-cover"
                             />
                           ) : (
-                            <div className="w-full h-full flex items-center justify-center text-zinc-600">
-                              <Monitor className="w-6 h-6" />
+                            <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 bg-gradient-to-br from-white/[0.06] via-white/[0.02] to-black/60">
+                              <div className="w-10 h-10 rounded-xl bg-white/[0.07] border border-white/[0.12] flex items-center justify-center text-zinc-300 shadow-inner">
+                                {src.source_type === "monitor" ? (
+                                  <Monitor className="w-5 h-5 accent-text" />
+                                ) : (
+                                  <AppWindow className="w-5 h-5 accent-text" />
+                                )}
+                              </div>
+                              <span className="text-[10px] font-medium text-zinc-400">
+                                {src.source_type === "monitor"
+                                  ? "Экран"
+                                  : "Окно"}
+                              </span>
                             </div>
                           )}
                           <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded-md bg-black/75 text-[10px] font-mono text-zinc-200 border border-white/10">
@@ -365,7 +394,7 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
               <Sparkles className="w-3.5 h-3.5 accent-text" />
               <span>Быстрые пресеты качества</span>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               {PRESETS.map((p) => {
                 const active = presetId === p.id;
                 return (
@@ -417,6 +446,34 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
                 <span>60% · Быстрее</span>
                 <span>{width}×{height} · {fps} FPS</span>
                 <span>92% · Чётче</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/[0.07]">
+                <span className="text-[11px] font-medium text-zinc-300">
+                  Разрешение
+                </span>
+                <div className="inline-flex items-center gap-1 p-0.5 rounded-xl bg-black/35 border border-white/[0.08]">
+                  {RESOLUTIONS.map((res) => {
+                    const activeRes =
+                      width === res.width && height === res.height;
+                    return (
+                      <button
+                        key={res.label}
+                        type="button"
+                        onClick={() => {
+                          setWidth(res.width);
+                          setHeight(res.height);
+                        }}
+                        className={`px-2 py-1 rounded-lg text-[11px] font-mono font-semibold transition-all ${
+                          activeRes
+                            ? "accent-pill-active"
+                            : "text-zinc-400 hover:text-white"
+                        }`}
+                      >
+                        {res.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
               <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/[0.07]">
                 <span className="text-[11px] font-medium text-zinc-300">

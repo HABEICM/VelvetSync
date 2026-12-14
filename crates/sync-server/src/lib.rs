@@ -46,8 +46,8 @@ const RECENT_DM_WINDOW_MS: u64 = 10 * 60 * 1000;
 const ADMIN_ADS_BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_ADMIN_LOGIN_SHA256: &str =
     "32fd0e8a7c7da77e47ed9d9c84269923b104dafef6f04a2f0ef053289180ae98";
-const MAX_WS_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SCREEN_FRAME_B64_BYTES: usize = 1_500_000;
+const MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SCREEN_FRAME_B64_BYTES: usize = 3_500_000;
 const MAX_SCREEN_AUDIO_B64_BYTES: usize = 128 * 1024;
 const LEADERBOARD_TOP_LIMIT: usize = 20;
 const DEFAULT_LEADERBOARD_GAMES: [&str; 4] = ["popcorn", "breaker", "flappy", "cosmic"];
@@ -4452,17 +4452,21 @@ async fn audio_stream_handler(
         return (StatusCode::FORBIDDEN, reason).into_response();
     }
 
-    // If upstream is an HLS .m3u8 stream (e.g. SoundCloud hls_aac_160k), remux/transcode live to MP3 via ffmpeg
-    // while simultaneously writing to SSD cache for instant future playback & seeking.
+    // If upstream is an HLS .m3u8 stream (e.g. SoundCloud hls_aac_160k), transcode to SSD cache first
+    // so the very first play has Content-Length + Accept-Ranges: bytes and full seeking works immediately!
     if parsed_url.path().to_ascii_lowercase().contains(".m3u8")
         || upstream_url.to_ascii_lowercase().contains(".m3u8")
     {
+        let tmp_path = cache_dir.join(format!("{cache_hash}.{}.mp3.tmp", Uuid::new_v4().simple()));
+        let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+
         let mut ff = tokio::process::Command::new("ffmpeg");
         #[cfg(windows)]
         {
             ff.creation_flags(0x0800_0000);
         }
-        ff.arg("-loglevel")
+        ff.arg("-y")
+            .arg("-loglevel")
             .arg("error")
             .arg("-i")
             .arg(&upstream_url)
@@ -4473,85 +4477,42 @@ async fn audio_stream_handler(
             .arg("128k")
             .arg("-f")
             .arg("mp3")
-            .arg("pipe:1")
-            .stdout(std::process::Stdio::piped())
+            .arg(&tmp_path)
+            .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
 
-        match ff.spawn() {
-            Ok(mut child) => {
-                if let Some(stdout) = child.stdout.take() {
-                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    let tmp_path = cache_dir
-                        .join(format!("{cache_hash}.{}.mp3.tmp", Uuid::new_v4().simple()));
-                    let tmp_file = tokio::fs::File::create(&tmp_path).await.ok();
-                    let tmp_guard = tmp_file.as_ref().map(|_| TempFileGuard::new(tmp_path.clone()));
-                    let final_path = cached_file_path.clone();
-                    let dir_for_prune = cache_dir.clone();
+        let transcode_ok = match tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            ff.status(),
+        )
+        .await
+        {
+            Ok(Ok(status)) => status.success(),
+            _ => false,
+        };
 
-                    let reader_stream = futures_util::stream::try_unfold(
-                        (stdout, child, tmp_file, tmp_guard, tmp_path, final_path, dir_for_prune, 0u64),
-                        |(mut out, mut proc_child, mut tf, mut guard, tpath, fpath, cdir, mut written)| async move {
-                            let mut buf = vec![0u8; 16 * 1024];
-                            match out.read(&mut buf).await {
-                                Ok(0) => {
-                                    if let Some(mut file) = tf.take() {
-                                        let _ = file.flush().await;
-                                        drop(file);
-                                    }
-                                    let exit_ok = proc_child
-                                        .wait()
-                                        .await
-                                        .map(|s| s.success())
-                                        .unwrap_or(false);
-                                    if exit_ok && written > AUDIO_DISK_CACHE_MIN_COMMIT_BYTES {
-                                        if tokio::fs::rename(&tpath, &fpath).await.is_ok() {
-                                            if let Some(ref mut g) = guard {
-                                                g.disarm();
-                                            }
-                                            tokio::spawn(prune_audio_cache_dir(
-                                                cdir,
-                                                AUDIO_DISK_CACHE_MAX_FILES,
-                                            ));
-                                        }
-                                    }
-                                    Ok(None)
-                                }
-                                Ok(n) => {
-                                    buf.truncate(n);
-                                    if let Some(ref mut file) = tf {
-                                        if file.write_all(&buf).await.is_ok() {
-                                            written = written.saturating_add(n as u64);
-                                        } else {
-                                            tf = None;
-                                        }
-                                    }
-                                    Ok(Some((
-                                        buf,
-                                        (out, proc_child, tf, guard, tpath, fpath, cdir, written),
-                                    )))
-                                }
-                                Err(e) => {
-                                    let _ = proc_child.kill().await;
-                                    Err(e)
-                                }
-                            }
-                        },
-                    );
-                    return Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "audio/mpeg")
-                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
-                        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
-                        .header(header::CACHE_CONTROL, "no-cache")
-                        .body(Body::from_stream(reader_stream))
-                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        if transcode_ok {
+            let meta_len = tokio::fs::metadata(&tmp_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if meta_len > AUDIO_DISK_CACHE_MIN_COMMIT_BYTES
+                && tokio::fs::rename(&tmp_path, &cached_file_path).await.is_ok()
+            {
+                tmp_guard.disarm();
+                tokio::spawn(prune_audio_cache_dir(
+                    cache_dir.clone(),
+                    AUDIO_DISK_CACHE_MAX_FILES,
+                ));
+                if let Some(cached_resp) =
+                    serve_cached_audio_file(&cached_file_path, &req_headers).await
+                {
+                    return cached_resp;
                 }
             }
-            Err(err) => {
-                warn!("ffmpeg transcode failed for HLS audio: {err}");
-            }
+        } else {
+            warn!("ffmpeg transcode to SSD cache failed or timed out for HLS audio");
         }
     }
 

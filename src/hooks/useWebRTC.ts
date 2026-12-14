@@ -91,6 +91,7 @@ interface RelayPeerAudio {
 }
 
 interface ScreenAudioPeer {
+  workletNode: AudioWorkletNode | null;
   gainNode: GainNode;
   nextPlayTime: number;
 }
@@ -352,6 +353,22 @@ function downsampleToInt16LE(
   }
 
   return out;
+}
+
+function disconnectScreenAudioPeer(screenPeer: ScreenAudioPeer): void {
+  try {
+    if (screenPeer.workletNode) {
+      screenPeer.workletNode.port.postMessage({ type: "reset" });
+      screenPeer.workletNode.disconnect();
+    }
+  } catch {
+    // Ignore disconnect errors
+  }
+  try {
+    screenPeer.gainNode.disconnect();
+  } catch {
+    // Ignore disconnect errors
+  }
 }
 
 function disconnectRelayPeerNodes(peerAudio: RelayPeerAudio): void {
@@ -872,21 +889,13 @@ export function useWebRTC(): UseWebRTCReturn {
   const teardownScreenAudioPeer = useCallback((peerId: string) => {
     const screenPeer = screenAudioPeersRef.current.get(peerId);
     if (!screenPeer) return;
-    try {
-      screenPeer.gainNode.disconnect();
-    } catch {
-      // Ignore disconnect errors
-    }
+    disconnectScreenAudioPeer(screenPeer);
     screenAudioPeersRef.current.delete(peerId);
   }, []);
 
   const teardownAllScreenAudioPeers = useCallback(() => {
     for (const screenPeer of screenAudioPeersRef.current.values()) {
-      try {
-        screenPeer.gainNode.disconnect();
-      } catch {
-        // Ignore disconnect errors
-      }
+      disconnectScreenAudioPeer(screenPeer);
     }
     screenAudioPeersRef.current.clear();
   }, []);
@@ -1710,20 +1719,36 @@ export function useWebRTC(): UseWebRTCReturn {
       if (ctx.state === "suspended") {
         ctx.resume().catch(() => {});
       }
+      ensureVoiceWorkletLoaded(ctx);
 
       let screenPeer = existing;
       if (!screenPeer || screenPeer.gainNode.context !== ctx) {
         if (screenPeer) {
-          try {
-            screenPeer.gainNode.disconnect();
-          } catch {
-            // Ignore
-          }
+          disconnectScreenAudioPeer(screenPeer);
         }
         const gainNode = ctx.createGain();
         gainNode.gain.value = targetGain;
         gainNode.connect(ctx.destination);
-        screenPeer = { gainNode, nextPlayTime: 0 };
+
+        let workletNode: AudioWorkletNode | null = null;
+        if (voiceWorkletStateMap.get(ctx) === "ready") {
+          try {
+            workletNode = new AudioWorkletNode(
+              ctx,
+              VOICE_WORKLET_PROCESSOR_NAME,
+              {
+                numberOfInputs: 0,
+                numberOfOutputs: 1,
+                outputChannelCount: [1],
+              }
+            );
+            workletNode.connect(gainNode);
+          } catch {
+            workletNode = null;
+          }
+        }
+
+        screenPeer = { workletNode, gainNode, nextPlayTime: 0 };
         screenAudioPeersRef.current.set(msg.from_peer_id, screenPeer);
       } else {
         screenPeer.gainNode.gain.setTargetAtTime(
@@ -1731,6 +1756,22 @@ export function useWebRTC(): UseWebRTCReturn {
           ctx.currentTime,
           0.04
         );
+        if (
+          !screenPeer.workletNode &&
+          voiceWorkletStateMap.get(ctx) === "ready"
+        ) {
+          try {
+            const wn = new AudioWorkletNode(ctx, VOICE_WORKLET_PROCESSOR_NAME, {
+              numberOfInputs: 0,
+              numberOfOutputs: 1,
+              outputChannelCount: [1],
+            });
+            wn.connect(screenPeer.gainNode);
+            screenPeer.workletNode = wn;
+          } catch {
+            // Keep BufferSource fallback
+          }
+        }
       }
 
       const sampleRate =
@@ -1741,22 +1782,29 @@ export function useWebRTC(): UseWebRTCReturn {
           : 48000;
 
       try {
-        const buffer = ctx.createBuffer(1, samples.length, sampleRate);
-        buffer.getChannelData(0).set(samples);
+        if (screenPeer.workletNode) {
+          screenPeer.workletNode.port.postMessage(
+            { samples, sampleRate },
+            [samples.buffer]
+          );
+        } else {
+          const buffer = ctx.createBuffer(1, samples.length, sampleRate);
+          buffer.getChannelData(0).set(samples);
 
-        const now = ctx.currentTime;
-        if (
-          screenPeer.nextPlayTime < now - 0.02 ||
-          screenPeer.nextPlayTime > now + 0.45
-        ) {
-          screenPeer.nextPlayTime = now + 0.06;
+          const now = ctx.currentTime;
+          if (
+            screenPeer.nextPlayTime < now - 0.02 ||
+            screenPeer.nextPlayTime > now + 0.45
+          ) {
+            screenPeer.nextPlayTime = now + 0.06;
+          }
+
+          const source = ctx.createBufferSource();
+          source.buffer = buffer;
+          source.connect(screenPeer.gainNode);
+          source.start(screenPeer.nextPlayTime);
+          screenPeer.nextPlayTime += buffer.duration;
         }
-
-        const source = ctx.createBufferSource();
-        source.buffer = buffer;
-        source.connect(screenPeer.gainNode);
-        source.start(screenPeer.nextPlayTime);
-        screenPeer.nextPlayTime += buffer.duration;
       } catch {
         // Ignore transient AudioBuffer decode/schedule errors
       }
@@ -2461,12 +2509,12 @@ export function useWebRTC(): UseWebRTCReturn {
             !currentServerUrl.includes("localhost");
           const isVkCloud = currentServerUrl.includes("89-208-199-117.sslip.io");
           const effectiveMaxWidth = isVkCloud
-            ? Math.min(options.width, 1920)
+            ? Math.min(options.width, 2560)
             : isCloudRelay
               ? Math.min(options.width, 1280)
               : options.width;
           const effectiveQuality = isVkCloud
-            ? Math.min(options.quality ?? 84, 88)
+            ? Math.min(options.quality ?? 85, 90)
             : isCloudRelay
               ? Math.min(options.quality ?? 64, 65)
               : (options.quality ?? 84);
@@ -2476,21 +2524,23 @@ export function useWebRTC(): UseWebRTCReturn {
               ? Math.min(options.fps, 30)
               : options.fps;
           const CLOUD_FRAME_INTERVAL_MS = isVkCloud
-            ? options.fps >= 45
-              ? 16
-              : 33
+            ? effectiveMaxWidth > 1920 && options.fps > 30
+              ? 33
+              : options.fps >= 45
+                ? 16
+                : 33
             : 42;
-          const CLOUD_MAX_BUFFERED_BYTES = isVkCloud ? 512_000 : 48_000;
+          const CLOUD_MAX_BUFFERED_BYTES = isVkCloud ? 1_200_000 : 48_000;
+          const LOCAL_PREVIEW_INTERVAL_MS = 75;
           let lastCloudFrameSentAt = 0;
+          let lastLocalPreviewAt = 0;
 
           unlistenFrame = await listen<NativeScreenFramePayload>(
             "native-screen-frame",
             (event) => {
               const payload = event.payload;
               if (!payload?.data_b64) return;
-              const dataUrl = payload.data_b64.startsWith("data:")
-                ? payload.data_b64
-                : `data:image/jpeg;base64,${payload.data_b64}`;
+              const now = Date.now();
               const width =
                 Number.isFinite(payload.width) && payload.width > 0
                   ? payload.width
@@ -2500,20 +2550,27 @@ export function useWebRTC(): UseWebRTCReturn {
                   ? payload.height
                   : options.height;
 
-              const roomState = useRoomStore.getState();
-              setLocalNativeScreenFrame({
-                peerId: roomState.selfPeerId || "self",
-                nickname: roomState.nickname || "Вы",
-                dataUrl,
-                width,
-                height,
-                updatedAt: Date.now(),
-              });
+              // Throttle streamer's local preview updates to ~13 FPS (75ms) to keep UI buttery smooth
+              // while viewers receive full 30-60 FPS stream frames.
+              if (now - lastLocalPreviewAt >= LOCAL_PREVIEW_INTERVAL_MS) {
+                lastLocalPreviewAt = now;
+                const dataUrl = payload.data_b64.startsWith("data:")
+                  ? payload.data_b64
+                  : `data:image/jpeg;base64,${payload.data_b64}`;
+                const roomState = useRoomStore.getState();
+                setLocalNativeScreenFrame({
+                  peerId: roomState.selfPeerId || "self",
+                  nickname: roomState.nickname || "Вы",
+                  dataUrl,
+                  width,
+                  height,
+                  updatedAt: now,
+                });
+              }
 
-              // Backpressure guard: on cloud relay (Render), throttle socket sends to ~24 FPS (42ms)
-              // and require < 48 KB buffered so the WebSocket never overflows or disconnects.
+              // Backpressure guard: on cloud relay, throttle socket sends and enforce buffer ceiling
+              // so the WebSocket never overflows or disconnects.
               if (isCloudRelay) {
-                const now = Date.now();
                 if (
                   now - lastCloudFrameSentAt >= CLOUD_FRAME_INTERVAL_MS &&
                   roomSocket.getBufferedAmount() < CLOUD_MAX_BUFFERED_BYTES

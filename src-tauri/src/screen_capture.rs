@@ -71,8 +71,8 @@ mod win {
     const DIB_RGB_COLORS: u32 = 0;
     const BI_RGB: u32 = 0;
     const PW_RENDERFULLCONTENT: u32 = 2;
-    const TARGET_AUDIO_SAMPLE_RATE: u32 = 32_000;
-    const TARGET_AUDIO_CHUNK_SAMPLES: usize = 1280; // 40ms @ 32kHz
+    const TARGET_AUDIO_SAMPLE_RATE: u32 = 44_100;
+    const TARGET_AUDIO_CHUNK_SAMPLES: usize = 1764; // 40ms @ 44.1kHz
 
     #[repr(C)]
     #[derive(Debug, Clone, Copy, Default)]
@@ -291,96 +291,210 @@ mod win {
         windows
     }
 
-    fn capture_bgra_region_into(
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        bgra_buf: &mut Vec<u8>,
-    ) -> bool {
-        if w <= 0 || h <= 0 {
-            return false;
+    struct GdiCaptureSurface {
+        screen_dc: HDC,
+        mem_dc: HDC,
+        hbm: HBITMAP,
+        old_obj: HGDIOBJ,
+        width: i32,
+        height: i32,
+    }
+
+    impl GdiCaptureSurface {
+        fn new() -> Option<Self> {
+            unsafe {
+                let screen_dc = GetDC(ptr::null_mut());
+                if screen_dc.is_null() {
+                    return None;
+                }
+                let mem_dc = CreateCompatibleDC(screen_dc);
+                if mem_dc.is_null() {
+                    ReleaseDC(ptr::null_mut(), screen_dc);
+                    return None;
+                }
+                Some(Self {
+                    screen_dc,
+                    mem_dc,
+                    hbm: ptr::null_mut(),
+                    old_obj: ptr::null_mut(),
+                    width: 0,
+                    height: 0,
+                })
+            }
         }
-        unsafe {
-            let screen_dc = GetDC(ptr::null_mut());
-            if screen_dc.is_null() {
-                return false;
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return false;
-            }
-            let hbm = CreateCompatibleBitmap(screen_dc, w, h);
-            if hbm.is_null() {
-                DeleteDC(mem_dc);
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return false;
-            }
-            let old_obj = SelectObject(mem_dc, hbm as HGDIOBJ);
-            let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY) != 0
-                && extract_dib_bgra_into(mem_dc, hbm, w, h, bgra_buf);
 
-            SelectObject(mem_dc, old_obj);
-            DeleteObject(hbm as HGDIOBJ);
-            DeleteDC(mem_dc);
-            ReleaseDC(ptr::null_mut(), screen_dc);
+        fn ensure_size(&mut self, w: i32, h: i32) -> bool {
+            if w <= 0 || h <= 0 {
+                return false;
+            }
+            if !self.hbm.is_null() && self.width == w && self.height == h {
+                return true;
+            }
+            unsafe {
+                if !self.hbm.is_null() {
+                    SelectObject(self.mem_dc, self.old_obj);
+                    DeleteObject(self.hbm as HGDIOBJ);
+                    self.hbm = ptr::null_mut();
+                    self.old_obj = ptr::null_mut();
+                    self.width = 0;
+                    self.height = 0;
+                }
+                let hbm = CreateCompatibleBitmap(self.screen_dc, w, h);
+                if hbm.is_null() {
+                    return false;
+                }
+                let old_obj = SelectObject(self.mem_dc, hbm as HGDIOBJ);
+                self.hbm = hbm;
+                self.old_obj = old_obj;
+                self.width = w;
+                self.height = h;
+                true
+            }
+        }
 
-            ok
+        fn capture_region_into(
+            &mut self,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            bgra_buf: &mut Vec<u8>,
+        ) -> bool {
+            if !self.ensure_size(w, h) {
+                return false;
+            }
+            unsafe {
+                BitBlt(self.mem_dc, 0, 0, w, h, self.screen_dc, x, y, SRCCOPY) != 0
+                    && extract_dib_bgra_into(self.mem_dc, self.hbm, w, h, bgra_buf)
+            }
+        }
+
+        fn capture_window_into(
+            &mut self,
+            hwnd_val: usize,
+            bgra_buf: &mut Vec<u8>,
+        ) -> Option<(u32, u32)> {
+            let hwnd = hwnd_val as HWND;
+            unsafe {
+                if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                    return None;
+                }
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect) == 0 {
+                    return None;
+                }
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                if w < 2 || h < 2 {
+                    return None;
+                }
+                if !self.ensure_size(w, h) {
+                    return None;
+                }
+
+                let mut captured = PrintWindow(hwnd, self.mem_dc, PW_RENDERFULLCONTENT) != 0;
+                if !captured {
+                    captured = BitBlt(
+                        self.mem_dc,
+                        0,
+                        0,
+                        w,
+                        h,
+                        self.screen_dc,
+                        rect.left,
+                        rect.top,
+                        SRCCOPY,
+                    ) != 0;
+                }
+
+                let ok = captured && extract_dib_bgra_into(self.mem_dc, self.hbm, w, h, bgra_buf);
+                if ok {
+                    Some((w as u32, h as u32))
+                } else {
+                    None
+                }
+            }
         }
     }
 
-    fn capture_bgra_window_into(hwnd_val: usize, bgra_buf: &mut Vec<u8>) -> Option<(u32, u32)> {
-        let hwnd = hwnd_val as HWND;
-        unsafe {
-            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
-                return None;
-            }
-            let mut rect = RECT::default();
-            if GetWindowRect(hwnd, &mut rect) == 0 {
-                return None;
-            }
-            let w = rect.right - rect.left;
-            let h = rect.bottom - rect.top;
-            if w < 2 || h < 2 {
-                return None;
-            }
-
-            let screen_dc = GetDC(ptr::null_mut());
-            if screen_dc.is_null() {
-                return None;
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return None;
-            }
-            let hbm = CreateCompatibleBitmap(screen_dc, w, h);
-            if hbm.is_null() {
-                DeleteDC(mem_dc);
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return None;
-            }
-            let old_obj = SelectObject(mem_dc, hbm as HGDIOBJ);
-
-            let mut captured = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0;
-            if !captured {
-                captured = BitBlt(mem_dc, 0, 0, w, h, screen_dc, rect.left, rect.top, SRCCOPY) != 0;
-            }
-
-            let ok = captured && extract_dib_bgra_into(mem_dc, hbm, w, h, bgra_buf);
-
-            SelectObject(mem_dc, old_obj);
-            DeleteObject(hbm as HGDIOBJ);
-            DeleteDC(mem_dc);
-            ReleaseDC(ptr::null_mut(), screen_dc);
-
-            if ok {
-                Some((w as u32, h as u32))
-            } else {
-                None
+    impl Drop for GdiCaptureSurface {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.hbm.is_null() {
+                    SelectObject(self.mem_dc, self.old_obj);
+                    DeleteObject(self.hbm as HGDIOBJ);
+                    self.hbm = ptr::null_mut();
+                    self.old_obj = ptr::null_mut();
+                }
+                if !self.mem_dc.is_null() {
+                    DeleteDC(self.mem_dc);
+                    self.mem_dc = ptr::null_mut();
+                }
+                if !self.screen_dc.is_null() {
+                    ReleaseDC(ptr::null_mut(), self.screen_dc);
+                    self.screen_dc = ptr::null_mut();
+                }
             }
         }
+    }
+
+    struct CapturedMonitor {
+        rect: RECT,
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+    }
+
+    fn crop_window_from_monitors_into(
+        win_rect: RECT,
+        monitors: &[CapturedMonitor],
+        out_bgra: &mut Vec<u8>,
+    ) -> Option<(u32, u32)> {
+        let mut best: Option<(&CapturedMonitor, i32, i32, i32, i32, i64)> = None;
+        for mon in monitors {
+            if mon.bgra.is_empty() || mon.width == 0 || mon.height == 0 {
+                continue;
+            }
+            let ix0 = win_rect.left.max(mon.rect.left);
+            let iy0 = win_rect.top.max(mon.rect.top);
+            let ix1 = win_rect.right.min(mon.rect.right);
+            let iy1 = win_rect.bottom.min(mon.rect.bottom);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                continue;
+            }
+            let area = (ix1 - ix0) as i64 * (iy1 - iy0) as i64;
+            if best.map_or(true, |(_, _, _, _, _, best_area)| area > best_area) {
+                best = Some((mon, ix0, iy0, ix1, iy1, area));
+            }
+        }
+
+        let (mon, ix0, iy0, ix1, iy1, _) = best?;
+        let rel_x = (ix0 - mon.rect.left) as usize;
+        let rel_y = (iy0 - mon.rect.top) as usize;
+        let crop_w = (ix1 - ix0) as usize;
+        let crop_h = (iy1 - iy0) as usize;
+        let mon_w = mon.width as usize;
+        let mon_h = mon.height as usize;
+
+        if rel_x + crop_w > mon_w || rel_y + crop_h > mon_h {
+            return None;
+        }
+
+        let src_stride = mon_w * 4;
+        let dst_stride = crop_w * 4;
+        let total_bytes = dst_stride.checked_mul(crop_h)?;
+        if out_bgra.len() != total_bytes {
+            out_bgra.resize(total_bytes, 0);
+        }
+
+        for row in 0..crop_h {
+            let src_start = (rel_y + row) * src_stride + rel_x * 4;
+            let dst_start = row * dst_stride;
+            out_bgra[dst_start..dst_start + dst_stride]
+                .copy_from_slice(&mon.bgra[src_start..src_start + dst_stride]);
+        }
+
+        Some((crop_w as u32, crop_h as u32))
     }
 
     unsafe fn extract_dib_bgra_into(
@@ -583,9 +697,11 @@ mod win {
 
     pub fn list_capture_sources_impl() -> Result<Vec<CaptureSource>, String> {
         let mut sources = Vec::new();
-        let mut bgra_buf = Vec::new();
+        let mut captured_monitors: Vec<CapturedMonitor> = Vec::new();
+        let mut crop_buf = Vec::new();
         let mut rgb_buf = Vec::new();
         let mut jpeg_buf = Vec::new();
+        let mut surface = GdiCaptureSurface::new();
 
         let monitors = enumerate_monitors();
         for (idx, mon) in monitors.iter().enumerate() {
@@ -594,15 +710,20 @@ mod win {
             if w == 0 || h == 0 {
                 continue;
             }
-            let thumb = if capture_bgra_region_into(
-                mon.rect.left,
-                mon.rect.top,
-                w as i32,
-                h as i32,
-                &mut bgra_buf,
-            ) {
+            let mut mon_bgra = Vec::new();
+            let captured = surface.as_mut().map_or(false, |s| {
+                s.capture_region_into(
+                    mon.rect.left,
+                    mon.rect.top,
+                    w as i32,
+                    h as i32,
+                    &mut mon_bgra,
+                )
+            });
+
+            let thumb = if captured {
                 encode_bgra_jpeg_b64_into(
-                    &bgra_buf,
+                    &mon_bgra,
                     w,
                     h,
                     320,
@@ -617,6 +738,15 @@ mod win {
                 String::new()
             };
 
+            if captured {
+                captured_monitors.push(CapturedMonitor {
+                    rect: mon.rect,
+                    width: w,
+                    height: h,
+                    bgra: mon_bgra,
+                });
+            }
+
             sources.push(CaptureSource {
                 id: format!("monitor:{idx}"),
                 source_type: "monitor".to_string(),
@@ -628,14 +758,16 @@ mod win {
             });
         }
 
+        // Fast window thumbnails: crop directly from captured monitor buffers in RAM
+        // (zero PrintWindow / DWM calls so the mouse and desktop never freeze).
         let windows = enumerate_windows();
-        for win in windows.into_iter().take(24) {
+        for win in windows.into_iter().take(16) {
             let w = (win.rect.right - win.rect.left).max(0) as u32;
             let h = (win.rect.bottom - win.rect.top).max(0) as u32;
-            let thumb = capture_bgra_window_into(win.hwnd, &mut bgra_buf)
+            let thumb = crop_window_from_monitors_into(win.rect, &captured_monitors, &mut crop_buf)
                 .and_then(|(cw, ch)| {
                     encode_bgra_jpeg_b64_into(
-                        &bgra_buf,
+                        &crop_buf,
                         cw,
                         ch,
                         320,
@@ -692,11 +824,16 @@ mod win {
                 for &s in frame {
                     sum += s;
                 }
-                let mono = (sum / channels as f32).clamp(-1.0, 1.0);
+                let mono = sum / channels as f32;
                 while self.phase < 1.0 {
                     let t = self.phase as f32;
                     let interp = self.last_sample + (mono - self.last_sample) * t;
-                    let pcm = (interp.clamp(-1.0, 1.0) * 32767.0) as i16;
+                    let limited = if interp.is_finite() {
+                        (interp * 0.94).tanh()
+                    } else {
+                        0.0
+                    };
+                    let pcm = (limited * 32767.0) as i16;
                     self.out_pcm.push(pcm);
                     self.phase += step;
                 }
@@ -1627,7 +1764,7 @@ mod win {
     ) -> Result<(), String> {
         let clamped_fps = fps.clamp(5, 60);
         let clamped_quality = quality.clamp(50, 92);
-        let clamped_width = max_width.clamp(320, 1920);
+        let clamped_width = max_width.clamp(320, 2560);
 
         enum Target {
             Monitor(usize),
@@ -1666,16 +1803,20 @@ mod win {
         let running = Arc::new(AtomicBool::new(true));
         replace_active_capture(Some(Arc::clone(&running)));
 
-        // Video capture thread (drift-free Instant pacing + buffer reuse for smooth 60 FPS)
+        // Video capture thread (cached GDI surface + drift-free Instant pacing + buffer reuse)
         let video_running = Arc::clone(&running);
         let video_app = app.clone();
         std::thread::spawn(move || {
             let frame_interval = Duration::from_nanos(1_000_000_000 / clamped_fps as u64);
             let monitors = enumerate_monitors();
 
+            let mut surface = match GdiCaptureSurface::new() {
+                Some(s) => s,
+                None => return,
+            };
             let mut bgra_buf: Vec<u8> = Vec::new();
             let mut rgb_buf: Vec<u8> = Vec::new();
-            let mut jpeg_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+            let mut jpeg_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
             let mut next_frame_at = Instant::now();
 
             while video_running.load(Ordering::Relaxed) {
@@ -1685,7 +1826,7 @@ mod win {
                         mon.and_then(|m| {
                             let w = (m.rect.right - m.rect.left).max(0) as u32;
                             let h = (m.rect.bottom - m.rect.top).max(0) as u32;
-                            if capture_bgra_region_into(
+                            if surface.capture_region_into(
                                 m.rect.left,
                                 m.rect.top,
                                 w as i32,
@@ -1698,7 +1839,7 @@ mod win {
                             }
                         })
                     }
-                    Target::Window(hwnd) => capture_bgra_window_into(hwnd, &mut bgra_buf),
+                    Target::Window(hwnd) => surface.capture_window_into(hwnd, &mut bgra_buf),
                 };
 
                 if let Some((src_w, src_h)) = captured_dims {
@@ -1726,8 +1867,12 @@ mod win {
                 let now = Instant::now();
                 if next_frame_at > now {
                     std::thread::sleep(next_frame_at - now);
-                } else if now.duration_since(next_frame_at) > frame_interval * 2 {
-                    next_frame_at = now;
+                } else {
+                    if now.duration_since(next_frame_at) > frame_interval * 2 {
+                        next_frame_at = now;
+                    }
+                    // Yield briefly when falling behind so capture never starves CPU or mouse input
+                    std::thread::sleep(Duration::from_millis(2));
                 }
             }
         });
@@ -1777,6 +1922,80 @@ mod win {
             let (w2, h2) = downscale_bgra_to_rgb_into(&bgra, 2, 2, 1, &mut rgb);
             assert_eq!((w2, h2), (1, 1));
             assert_eq!(rgb, vec![100, 100, 100]);
+        }
+
+        #[test]
+        fn test_crop_window_from_monitors_into_fast_ram_crop() {
+            // 4x2 monitor at (0, 0) with distinct BGRA pixels per (x, y)
+            let mut mon_bgra = Vec::new();
+            for y in 0..2u8 {
+                for x in 0..4u8 {
+                    mon_bgra.extend_from_slice(&[x * 10, y * 50, 200, 255]);
+                }
+            }
+            let monitors = vec![CapturedMonitor {
+                rect: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 4,
+                    bottom: 2,
+                },
+                width: 4,
+                height: 2,
+                bgra: mon_bgra,
+            }];
+
+            let mut out = Vec::new();
+            // Window at (1, 0)..(3, 2) -> 2x2 crop
+            let res = crop_window_from_monitors_into(
+                RECT {
+                    left: 1,
+                    top: 0,
+                    right: 3,
+                    bottom: 2,
+                },
+                &monitors,
+                &mut out,
+            );
+            assert_eq!(res, Some((2, 2)));
+            assert_eq!(
+                out,
+                vec![
+                    10, 0, 200, 255, 20, 0, 200, 255,
+                    10, 50, 200, 255, 20, 50, 200, 255,
+                ]
+            );
+
+            // Window completely outside monitors -> None
+            let outside = crop_window_from_monitors_into(
+                RECT {
+                    left: 100,
+                    top: 100,
+                    right: 300,
+                    bottom: 300,
+                },
+                &monitors,
+                &mut out,
+            );
+            assert_eq!(outside, None);
+        }
+
+        #[test]
+        fn test_gdi_capture_surface_caches_bitmap_and_audio_cd_constants() {
+            assert_eq!(TARGET_AUDIO_SAMPLE_RATE, 44_100);
+            assert_eq!(TARGET_AUDIO_CHUNK_SAMPLES, 1764);
+
+            let mut surface = GdiCaptureSurface::new().expect("GdiCaptureSurface::new must succeed");
+            assert!(surface.ensure_size(64, 64));
+            let first_hbm = surface.hbm;
+            assert!(!first_hbm.is_null());
+            // Same size must reuse the exact same HBITMAP without reallocating
+            assert!(surface.ensure_size(64, 64));
+            assert_eq!(surface.hbm, first_hbm);
+            // Different size recreates HBITMAP
+            assert!(surface.ensure_size(128, 64));
+            assert!(!surface.hbm.is_null());
+            assert_eq!((surface.width, surface.height), (128, 64));
         }
     }
 }

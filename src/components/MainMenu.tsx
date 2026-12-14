@@ -1599,7 +1599,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 <div>
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium accent-pill mb-2">
                     <Sparkles className="w-3 h-3" />
-                    <span>VelvetSync v1.5.0</span>
+                    <span>VelvetSync v1.5.1</span>
                   </div>
                   <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight flex items-center gap-2.5 flex-wrap">
                     <span>Привет, {session.user.display_name}!</span>
@@ -3705,7 +3705,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   <div className="text-sm font-semibold text-white flex items-center gap-2">
                     <span>Обновления приложения</span>
                     <span className="px-2 py-0.5 rounded-lg text-[11px] font-mono bg-[#0F1219] border border-white/[0.08] text-zinc-300">
-                      v{updateInfo?.current_version || "1.5.0"}
+                      v{updateInfo?.current_version || "1.5.1"}
                     </span>
                   </div>
                   <div className="text-xs text-zinc-400 mt-0.5">
@@ -3813,7 +3813,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             </div>
             {/* Footer Version */}
             <div className="text-center text-[11px] text-zinc-500 pt-2 pb-4">
-              VelvetSync v1.5.0 · VK Cloud Edition
+              VelvetSync v1.5.1 · VK Cloud Edition
             </div>
               </div>
             )}
