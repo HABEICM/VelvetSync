@@ -43,8 +43,10 @@ import {
   autoRestoreSession,
   clearAuthSession,
   loadAuthSession,
+  saveAuthSession,
   wsToHttpOrigin,
   type AuthSession,
+  type AuthUser,
 } from "./components/AuthScreen";
 import { SplashScreen } from "./components/SplashScreen";
 import { MainMenu } from "./components/MainMenu";
@@ -530,12 +532,29 @@ export const App: React.FC = () => {
               if (restored === null) {
                 clearAuthSession();
                 setSession(null);
-              } else if (
-                restored.token !== currentSess.token ||
-                JSON.stringify(restored.user) !==
-                  JSON.stringify(currentSess.user)
-              ) {
-                setSession(restored);
+              } else {
+                const mergedRestored: AuthSession = {
+                  ...restored,
+                  user: {
+                    ...restored.user,
+                    avatar_url:
+                      restored.user.avatar_url ||
+                      currentSess.user.avatar_url ||
+                      null,
+                    status_text:
+                      restored.user.status_text ||
+                      currentSess.user.status_text ||
+                      null,
+                  },
+                };
+                if (
+                  mergedRestored.token !== currentSess.token ||
+                  JSON.stringify(mergedRestored.user) !==
+                    JSON.stringify(currentSess.user)
+                ) {
+                  saveAuthSession(mergedRestored);
+                  setSession(mergedRestored);
+                }
               }
             } finally {
               restoringSessionRef.current = false;
@@ -682,42 +701,143 @@ export const App: React.FC = () => {
     };
   }, [setLocalServerInfo]);
 
-  // Background session validation & silent auto-restore (survives app updates & Render restarts)
+  // Startup account auto-restore & profile/avatar sync to VK Cloud (survives server migration & restarts)
   const sessionRef = useRef<AuthSession | null>(session);
   sessionRef.current = session;
+  const profileSyncedKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     const currentSession = sessionRef.current;
-    if (!currentSession || !currentSession.token) return;
+    if (!currentSession || !currentSession.token) {
+      profileSyncedKeyRef.current = null;
+      return;
+    }
+
+    const targetWs = serverUrl || lastServerUrl || DEFAULT_CLOUD_SERVER_URL;
+    const origin = wsToHttpOrigin(targetWs);
+    const syncKey = `${currentSession.user.username.toLowerCase()}@${origin}`;
+    if (profileSyncedKeyRef.current === syncKey) return;
+
     let active = true;
 
-    const restoreSession = async () => {
-      const restored = await autoRestoreSession(
-        serverUrl || lastServerUrl || DEFAULT_CLOUD_SERVER_URL,
-        currentSession
-      );
-      if (!active) return;
+    const syncAccountAndProfile = async () => {
+      const localAvatarUrl = currentSession.user.avatar_url || null;
+      const localStatusText = currentSession.user.status_text || "";
+      const localDisplayName = currentSession.user.display_name;
+      const localAvatarColor = currentSession.user.avatar_color || "#FF4D4D";
 
-      if (restored === null) {
-        clearAuthSession();
-        setSession(null);
-        return;
-      }
+      let activeSession: AuthSession = currentSession;
 
-      if (
-        restored.token !== currentSession.token ||
-        JSON.stringify(restored.user) !== JSON.stringify(currentSession.user)
-      ) {
-        setSession(restored);
+      try {
+        const meRes = await fetch(
+          `${origin}/api/auth/me?token=${encodeURIComponent(currentSession.token)}`,
+          {
+            headers: { Authorization: `Bearer ${currentSession.token}` },
+          }
+        );
+        if (!active) return;
+
+        if (meRes.status === 401) {
+          const restored = await autoRestoreSession(origin, currentSession);
+          if (!active) return;
+
+          if (restored === null) {
+            clearAuthSession();
+            setSession(null);
+            return;
+          }
+
+          activeSession = {
+            ...restored,
+            user: {
+              ...restored.user,
+              avatar_url: restored.user.avatar_url || localAvatarUrl,
+              status_text:
+                restored.user.status_text || localStatusText || null,
+            },
+          };
+          saveAuthSession(activeSession);
+          setSession(activeSession);
+        } else if (meRes.ok) {
+          const meUser = (await meRes.json().catch(() => null)) as
+            | AuthUser
+            | null;
+          if (!active) return;
+
+          if (meUser && meUser.id) {
+            activeSession = {
+              ...currentSession,
+              user: {
+                ...meUser,
+                avatar_url: meUser.avatar_url || localAvatarUrl,
+                status_text: meUser.status_text || localStatusText || null,
+              },
+            };
+            if (
+              JSON.stringify(activeSession.user) !==
+              JSON.stringify(currentSession.user)
+            ) {
+              saveAuthSession(activeSession);
+              setSession(activeSession);
+            }
+          }
+        } else {
+          return;
+        }
+
+        profileSyncedKeyRef.current = syncKey;
+
+        const settings = useSettingsStore.getState();
+        const effectiveAvatarUrl =
+          activeSession.user.avatar_url || localAvatarUrl || "";
+        const effectiveStatus = (
+          settings.profileStatus ||
+          activeSession.user.status_text ||
+          localStatusText ||
+          ""
+        ).trim();
+        const effectiveBio = (settings.profileBio || "").trim();
+        const effectiveBanner = (settings.profileBannerColor || "").trim();
+        const effectiveFavoriteMovie = (
+          settings.profileFavoriteMovie || ""
+        ).trim();
+
+        if (
+          effectiveAvatarUrl ||
+          effectiveStatus ||
+          effectiveBio ||
+          effectiveBanner ||
+          effectiveFavoriteMovie
+        ) {
+          await fetch(`${origin}/api/profile`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${activeSession.token}`,
+            },
+            body: JSON.stringify({
+              token: activeSession.token,
+              display_name: activeSession.user.display_name || localDisplayName,
+              avatar_color: activeSession.user.avatar_color || localAvatarColor,
+              avatar_url: effectiveAvatarUrl,
+              status_text: effectiveStatus,
+              bio: effectiveBio,
+              banner_color: effectiveBanner || "#f43f5e",
+              favorite_movie: effectiveFavoriteMovie,
+            }),
+          }).catch(() => {});
+        }
+      } catch {
+        // Ignore transient offline errors; will retry on next session/server change
       }
     };
 
-    const timer = setTimeout(() => void restoreSession(), 450);
+    const timer = setTimeout(() => void syncAccountAndProfile(), 350);
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [lastServerUrl, session?.token]);
+  }, [serverUrl, lastServerUrl, session?.token, session?.user.username]);
 
   // Theater Mode keyboard shortcut: Shift+T outside inputs
   useEffect(() => {

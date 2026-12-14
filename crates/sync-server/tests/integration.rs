@@ -2532,3 +2532,163 @@ async fn profile_lookup_by_display_name_and_online_flag() {
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn v141_resilient_friend_requests_and_instant_avatar_sync() {
+    let mut server = start_embedded_server(0)
+        .await
+        .expect("start embedded server");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let http = reqwest::Client::new();
+
+    let suffix = &uuid::Uuid::new_v4().to_string()[..8];
+    let alice_name = format!("alice141_{suffix}");
+    let bob_name = format!("bob141_{suffix}");
+    let bob_display = format!("Super Bob {suffix}");
+    let ghost_sender = format!("ghost141_{suffix}");
+    let future_friend = format!("future141_{suffix}");
+
+    let register = |username: &str, display: &str| {
+        let http = http.clone();
+        let url = format!("{base}/api/auth/register");
+        let body = serde_json::json!({
+            "username": username,
+            "password": "password123",
+            "display_name": display,
+            "avatar_color": "#8b5cf6"
+        });
+        async move {
+            let resp = http
+                .post(url)
+                .json(&body)
+                .send()
+                .await
+                .expect("register");
+            assert_eq!(resp.status().as_u16(), 200);
+            resp.json::<sync_server::AuthResponse>()
+                .await
+                .expect("parse AuthResponse")
+        }
+    };
+
+    let alice = register(&alice_name, "Alice 141").await;
+    let bob = register(&bob_name, &bob_display).await;
+
+    // 1. Friend request by display_name (lowercase) resolves to Bob's username
+    let by_display_resp = http
+        .post(format!("{base}/api/friends/request"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .json(&serde_json::json!({ "username": bob_display.to_lowercase() }))
+        .send()
+        .await
+        .expect("friend request by display_name");
+    assert_eq!(by_display_resp.status().as_u16(), 200);
+
+    let bob_overview: sync_server::FriendsOverviewResponse = http
+        .get(format!("{base}/api/friends"))
+        .header("authorization", format!("Bearer {}", bob.token))
+        .send()
+        .await
+        .expect("bob overview")
+        .json()
+        .await
+        .expect("bob overview json");
+    assert_eq!(bob_overview.incoming.len(), 1);
+    assert_eq!(bob_overview.incoming[0].from_username, alice_name);
+    assert_eq!(bob_overview.incoming[0].to_username, bob_name);
+
+    // Bob accepts Alice so they are friends
+    let accept_resp = http
+        .post(format!("{base}/api/friends/accept"))
+        .header("authorization", format!("Bearer {}", bob.token))
+        .json(&serde_json::json!({ "request_id": bob_overview.incoming[0].id }))
+        .send()
+        .await
+        .expect("accept request");
+    assert_eq!(accept_resp.status().as_u16(), 200);
+
+    // 2. Signed token for a user not yet in auth.users can send a friend request to an unregistered target
+    let ghost_token = sync_server::sign_token(&ghost_sender, 1_700_000_000_000);
+    let ghost_req = http
+        .post(format!("{base}/api/friends/request"))
+        .header("authorization", format!("Bearer {ghost_token}"))
+        .json(&serde_json::json!({ "username": future_friend }))
+        .send()
+        .await
+        .expect("ghost friend request");
+    assert_eq!(ghost_req.status().as_u16(), 200);
+
+    // When future_friend registers later, they immediately see the incoming request
+    let future_user = register(&future_friend, "Future Friend").await;
+    let future_overview: sync_server::FriendsOverviewResponse = http
+        .get(format!("{base}/api/friends"))
+        .header("authorization", format!("Bearer {}", future_user.token))
+        .send()
+        .await
+        .expect("future overview")
+        .json()
+        .await
+        .expect("future overview json");
+    assert_eq!(future_overview.incoming.len(), 1);
+    assert_eq!(future_overview.incoming[0].from_username, ghost_sender);
+    assert_eq!(future_overview.incoming[0].to_username, future_friend);
+
+    // 3. Connect Bob to /ws/user and verify Alice's avatar update triggers instant friend_update
+    let (mut bob_ws, _) = connect_async(format!(
+        "ws://127.0.0.1:{}/ws/user?token={}",
+        server.port, bob.token
+    ))
+    .await
+    .expect("connect bob user ws");
+    let connected_evt = recv_ws_json(&mut bob_ws).await;
+    assert_eq!(connected_evt["type"], "connected");
+
+    let new_avatar = "https://cdn.example.com/alice-v141.png";
+    let save_resp = http
+        .post(format!("{base}/api/profile"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .json(&serde_json::json!({
+            "avatar_url": new_avatar,
+            "status_text": "Смотрю кино"
+        }))
+        .send()
+        .await
+        .expect("save profile");
+    assert_eq!(save_resp.status().as_u16(), 200);
+
+    let ws_event = recv_ws_json(&mut bob_ws).await;
+    assert_eq!(ws_event["type"], "friend_update");
+
+    // 4. Bob's GET /api/friends reflects Alice's new avatar_url
+    let bob_friends_after: sync_server::FriendsOverviewResponse = http
+        .get(format!("{base}/api/friends"))
+        .header("authorization", format!("Bearer {}", bob.token))
+        .send()
+        .await
+        .expect("bob friends after avatar")
+        .json()
+        .await
+        .expect("bob friends json");
+    let alice_friend = bob_friends_after
+        .friends
+        .iter()
+        .find(|f| f.username == alice_name)
+        .expect("alice in bob friends");
+    assert_eq!(alice_friend.avatar_url.as_deref(), Some(new_avatar));
+
+    // 5. PUT /api/auth/profile also updates avatar and notifies friends
+    let put_avatar = "https://cdn.example.com/alice-put.png";
+    let put_resp = http
+        .put(format!("{base}/api/auth/profile"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .json(&serde_json::json!({ "avatar_url": put_avatar }))
+        .send()
+        .await
+        .expect("put auth profile");
+    assert_eq!(put_resp.status().as_u16(), 200);
+
+    let ws_event_put = recv_ws_json(&mut bob_ws).await;
+    assert_eq!(ws_event_put["type"], "friend_update");
+
+    server.shutdown();
+}

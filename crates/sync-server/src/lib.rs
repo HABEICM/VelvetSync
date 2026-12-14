@@ -693,7 +693,10 @@ pub async fn start_embedded_server(port: u16) -> Result<EmbeddedServerHandle, St
         .route("/api/auth/register", post(register_handler))
         .route("/api/auth/login", post(login_handler))
         .route("/api/auth/me", get(me_handler))
-        .route("/api/auth/profile", post(update_profile_handler))
+        .route(
+            "/api/auth/profile",
+            post(update_profile_handler).put(update_profile_handler),
+        )
         .route("/api/profile/:username", get(get_profile_handler))
         .route("/api/profile", post(save_profile_handler))
         .route("/api/call/signal", post(call_signal_handler))
@@ -2489,6 +2492,9 @@ async fn me_handler(
         .and_then(|user_key| auth.users.get(&user_key))
         .map(|stored| {
             let mut u = stored.user.clone();
+            if u.avatar_url.is_none() {
+                u.avatar_url = stored.avatar_url.clone();
+            }
             u.is_privileged = is_admin_username(&u.username);
             u
         });
@@ -2549,15 +2555,37 @@ async fn update_profile_handler(
         }
     };
 
-    let mut auth = state.auth.write().await;
-    let Some(user_key) = resolve_authenticated_user(&auth, &token) else {
-        return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
-    };
-
-    let updated_user = {
-        let Some(stored) = auth.users.get_mut(&user_key) else {
-            return json_error(StatusCode::UNAUTHORIZED, "Пользователь не найден");
+    let (updated_user, friend_keys) = {
+        let mut auth = state.auth.write().await;
+        let Some(user_key) =
+            resolve_authenticated_user(&auth, &token).or_else(|| verify_signed_token(&token))
+        else {
+            return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
         };
+        let user_key = user_key.to_ascii_lowercase();
+
+        let stored = auth.users.entry(user_key.clone()).or_insert_with(|| {
+            let is_privileged = is_admin_username(&user_key);
+            StoredUser {
+                user: AuthUser {
+                    id: Uuid::new_v4().to_string(),
+                    username: user_key.clone(),
+                    display_name: user_key.clone(),
+                    avatar_color: "#e11d48".to_string(),
+                    avatar_url: None,
+                    status_text: None,
+                    created_at_ms: now_ms(),
+                    is_privileged,
+                },
+                salt: Uuid::new_v4().to_string(),
+                password_hash: String::new(),
+                bio: String::new(),
+                status_text: String::new(),
+                banner_color: "#e11d48".to_string(),
+                favorite_movie: String::new(),
+                avatar_url: None,
+            }
+        });
         if let Some(dn) = payload
             .display_name
             .as_deref()
@@ -2584,10 +2612,20 @@ async fn update_profile_handler(
         }
         let mut u = stored.user.clone();
         u.is_privileged = is_admin_username(&u.username);
-        u
+        let friend_keys = auth.friends.get(&user_key).cloned().unwrap_or_default();
+        auth.persist();
+        (u, friend_keys)
     };
 
-    auth.persist();
+    for friend_key in friend_keys {
+        push_user_event(
+            &state,
+            &friend_key,
+            serde_json::json!({ "type": "friend_update" }),
+        )
+        .await;
+    }
+
     (StatusCode::OK, Json(updated_user)).into_response()
 }
 
@@ -2753,15 +2791,37 @@ async fn save_profile_handler(
         }
     }
 
-    let updated_stored = {
+    let (updated_stored, friend_keys) = {
         let mut auth = state.auth.write().await;
-        let Some(user_key) = resolve_authenticated_user(&auth, &token) else {
+        let Some(user_key) =
+            resolve_authenticated_user(&auth, &token).or_else(|| verify_signed_token(&token))
+        else {
             return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
         };
+        let user_key = user_key.to_ascii_lowercase();
 
-        let Some(stored) = auth.users.get_mut(&user_key) else {
-            return json_error(StatusCode::UNAUTHORIZED, "Пользователь не найден");
-        };
+        let stored = auth.users.entry(user_key.clone()).or_insert_with(|| {
+            let is_privileged = is_admin_username(&user_key);
+            StoredUser {
+                user: AuthUser {
+                    id: Uuid::new_v4().to_string(),
+                    username: user_key.clone(),
+                    display_name: user_key.clone(),
+                    avatar_color: "#e11d48".to_string(),
+                    avatar_url: None,
+                    status_text: None,
+                    created_at_ms: now_ms(),
+                    is_privileged,
+                },
+                salt: Uuid::new_v4().to_string(),
+                password_hash: String::new(),
+                bio: String::new(),
+                status_text: String::new(),
+                banner_color: "#e11d48".to_string(),
+                favorite_movie: String::new(),
+                avatar_url: None,
+            }
+        });
 
         if let Some(dn) = payload
             .display_name
@@ -2808,9 +2868,19 @@ async fn save_profile_handler(
         }
 
         let snapshot = stored.clone();
+        let friend_keys = auth.friends.get(&user_key).cloned().unwrap_or_default();
         auth.persist();
-        snapshot
+        (snapshot, friend_keys)
     };
+
+    for friend_key in friend_keys {
+        push_user_event(
+            &state,
+            &friend_key,
+            serde_json::json!({ "type": "friend_update" }),
+        )
+        .await;
+    }
 
     let lb = state.leaderboard.read().await;
     let profile = build_user_profile_response(&updated_stored, &lb, true);
@@ -3445,8 +3515,17 @@ async fn friends_overview_handler(State(state): State<AppState>, headers: Header
                     username: stored.user.username.clone(),
                     display_name: stored.user.display_name.clone(),
                     avatar_color: stored.user.avatar_color.clone(),
-                    avatar_url: stored.user.avatar_url.clone(),
-                    status_text: stored.user.status_text.clone(),
+                    avatar_url: stored
+                        .avatar_url
+                        .clone()
+                        .or_else(|| stored.user.avatar_url.clone()),
+                    status_text: stored.user.status_text.clone().or_else(|| {
+                        if stored.status_text.trim().is_empty() {
+                            None
+                        } else {
+                            Some(stored.status_text.clone())
+                        }
+                    }),
                     online,
                 }
             } else {
@@ -3509,10 +3588,12 @@ async fn friend_request_handler(
         return json_error(StatusCode::UNAUTHORIZED, "Требуется авторизация");
     };
 
-    let target_key = payload.username.trim().to_ascii_lowercase();
-    if target_key.is_empty() {
+    let raw_target = payload.username.trim();
+    if raw_target.chars().count() < 2 {
         return json_error(StatusCode::BAD_REQUEST, "Укажите логин пользователя");
     }
+    let raw_target_lower = raw_target.to_lowercase();
+    let raw_target_ascii = raw_target.to_ascii_lowercase();
 
     let mut auth = state.auth.write().await;
     let Some(current_key) =
@@ -3520,17 +3601,49 @@ async fn friend_request_handler(
     else {
         return json_error(StatusCode::UNAUTHORIZED, "Сессия истекла или недействительна");
     };
+    let current_key = current_key.to_ascii_lowercase();
+
+    let (target_key, to_username) = if let Some(stored) = auth.users.get(&raw_target_ascii) {
+        (
+            stored.user.username.to_ascii_lowercase(),
+            stored.user.username.clone(),
+        )
+    } else if let Some(stored) = auth
+        .users
+        .values()
+        .find(|u| u.user.display_name.trim().to_lowercase() == raw_target_lower)
+    {
+        (
+            stored.user.username.to_ascii_lowercase(),
+            stored.user.username.clone(),
+        )
+    } else {
+        (raw_target_ascii, raw_target.to_string())
+    };
 
     if target_key == current_key {
         return json_error(StatusCode::BAD_REQUEST, "Нельзя добавить себя в друзья");
     }
 
-    let Some(current_user) = auth.users.get(&current_key).map(|s| s.user.clone()) else {
-        return json_error(StatusCode::UNAUTHORIZED, "Пользователь не найден");
-    };
-    let Some(target_user) = auth.users.get(&target_key).map(|s| s.user.clone()) else {
-        return json_error(StatusCode::NOT_FOUND, "Пользователь с таким логином не найден");
-    };
+    let (from_username, from_display_name, from_avatar_color, from_avatar_url) =
+        if let Some(stored) = auth.users.get(&current_key) {
+            (
+                stored.user.username.clone(),
+                stored.user.display_name.clone(),
+                stored.user.avatar_color.clone(),
+                stored
+                    .avatar_url
+                    .clone()
+                    .or_else(|| stored.user.avatar_url.clone()),
+            )
+        } else {
+            (
+                current_key.clone(),
+                current_key.clone(),
+                "#f43f5e".to_string(),
+                None,
+            )
+        };
 
     let already_friends = auth
         .friends
@@ -3562,11 +3675,11 @@ async fn friend_request_handler(
     if !already_sent {
         auth.friend_requests.push(FriendRequestItem {
             id: Uuid::new_v4().to_string(),
-            from_username: current_user.username,
-            from_display_name: current_user.display_name,
-            from_avatar_color: current_user.avatar_color,
-            from_avatar_url: current_user.avatar_url,
-            to_username: target_user.username,
+            from_username,
+            from_display_name,
+            from_avatar_color,
+            from_avatar_url,
+            to_username,
             created_at_ms: now_ms(),
         });
         auth.persist_social();

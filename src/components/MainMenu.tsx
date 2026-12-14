@@ -1205,19 +1205,30 @@ export const MainMenu: React.FC<MainMenuProps> = ({
     setSavingProfile(true);
     try {
       const origin = wsToHttpOrigin(activeWsUrl);
-      const res = await fetch(`${origin}/api/auth/profile`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session.token}`,
-        },
-        body: JSON.stringify({
-          display_name: nextUser.display_name,
-          avatar_color: nextUser.avatar_color,
-          avatar_url: nextUser.avatar_url ?? "",
-          status_text: nextUser.status_text ?? "",
-        }),
+      const authPayload = JSON.stringify({
+        display_name: nextUser.display_name,
+        avatar_color: nextUser.avatar_color,
+        avatar_url: nextUser.avatar_url ?? "",
+        status_text: nextUser.status_text ?? "",
       });
+      const authHeaders = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${session.token}`,
+      };
+
+      let res = await fetch(`${origin}/api/auth/profile`, {
+        method: "POST",
+        headers: authHeaders,
+        body: authPayload,
+      });
+      if (!res.ok && (res.status === 404 || res.status === 405)) {
+        res = await fetch(`${origin}/api/auth/profile`, {
+          method: "PUT",
+          headers: authHeaders,
+          body: authPayload,
+        });
+      }
+
       if (res.ok) {
         const serverUser = (await res.json().catch(() => null)) as
           | AuthUser
@@ -1228,11 +1239,35 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             ? serverUser.user
             : (serverUser as AuthUser | null);
         if (resolved && resolved.id) {
-          const synced: AuthSession = { ...session, user: resolved };
+          const syncedUser: AuthUser = {
+            ...resolved,
+            avatar_url:
+              patch.avatar_url !== undefined
+                ? resolved.avatar_url || nextUser.avatar_url
+                : resolved.avatar_url ?? nextUser.avatar_url,
+          };
+          const synced: AuthSession = { ...session, user: syncedUser };
           saveAuthSession(synced);
           onUpdateProfile(synced);
         }
       }
+
+      // Also sync extended profile + avatar_url to POST /api/profile so friends & ProfileModal see it immediately
+      const st = useSettingsStore.getState();
+      await fetch(`${origin}/api/profile`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          token: session.token,
+          display_name: nextUser.display_name,
+          avatar_color: nextUser.avatar_color,
+          avatar_url: nextUser.avatar_url ?? "",
+          status_text: nextUser.status_text ?? st.profileStatus ?? "",
+          bio: st.profileBio || "",
+          favorite_movie: st.profileFavoriteMovie || "",
+          banner_color: st.profileBannerColor || "#f43f5e",
+        }),
+      }).catch(() => {});
     } catch {
       // Keep local profile updates even if server is temporarily unreachable
     } finally {
@@ -1560,7 +1595,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                 <div>
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium accent-pill mb-2.5">
                     <Sparkles className="w-3 h-3" />
-                    <span>VelvetSync v1.4.0 · VK Cloud Edition</span>
+                    <span>VelvetSync v1.4.1 · VK Cloud Edition</span>
                   </div>
                   <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight flex items-center gap-2.5 flex-wrap">
                     <span>Привет, {session.user.display_name}!</span>
@@ -3743,7 +3778,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
             </div>
             {/* Footer Version */}
             <div className="text-center text-[11px] text-zinc-500 pt-2 pb-4">
-              VelvetSync v1.4.0 · VK Cloud Edition
+              VelvetSync v1.4.1 · VK Cloud Edition
             </div>
           </div>
         )}

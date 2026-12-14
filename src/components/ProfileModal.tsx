@@ -54,6 +54,33 @@ const GAME_LABELS: Record<string, string> = {
   cosmic: "🚀 Cosmic Blaster",
 };
 
+const SOCIAL_CACHE_KEY = "velvetsync_social_cache_v1";
+
+interface CachedFriendEntry {
+  username: string;
+  display_name?: string;
+  avatar_color?: string;
+  avatar_url?: string | null;
+  status_text?: string | null;
+}
+
+function readCachedFriends(currentUsername: string): CachedFriendEntry[] {
+  const key = currentUsername.trim().toLowerCase();
+  if (!key) return [];
+  try {
+    const raw = localStorage.getItem(SOCIAL_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as Record<
+      string,
+      { friends?: CachedFriendEntry[] }
+    >;
+    const entry = parsed?.[key];
+    return Array.isArray(entry?.friends) ? entry.friends : [];
+  } catch {
+    return [];
+  }
+}
+
 export const ProfileModal: React.FC<ProfileModalProps> = ({
   session,
   serverWsUrl,
@@ -65,6 +92,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [addingFriend, setAddingFriend] = useState(false);
   const [friendRequested, setFriendRequested] = useState(false);
+  const [isFriend, setIsFriend] = useState(false);
 
   const sessionRef = useRef(session);
   sessionRef.current = session;
@@ -76,6 +104,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       if (!uname) return;
       setTargetUsername(uname);
       setFriendRequested(false);
+      setIsFriend(false);
     };
     window.addEventListener("velvetsync:open-profile", onOpenProfile);
     return () =>
@@ -102,6 +131,17 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         lower === currentSession.user.username.toLowerCase() ||
         lower === currentSession.user.display_name.toLowerCase();
 
+      const cachedFriends = readCachedFriends(currentSession.user.username);
+      const cachedFriend = !isSelf
+        ? cachedFriends.find(
+            (f) =>
+              f.username.toLowerCase() === lower ||
+              (f.display_name && f.display_name.toLowerCase() === lower)
+          )
+        : undefined;
+
+      setIsFriend(Boolean(cachedFriend));
+
       const buildFallback = (): UserProfile => {
         if (isSelf) {
           const st = useSettingsStore.getState();
@@ -122,13 +162,16 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
           .getState()
           .peers.find((p) => p.nickname.toLowerCase() === lower);
         return {
-          username: clean,
-          display_name: peer?.nickname || clean,
-          avatar_color: peer?.avatar_color || "#FF4D4D",
-          avatar_url: peer?.avatar_url ?? null,
+          username: cachedFriend?.username || clean,
+          display_name: cachedFriend?.display_name || peer?.nickname || clean,
+          avatar_color:
+            cachedFriend?.avatar_color || peer?.avatar_color || "#FF4D4D",
+          avatar_url:
+            peer?.avatar_url || cachedFriend?.avatar_url || null,
           bio: "",
-          status_text: peer?.status_text || "",
-          banner_color: peer?.avatar_color || "#f43f5e",
+          status_text: cachedFriend?.status_text || peer?.status_text || "",
+          banner_color:
+            cachedFriend?.avatar_color || peer?.avatar_color || "#f43f5e",
           favorite_movie: "",
           badges: [],
           best_scores: {},
@@ -140,18 +183,68 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       setProfile(fallbackProfile);
       setLoading(true);
 
+      const origin = wsToHttpOrigin(serverWsUrl);
+
+      // Verify friendship status against live server friends list in parallel
+      const checkFriendship = async () => {
+        if (isSelf || !currentSession.token) return;
+        try {
+          const friendsRes = await fetch(`${origin}/api/friends`, {
+            headers: { Authorization: `Bearer ${currentSession.token}` },
+          });
+          if (!friendsRes.ok || !active) return;
+          const friendsData = (await friendsRes.json().catch(() => ({}))) as {
+            friends?: CachedFriendEntry[];
+          };
+          const list = Array.isArray(friendsData.friends)
+            ? friendsData.friends
+            : [];
+          const matched = list.find(
+            (f) =>
+              f.username.toLowerCase() === lower ||
+              f.username.toLowerCase() ===
+                fallbackProfile.username.toLowerCase() ||
+              (f.display_name && f.display_name.toLowerCase() === lower)
+          );
+          if (active) {
+            setIsFriend(Boolean(matched));
+            if (matched?.avatar_url) {
+              setProfile((prev) =>
+                prev && !prev.avatar_url
+                  ? { ...prev, avatar_url: matched.avatar_url }
+                  : prev
+              );
+            }
+          }
+        } catch {
+          // Keep cached friendship status on network error
+        }
+      };
+
+      void checkFriendship();
+
       try {
-        const origin = wsToHttpOrigin(serverWsUrl);
         const res = await fetch(
           `${origin}/api/profile/${encodeURIComponent(clean)}`
         );
         if (res.ok && active) {
           const data = (await res.json()) as Partial<UserProfile>;
-          setProfile({
-            username: data.username || fallbackProfile.username,
+          const resolvedUsername = data.username || fallbackProfile.username;
+          const resolvedLower = resolvedUsername.toLowerCase();
+          if (
+            !isSelf &&
+            cachedFriends.some((f) => f.username.toLowerCase() === resolvedLower)
+          ) {
+            setIsFriend(true);
+          }
+          setProfile((prev) => ({
+            username: resolvedUsername,
             display_name: data.display_name || fallbackProfile.display_name,
             avatar_color: data.avatar_color || fallbackProfile.avatar_color,
-            avatar_url: data.avatar_url ?? fallbackProfile.avatar_url,
+            avatar_url:
+              data.avatar_url ||
+              prev?.avatar_url ||
+              fallbackProfile.avatar_url,
             bio: data.bio ?? fallbackProfile.bio,
             status_text: data.status_text ?? fallbackProfile.status_text,
             banner_color: data.banner_color || fallbackProfile.banner_color,
@@ -163,7 +256,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
               data.best_scores && typeof data.best_scores === "object"
                 ? data.best_scores
                 : fallbackProfile.best_scores,
-          });
+          }));
         }
       } catch {
         // Keep instant fallback profile on network error
@@ -412,25 +505,36 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     className="velvet-btn py-2.5 px-3 text-xs"
                   >
                     <MessageCircle className="w-4 h-4" />
-                    <span>💬 Написать</span>
+                    <span>Написать</span>
                   </button>
-                  <button
-                    type="button"
-                    disabled={addingFriend || friendRequested}
-                    onClick={() => void handleAddFriend()}
-                    className="glass-btn py-2.5 px-3 text-xs"
-                  >
-                    {addingFriend ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : friendRequested ? (
+                  {isFriend ? (
+                    <button
+                      type="button"
+                      disabled
+                      className="py-2.5 px-3 text-xs rounded-xl font-semibold inline-flex items-center justify-center gap-1.5 bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 cursor-default"
+                    >
                       <Check className="w-4 h-4 text-emerald-400" />
-                    ) : (
-                      <UserPlus className="w-4 h-4 accent-text" />
-                    )}
-                    <span>
-                      {friendRequested ? "Заявка отправлена" : "➕ В друзья"}
-                    </span>
-                  </button>
+                      <span>В друзьях</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={addingFriend || friendRequested}
+                      onClick={() => void handleAddFriend()}
+                      className="glass-btn py-2.5 px-3 text-xs"
+                    >
+                      {addingFriend ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : friendRequested ? (
+                        <Check className="w-4 h-4 text-emerald-400" />
+                      ) : (
+                        <UserPlus className="w-4 h-4 accent-text" />
+                      )}
+                      <span>
+                        {friendRequested ? "Заявка отправлена" : "В друзья"}
+                      </span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
